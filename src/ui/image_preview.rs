@@ -634,18 +634,28 @@ fn still(
                                         app.actions.push(Action::OpenFile(path.to_owned()));
                                     }
                                 });
+                            // The justified layout stretches the response over
+                            // the whole stage, so a click is split by where the
+                            // picture is actually drawn: off it is the empty
+                            // field, which closes the viewer like the phone.
+                            let picture = ui
+                                .layout()
+                                .align_size_within_rect(size, image_response.rect);
+                            let pointer = image_response.interact_pointer_pos();
+                            let off_picture = pointer.is_some_and(|pos| !picture.contains(pos));
                             (
-                                ui.layout()
-                                    .align_size_within_rect(size, image_response.rect),
-                                image_response
-                                    .interact_pointer_pos()
-                                    .filter(|_| image_response.double_clicked()),
+                                picture,
+                                pointer.filter(|_| image_response.double_clicked() && !off_picture),
+                                image_response.clicked() && off_picture,
                             )
                         },
                     )
                     .inner
                 });
-            let (picture, double_clicked) = output.inner;
+            let (picture, double_clicked, field_clicked) = output.inner;
+            if field_clicked {
+                actions.push(Action::CloseImagePreview);
+            }
             // Stored after the scroll area, which clamps its offset to this
             // frame's size; the next frame lays out the zoomed size with the
             // pointed-at pixel still under the pointer.
