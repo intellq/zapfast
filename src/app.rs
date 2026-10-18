@@ -1278,8 +1278,6 @@ fn tray_config(lockable: bool) -> fastframe_tray::Config {
         // The tray icon is the app icon, so hosts that draw only named icons
         // may use the installed one.
         themed_icon: true,
-        // A left click on macOS toggles the window, as on Linux.
-        menu_on_click: false,
         menu,
     }
 }
