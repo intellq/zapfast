@@ -2327,6 +2327,9 @@ msgstr ""
 msgid "Could not change the login item"
 msgstr ""
 
+msgid "Allow ZapFast in System Settings, under Login Items."
+msgstr ""
+
 #: src/app.rs:5071
 msgid "Enter the phone number with its country code, using digits only"
 msgstr ""

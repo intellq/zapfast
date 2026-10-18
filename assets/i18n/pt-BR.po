@@ -2477,6 +2477,9 @@ msgstr "Você tem {limit} etiquetas, o máximo que o ZapFast guarda."
 msgid "Could not change the login item"
 msgstr "Não foi possível alterar a inicialização automática"
 
+msgid "Allow ZapFast in System Settings, under Login Items."
+msgstr "Permita o ZapFast nos Ajustes do Sistema, em Itens de Início."
+
 #: src/app.rs:5071
 msgid "Enter the phone number with its country code, using digits only"
 msgstr ""

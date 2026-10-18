@@ -854,6 +854,8 @@ pub struct App {
     pending_wa_link: Option<crate::wa_link::WaLink>,
     /// Text a WhatsApp link brought for its chat's composer.
     wa_link_text: Option<(ChatId, String)>,
+    /// The read or change of the login item running on its thread.
+    login_item: crate::autostart::LoginItem,
     /// Cross-thread window repaint handle.
     waker: Waker,
     tray: Option<fastframe_tray::Tray>,
@@ -1408,16 +1410,9 @@ impl App {
         for account in &app.accounts {
             app.configure_backend(&account.backend);
         }
-        if crate::autostart::supported() {
-            // Rewrites the login entry so its argument follows "Start
-            // minimized", including entries saved before that option.
-            if crate::autostart::enabled()
-                && let Err(error) = crate::autostart::set(true, app.settings.start_minimized)
-            {
-                log::warn!("could not update the login item: {error}");
-            }
-            app.start_with_system = Some(crate::autostart::enabled());
-        }
+        let login_waker = waker.clone();
+        app.login_item
+            .read(app.settings.start_minimized, move || login_waker.wake());
         if crate::wa_link::handler::supported() {
             // Takes the links back from another app, and follows a moved
             // executable.
@@ -1728,6 +1723,7 @@ impl App {
             whatsapp_links: None,
             pending_wa_link: None,
             wa_link_text: None,
+            login_item: Default::default(),
             waker,
             tray: None,
             power: fastframe_power::Power::fixed(Default::default()),
@@ -9065,13 +9061,9 @@ impl App {
             Action::SetStartMinimized(minimized) => {
                 self.settings.start_minimized = minimized;
                 self.mark_settings_dirty();
-                if self.start_with_system == Some(true)
-                    && let Err(error) = crate::autostart::set(true, minimized)
-                {
-                    self.toast_error(format!(
-                        "{}: {error}",
-                        tr("Could not change the login item")
-                    ));
+                if self.start_with_system == Some(true) {
+                    let waker = self.waker.clone();
+                    self.login_item.set(true, minimized, move || waker.wake());
                 }
             }
             Action::SetWhatsAppLinks(enabled) => {
@@ -9086,13 +9078,9 @@ impl App {
                 self.whatsapp_links = Some(crate::wa_link::handler::registered());
             }
             Action::SetStartWithSystem(enabled) => {
-                match crate::autostart::set(enabled, self.settings.start_minimized) {
-                    Ok(()) => self.start_with_system = Some(crate::autostart::enabled()),
-                    Err(error) => self.toast_error(format!(
-                        "{}: {error}",
-                        tr("Could not change the login item")
-                    )),
-                }
+                let waker = self.waker.clone();
+                self.login_item
+                    .set(enabled, self.settings.start_minimized, move || waker.wake());
             }
             Action::ZoomBy(delta) => {
                 self.settings.zoom = (self.settings.zoom + delta).clamp(0.6, 2.0);
@@ -9450,6 +9438,7 @@ impl App {
             self.window_focused = false;
         }
         self.tick_app_lock(ctx);
+        self.tick_login_item();
         // Nobody reads behind the lock screen: messages stay unread, the
         // phone keeps notifying, and notifications here say nothing.
         if self.app_lock.is_locked() {
@@ -9555,6 +9544,30 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
+        }
+    }
+
+    /// Collects a finished read or change of the login item.
+    fn tick_login_item(&mut self) {
+        let Some(outcome) = self.login_item.poll() else {
+            return;
+        };
+        match outcome.state {
+            Ok(state) => {
+                self.start_with_system = crate::autostart::switch(state);
+                if outcome.changed && matches!(state, fastframe_autostart::State::NeedsApproval(_))
+                {
+                    self.toast(tr("Allow ZapFast in System Settings, under Login Items."));
+                }
+            }
+            Err(error) => {
+                if outcome.changed {
+                    self.toast_error(format!(
+                        "{}: {error}",
+                        tr("Could not change the login item")
+                    ));
+                }
+            }
         }
     }
 
