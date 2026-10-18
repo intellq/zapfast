@@ -2596,6 +2596,9 @@ pub enum Action {
     StartRecording,
     CancelRecording,
     SendRecording,
+    /// Switches the recording between an ordinary voice message and one to
+    /// be heard once.
+    ToggleVoiceOnce,
     /// Drops a voice message the worker refused to send.
     DiscardUnsentVoice,
     /// Sends again an own message that failed to go out: text, attachment,

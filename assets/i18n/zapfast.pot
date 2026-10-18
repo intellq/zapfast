@@ -5924,3 +5924,12 @@ msgstr ""
 
 msgid "Switch camera"
 msgstr ""
+
+msgid "Opened"
+msgstr ""
+
+msgid "View once: on"
+msgstr ""
+
+msgid "View once: off"
+msgstr ""

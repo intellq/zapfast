@@ -613,6 +613,9 @@ pub struct App {
     voice_wanted: Option<(ChatId, String, Instant)>,
     /// Active voice recorder.
     pub recording: Option<Recorder>,
+    /// Whether the recording goes out to be heard once. Kept until the next
+    /// recording starts, so a refused one sent again keeps it.
+    pub voice_once: bool,
     /// A voice message the worker refused, kept with its chat so it can be
     /// sent again from that chat or discarded.
     pub(crate) unsent_voice: Option<(ChatId, Vec<f32>)>,
@@ -1622,6 +1625,7 @@ impl App {
             voice_chat: None,
             voice_wanted: None,
             recording: None,
+            voice_once: false,
             media_hold: None,
             pauses_media: false,
             lid_phones: HashMap::new(),
@@ -7953,8 +7957,10 @@ impl App {
                     #[cfg(not(any(test, feature = "demo")))]
                     let recorder = Recorder::start(self.waker.clone());
                     self.recording = Some(recorder);
+                    self.voice_once = false;
                 }
             }
+            Action::ToggleVoiceOnce => self.voice_once = !self.voice_once,
             Action::CancelRecording => {
                 self.recording = None;
                 self.refocus_composer(ctx);
@@ -10079,6 +10085,7 @@ impl App {
                     chat,
                     samples,
                     quoting,
+                    view_once: self.voice_once,
                 });
                 self.follow_outgoing();
             }
@@ -10108,6 +10115,7 @@ impl App {
                     chat,
                     samples,
                     quoting,
+                    view_once: self.voice_once,
                 });
                 self.follow_outgoing();
             }
@@ -18625,7 +18633,7 @@ mod tests {
         app.apply(Action::SendRecording, &ctx);
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::SendVoice { chat: sent, samples, quoting: None })
+            Ok(Command::SendVoice { chat: sent, samples, quoting: None, .. })
                 if sent == chat && samples == clip
         ));
         assert!(app.unsent_voice.is_none());

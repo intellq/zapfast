@@ -6096,3 +6096,12 @@ msgstr "Restaurar a janela da chamada"
 
 msgid "Switch camera"
 msgstr "Trocar de câmera"
+
+msgid "Opened"
+msgstr "Aberto"
+
+msgid "View once: on"
+msgstr "Visualização única: ativada"
+
+msgid "View once: off"
+msgstr "Visualização única: desativada"

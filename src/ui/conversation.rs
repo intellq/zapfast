@@ -6961,7 +6961,18 @@ fn content(
             view_once, once, ..
         } => {
             use crate::model::OnceMedia;
+            // Our own view-once media, sent from here or from the phone, is
+            // not ours to open again either: it says what it was, and that
+            // it was opened once the other side has.
+            let sent = message.from_me && once.is_some();
             let text = match once {
+                _ if sent && matches!(message.status, Delivery::Read | Delivery::Played) => {
+                    tr("Opened")
+                }
+                Some(OnceMedia::Photo) if sent => tr("View once photo"),
+                Some(OnceMedia::Video) if sent => tr("View once video"),
+                Some(OnceMedia::Voice) if sent => tr("View once voice message"),
+                Some(OnceMedia::Audio) if sent => tr("View once audio"),
                 Some(OnceMedia::Photo) => {
                     tr("View once photo. For your privacy, it opens only on your phone.")
                 }
@@ -6998,7 +7009,11 @@ fn content(
                 pos2(rect.left(), rect.center().y - badge / 2.0),
                 Vec2::splat(badge),
             );
-            phone_badge(ui, palette, badge_rect);
+            if sent {
+                paint_once_ring(ui, badge_rect.center(), badge * 0.36, palette.secondary);
+            } else {
+                phone_badge(ui, palette, badge_rect);
+            }
             ui.painter().galley(
                 pos2(
                     badge_rect.right() + gap,
@@ -10638,9 +10653,10 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
                 theme::medium(14.0),
                 palette.text,
             );
-            // Recent audio levels, newest on the right against send.
+            // Recent audio levels, newest on the right against the "1" and
+            // send.
             let spacing = ui.spacing().item_spacing.x;
-            let wave_width = (ui.available_width() - button - spacing).max(0.0);
+            let wave_width = (ui.available_width() - 2.0 * (button + spacing)).max(0.0);
             let (rect, _) = ui.allocate_exact_size(vec2(wave_width, 28.0), Sense::hover());
             ui.ctx()
                 .data_mut(|data| data.insert_temp(recording_wave_id(), rect));
@@ -10655,6 +10671,9 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
                     1.0,
                     palette.accent,
                 );
+            }
+            if once_toggle(ui, &palette, button, app.voice_once).clicked() {
+                app.actions.push(Action::ToggleVoiceOnce);
             }
             if theme::circle_button(
                 ui,
@@ -10671,6 +10690,66 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
             }
         },
     );
+}
+
+/// The view-once mark: a ring of twelve dashes around a one, as WhatsApp
+/// draws it.
+fn paint_once_ring(ui: &egui::Ui, center: egui::Pos2, radius: f32, ink: egui::Color32) {
+    let dashes = 12;
+    let step = std::f32::consts::TAU / dashes as f32;
+    for index in 0..dashes {
+        let start = index as f32 * step;
+        let points: Vec<egui::Pos2> = (0..=4)
+            .map(|part| {
+                let angle = start + step * 0.6 * part as f32 / 4.0;
+                center + radius * vec2(angle.cos(), angle.sin())
+            })
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(points, egui::Stroke::new(1.6, ink)));
+    }
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        "1",
+        theme::medium(radius),
+        ink,
+    );
+}
+
+/// The phone's "1" beside send: a dashed ring with a one, filled with the
+/// accent while the recording is to be heard once.
+fn once_toggle(ui: &mut egui::Ui, palette: &Palette, diameter: f32, on: bool) -> egui::Response {
+    let hint = if on {
+        tr("View once: on")
+    } else {
+        tr("View once: off")
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, hint)
+    });
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let center = rect.center();
+        let radius = diameter * 0.3;
+        let ink = if on {
+            palette.on_accent
+        } else {
+            palette.secondary
+        };
+        if on {
+            ui.painter()
+                .circle_filled(center, radius + 1.0, palette.accent);
+        } else if hovered {
+            ui.painter()
+                .circle_filled(center, diameter / 2.0, palette.surface_hover);
+        }
+        paint_once_ring(ui, center, radius, ink);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
 }
 
 /// Where the recorder's waveform was drawn, for layout tests.

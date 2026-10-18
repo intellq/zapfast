@@ -7256,7 +7256,8 @@ impl Worker {
                 chat,
                 samples,
                 quoting,
-            } => self.send_voice(chat, samples, quoting),
+                view_once,
+            } => self.send_voice(chat, samples, quoting, view_once),
             Command::CancelMedia { chat, message } => self.cancel_media(chat, message),
             Command::RetrySend { chat, message } => self.retry_send(chat, message),
             Command::Staged { row } => {
@@ -10467,6 +10468,7 @@ impl Worker {
         chat: ChatId,
         samples: Vec<f32>,
         quoting: Option<crate::model::ReplyTarget>,
+        view_once: bool,
     ) {
         let (context, shown) = match self.quote_target(&chat, quoting.as_ref()) {
             Ok(Some((context, shown))) => (Some(Box::new(context)), Some(shown)),
@@ -10511,7 +10513,14 @@ impl Worker {
             thumbnail: None,
         };
         self.store_message(row.clone(), None, None);
-        self.upload_voice(client, row, Recording::Samples(samples), context);
+        // Remembered with the archive, so a retry after a failed upload, even
+        // after a restart, still goes out to be heard once.
+        if view_once {
+            let _ = self
+                .archive
+                .set_meta(&once_voice_key(&row.chat, &row.id), "1");
+        }
+        self.upload_voice(client, row, Recording::Samples(samples), context, view_once);
     }
 
     /// Sends again an own voice message that failed: the stored message when
@@ -10577,18 +10586,28 @@ impl Worker {
                 .as_ref()
                 .and_then(|quoted| self.quote(&chat, Some(&quoted.id)).ok().flatten())
                 .map(|(context, _)| Box::new(context));
-            self.upload_voice(client, row, Recording::Saved(path), context);
+            let view_once = self
+                .archive
+                .meta(&once_voice_key(&chat, &id))
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("1");
+            self.upload_voice(client, row, Recording::Saved(path), context, view_once);
         }
     }
 
     /// Encodes (a new recording), uploads and sends the voice message whose
-    /// sending bubble `row` already shows. A failure marks it failed.
+    /// sending bubble `row` already shows. A failure marks it failed. A
+    /// view-once one leaves no recording behind once it is uploaded: like
+    /// the phone, the sender cannot play it again.
     fn upload_voice(
         &mut self,
         client: Arc<Client>,
         row: Message,
         recording: Recording,
         context: Option<Box<wa::ContextInfo>>,
+        view_once: bool,
     ) {
         self.media_sending
             .insert((row.chat.clone(), row.id.clone()));
@@ -10641,6 +10660,16 @@ impl Worker {
                 };
                 let prepared = prepare_voice(&client, bytes, seconds, waveform, context).await?;
                 let mut row = row;
+                if view_once {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    row.content = Content::PhoneOnly {
+                        view_once: true,
+                        live_location: false,
+                        once: Some(crate::model::OnceMedia::Voice),
+                    };
+                    let message = once_voice(prepared.message);
+                    return Ok::<_, String>((row, message.encode_to_vec()));
+                }
                 row.content = prepared.content;
                 if let Some(media) = row.content.media_mut() {
                     media.path = Some(path);
@@ -11102,9 +11131,36 @@ fn clear_caption(message: &mut wa::Message) {
 
 fn apply_ephemeral_expiration(message: &mut wa::Message, expiration: Option<u32>) -> Option<u32> {
     let expiration = expiration.filter(|expiration| *expiration > 0)?;
+    // A view-once voice message carries the timer on the audio inside its
+    // wrapper, which the library does not look into.
+    let message = match message.view_once_message_v2_extension.as_option_mut() {
+        Some(wrapper) => wrapper.message.as_option_mut()?,
+        None => message,
+    };
     message
         .set_ephemeral_expiration(expiration)
         .then_some(expiration)
+}
+
+/// Where the archive remembers that an own voice message not yet uploaded
+/// goes out to be heard once.
+fn once_voice_key(chat: &str, id: &str) -> String {
+    format!("view_once_voice:{chat}:{id}")
+}
+
+/// Wraps an uploaded voice message to be heard once, the way the phone sends
+/// it: the audio flagged inside a view-once extension.
+fn once_voice(mut message: wa::Message) -> wa::Message {
+    if let Some(audio) = message.audio_message.as_option_mut() {
+        audio.view_once = Some(true);
+    }
+    let mut proto = wa::Message::default();
+    proto.view_once_message_v2_extension = MessageField::some({
+        let mut proto = wa::message::FutureProofMessage::default();
+        proto.message = MessageField::some(message);
+        proto
+    });
+    proto
 }
 
 async fn send_outgoing(
@@ -16913,6 +16969,61 @@ mod tests {
         );
     }
 
+    /// A view-once voice message goes out the way the phone sends it: the
+    /// audio flagged inside the extension wrapper, with the stanza meta the
+    /// server needs, the chat's timer on the audio, and read back as the
+    /// view-once notice rather than a playable attachment.
+    #[test]
+    fn view_once_voice_is_wrapped_flagged_and_timed() {
+        let voice = {
+            let mut proto2 = wa::Message::default();
+            proto2.audio_message = MessageField::some({
+                let mut proto = wa::message::AudioMessage::default();
+                proto.ptt = Some(true);
+                proto.seconds = Some(3);
+                proto
+            });
+            proto2
+        };
+        let mut message = once_voice(voice);
+        assert!(message.audio_message.as_option().is_none());
+        assert!(message.is_view_once());
+        let meta = whatsapp_rust::wacore::send::message_meta_from_message(&message)
+            .expect("view-once meta");
+        assert_eq!(
+            meta.attrs().optional_string("view_once").unwrap().as_ref(),
+            "true"
+        );
+
+        assert_eq!(
+            apply_ephemeral_expiration(&mut message, Some(86_400)),
+            Some(86_400)
+        );
+        let audio = message
+            .view_once_message_v2_extension
+            .as_option()
+            .and_then(|wrapper| wrapper.message.as_option())
+            .and_then(|inner| inner.audio_message.as_option())
+            .expect("wrapped audio");
+        assert_eq!(audio.view_once, Some(true));
+        assert_eq!(
+            audio
+                .context_info
+                .as_option()
+                .and_then(|info| info.expiration),
+            Some(86_400)
+        );
+
+        assert_eq!(
+            classify(&message),
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Voice),
+            })
+        );
+    }
+
     /// Audio attachments must not acquire a forwarding label from their type,
     /// and forwarding metadata must not change whether a clip is a voice note.
     #[test]
@@ -21415,6 +21526,7 @@ mod receipt_tests {
                     chat: PEER.into(),
                     samples: vec![0.25; 8],
                     quoting: quoting.clone(),
+                    view_once: false,
                 },
                 Unsent::Voice(vec![0.25; 8]),
             ),

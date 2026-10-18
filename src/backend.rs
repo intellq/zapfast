@@ -444,6 +444,8 @@ pub enum Command {
         chat: ChatId,
         samples: Vec<f32>,
         quoting: Option<crate::model::ReplyTarget>,
+        /// Sent to be heard once, as the phone's "1" in the recorder.
+        view_once: bool,
     },
     /// Sends again an own message that failed to go out: text, attachment,
     /// voice message, sticker, location…
