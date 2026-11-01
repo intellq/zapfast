@@ -54,6 +54,9 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Reconexão após perda do socket:** quando a conexão cai sem um aviso de
+  desconexão, o ZapFast pede reconexão na próxima verificação (até cinco
+  segundos), preservando o modo anônimo e as contas separadas.
 - **Fotos e vídeos HD sem aviso extra de “não suportado”.** A cópia auxiliar
   enviada junto da mídia deixa de aparecer como outra mensagem. Ao abrir o
   aplicativo, esses avisos antigos também são removidos do histórico local,
