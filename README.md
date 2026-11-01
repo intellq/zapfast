@@ -54,6 +54,11 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Histórico e envios:** edições antigas que chegam criptografadas são
+  recuperadas pela biblioteca sob o identificador original. Recibos de
+  mensagens posteriores não marcam envios pendentes como entregues ou lidos.
+  Vídeos fora do formato MP4 seguem como documentos, preservando o arquivo
+  original para que ele chegue ao destinatário.
 - **Histórico em segundo plano:** uma conversa que não responde ao pedido
   de histórico espera sua própria nova tentativa, sem atrasar as outras.
 - **Downloads mais confiáveis:** um anexo só é confirmado depois de seu
