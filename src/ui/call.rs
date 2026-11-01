@@ -515,7 +515,7 @@ pub fn standalone_viewport(app: &App) -> egui::ViewportBuilder {
     viewport(app, window_title(app))
 }
 
-/// Whether the standalone call window may open yet; see [`placement_ready`]. The app runs without
+/// Whether the standalone call window may open yet; see `placement_ready`. The app runs without
 /// a window then, and asks again on its next tick.
 pub fn standalone_ready(app: &App) -> bool {
     placement_ready(app, None, &window_title(app))
