@@ -6108,3 +6108,15 @@ msgstr "Visualização única: ativada"
 
 msgid "View once: off"
 msgstr "Visualização única: desativada"
+
+#: src/backend/worker.rs
+msgid "This attachment is no longer in the archive"
+msgstr "Este anexo não está mais no histórico local"
+
+#: src/backend/worker.rs
+msgid "Could not record the downloaded file in the archive. The file has been kept"
+msgstr "Não foi possível registrar o arquivo baixado no histórico. O arquivo foi preservado"
+
+#: src/app.rs
+msgid "This file is no longer on this computer. Download it again."
+msgstr "Este arquivo não está mais neste computador. Baixe novamente."

@@ -54,6 +54,10 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Downloads mais confiáveis:** um anexo só é confirmado depois de seu
+  caminho ser gravado no histórico. Arquivos temporários de downloads
+  interrompidos são limpos; anexos cujo cache desapareceu voltam a oferecer
+  o download, preservando cópias válidas já disponíveis no computador.
 - **Metadados preservados ao unir conversas:** estrelas, mensagens fixadas e
   clipes de fotos em movimento acompanham a conversa quando o identificador
   de privacidade passa a ser conhecido pelo número, respeitando alterações

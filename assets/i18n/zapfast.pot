@@ -5936,3 +5936,15 @@ msgstr ""
 
 msgid "View once: off"
 msgstr ""
+
+#: src/backend/worker.rs
+msgid "This attachment is no longer in the archive"
+msgstr ""
+
+#: src/backend/worker.rs
+msgid "Could not record the downloaded file in the archive. The file has been kept"
+msgstr ""
+
+#: src/app.rs
+msgid "This file is no longer on this computer. Download it again."
+msgstr ""

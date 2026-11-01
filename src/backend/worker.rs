@@ -100,6 +100,24 @@ fn attachment_timeout(size: Option<u64>) -> Duration {
     ATTACHMENT_TIMEOUT + Duration::from_secs(size.unwrap_or(0) / (128 * 1024))
 }
 
+/// Publishing bytes is not success until their archive reference has been accepted.
+fn confirmed_download(
+    path: PathBuf,
+    saved: crate::archive::Result<bool>,
+) -> Result<PathBuf, String> {
+    match saved {
+        Ok(true) => Ok(path),
+        Ok(false) => Err(tr("This attachment is no longer in the archive").to_owned()),
+        Err(_) => {
+            log::warn!("could not store a downloaded attachment's path");
+            Err(
+                tr("Could not record the downloaded file in the archive. The file has been kept")
+                    .to_owned(),
+            )
+        }
+    }
+}
+
 async fn with_attachment_deadline<T>(
     duration: Duration,
     operation: impl std::future::Future<Output = Result<T, String>>,
@@ -195,6 +213,7 @@ async fn fetch_attachment(
         .await
         .map_err(|error| error.to_string())?;
     let (temporary, file) = temporary_attachment_file(path)?;
+    let _staged = Staged(temporary.clone());
     let result = client
         .download_to_writer(
             downloadable,
@@ -206,7 +225,9 @@ async fn fetch_attachment(
         Ok(writer) => {
             // Close the verified file before publishing it, including on Windows.
             drop(writer);
-            let published = if keep_others {
+            // The staging file is removed on the way out if it was not
+            // published.
+            if keep_others {
                 publish_beside(&temporary, path)
                     .await
                     .map_err(|error| error.to_string())
@@ -214,17 +235,9 @@ async fn fetch_attachment(
                 publish_attachment(&temporary, path)
                     .await
                     .map(|()| path.to_path_buf())
-            };
-            match published {
-                Ok(path) => Ok(path),
-                Err(error) => {
-                    let _ = tokio::fs::remove_file(&temporary).await;
-                    Err(error)
-                }
             }
         }
         Err(error) => {
-            let _ = tokio::fs::remove_file(&temporary).await;
             let error = error.to_string();
             if error.contains(ATTACHMENT_LIMIT_ERROR) {
                 Err(tr(ATTACHMENT_LIMIT_ERROR).to_owned())
@@ -338,6 +351,19 @@ fn temporary_attachment_file(path: &Path) -> Result<(PathBuf, std::fs::File), St
         }
     }
     Err(tr("Could not create a unique attachment staging file").to_owned())
+}
+
+/// Removes a download's staging file when it ends, whichever way that is:
+/// published away (the removal then finds nothing), failed, or cancelled by
+/// its deadline, which drops the download without running its error path.
+/// The download's writer is dropped first, closing the file, so the removal
+/// also works on Windows.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Adds up the files under `dir`, the account's media cache. Downloads still
@@ -907,6 +933,10 @@ pub async fn run(
     }
     discard_attachment_staging(&worker.dirs.media_cache_dir());
     discard_attachment_staging(&worker.dirs.sticker_cache_dir());
+    // Saved stickers are user data, but an interrupted download's staging
+    // file never is: a favourite fetched when the process died would
+    // otherwise stay there forever, this folder having no other sweep.
+    discard_attachment_staging(&worker.dirs.saved_sticker_dir());
     worker.start_bot().await;
     let mut wa_events = wa_events;
     let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
@@ -2106,10 +2136,38 @@ impl Worker {
         });
     }
 
+    /// The file of this name in the media cache, if the attachment has one.
+    fn cached_copy(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?;
+        Some(self.dirs.media_cache_dir().join(name)).filter(|copy| copy.exists())
+    }
+
+    /// Mends one attachment the reader failed to open, as `relocate_media`
+    /// does for all of them at startup. Only the file the archive still names
+    /// counts, and only if it is really gone: a newer download stays.
+    fn attachment_missing(&mut self, chat: &str, id: &str, card: Option<usize>, path: &Path) {
+        if !self.privacy_ready
+            || !matches!(path.try_exists(), Ok(false))
+            || !matches!(
+                self.archive.message(chat, id),
+                Ok(Some(row)) if row.content.place_of_file(path) == Some(card)
+            )
+        {
+            return;
+        }
+        let copy = self.cached_copy(path);
+        if matches!(
+            self.archive
+                .put_media_path_at(chat, id, card, copy.as_deref()),
+            Ok(Some(_))
+        ) {
+            self.emit_message(chat, id);
+        }
+    }
+
     /// Re-derives archived rows from raw protobufs after parser changes. Also
     /// repairs moved attachment paths or clears missing files for redownload.
     fn relocate_media(&mut self) {
-        let dir = self.dirs.media_cache_dir();
         let rows = match self.archive.media_paths().and_then(|rows| {
             let mut all: Vec<_> = rows
                 .into_iter()
@@ -2140,8 +2198,7 @@ impl Worker {
             if path.exists() {
                 continue;
             }
-            let candidate = path.file_name().map(|name| dir.join(name));
-            match candidate.filter(|candidate| candidate.exists()) {
+            match self.cached_copy(&path) {
                 Some(candidate) => {
                     if self
                         .archive
@@ -2165,7 +2222,7 @@ impl Worker {
         if moved + forgotten > 0 {
             log::info!(
                 "attachments: {moved} re-pointed to {}, {forgotten} to fetch again",
-                dir.display()
+                self.dirs.media_cache_dir().display()
             );
         }
     }
@@ -6973,6 +7030,12 @@ impl Worker {
                     waker.wake();
                 });
             }
+            Command::AttachmentMissing {
+                chat,
+                message,
+                card,
+                path,
+            } => self.attachment_missing(&chat, &message, card, &path),
             Command::OpenLog(path) => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8016,11 +8079,10 @@ impl Worker {
             } => self.downloaded(chat, id, card, result),
             Command::DownloadMotion { chat, message } => self.download_motion(chat, message),
             Command::MotionDownloaded { chat, id, result } => {
-                if let Ok(path) = &result
-                    && let Err(error) = self.archive.put_motion_path(&chat, &id, Some(path))
-                {
-                    log::warn!("could not store a motion clip's path: {error}");
-                }
+                let result = result.and_then(|path| {
+                    let saved = self.archive.put_motion_path(&chat, &id, Some(&path));
+                    confirmed_download(path, saved)
+                });
                 self.emit(Event::Motion {
                     chat,
                     message: id,
@@ -9469,9 +9531,6 @@ impl Worker {
         card: Option<usize>,
         result: Result<PathBuf, String>,
     ) {
-        if let Ok(path) = &result {
-            let _ = self.archive.put_media_path_at(&chat, &id, card, Some(path));
-        }
         self.downloads.remove(&(chat.clone(), id.clone(), card));
         let key = (chat.clone(), id.clone());
         let for_picker = self.sticker_downloads.remove(&key);
@@ -9492,6 +9551,20 @@ impl Worker {
             } else {
                 self.sticker_download_failed.insert(key);
             }
+        }
+        let transferred = result.is_ok();
+        let result = result.and_then(|path| {
+            let saved = self
+                .archive
+                .put_media_path_at(&chat, &id, card, Some(&path))
+                .map(|message| message.is_some());
+            confirmed_download(path, saved)
+        });
+        if for_picker && transferred && result.is_err() {
+            // A local write failure must not schedule a phone retry or another
+            // automatic transfer of a file which has already arrived.
+            self.sticker_download_failed
+                .insert((chat.clone(), id.clone()));
         }
         let result_ok = result.is_ok();
         self.emit(Event::Media {
@@ -14236,6 +14309,51 @@ mod tests {
             with_attachment_deadline(Duration::from_secs(1), async { Ok(42) }).await,
             Ok(42)
         );
+    }
+
+    #[test]
+    fn a_staging_file_is_removed_when_its_download_ends_unpublished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        let (staging, mut file) = temporary_attachment_file(&path).unwrap();
+        // A download dropped between writing and publishing leaves nothing,
+        // however it ends; the guard removes the file even then.
+        file.write_all(b"half").unwrap();
+        drop(file);
+        assert!(staging.is_file());
+        drop(Staged(staging.clone()));
+        assert!(!staging.exists());
+    }
+
+    #[tokio::test]
+    async fn a_deadline_that_cancels_a_download_removes_its_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        let (staging, file) = temporary_attachment_file(&path).unwrap();
+        drop(file);
+        let held = staging.clone();
+        let result: Result<(), String> =
+            with_attachment_deadline(Duration::from_millis(1), async move {
+                // As in `fetch_attachment`: the guard outlives the writer, and
+                // the deadline cancels the future while it is in flight.
+                let _staged = Staged(held);
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+            .await;
+        assert_eq!(result.unwrap_err(), "Download timed out");
+        assert!(!staging.exists());
+    }
+
+    #[tokio::test]
+    async fn a_published_file_survives_its_staging_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        let (staging, file) = temporary_attachment_file(&path).unwrap();
+        drop(file);
+        publish_attachment(&staging, &path).await.unwrap();
+        drop(Staged(staging));
+        assert!(path.is_file());
     }
 
     /// Builds a synthetic message carrying protocol quote context for parser regression tests.
@@ -22940,5 +23058,309 @@ mod background_history_tests {
         }
         assert_eq!(worker.late_older.len(), LATE_OLDER_LIMIT);
         assert_eq!(worker.late_older[0].serial, 5, "the oldest go first");
+    }
+}
+
+#[cfg(test)]
+mod saved_download_tests {
+    use super::*;
+    use crate::model::{InteractiveCard, MediaState, Motion};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Target {
+        Document,
+        Carousel,
+        Motion,
+    }
+
+    /// Synthetic completion targets exercise the shared callback and the separate clip callback.
+    fn fixture(target: Target) -> Message {
+        let mut message = receipt_tests::own_message("saved-file", 100);
+        message.edited = true;
+        let media = Media {
+            mime: "application/octet-stream".into(),
+            size: 7,
+            width: None,
+            height: None,
+            album: None,
+            path: None,
+            state: MediaState::Idle,
+        };
+        message.content = match target {
+            Target::Document => Content::Document {
+                media,
+                file_name: "fixture.bin".into(),
+                caption: None,
+                pages: None,
+            },
+            Target::Carousel => Content::Interactive {
+                text: "Fixture".into(),
+                card: Some(Box::new(InteractiveCard {
+                    carousel: vec![InteractiveCard {
+                        image: Some(media),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+            },
+            Target::Motion => Content::Image {
+                caption: None,
+                media,
+                motion: Some(Motion::default()),
+            },
+        };
+        message
+    }
+
+    /// Completes through production routing, without any connection to WhatsApp.
+    async fn finish(worker: &mut Worker, target: Target, result: Result<PathBuf, String>) {
+        let message = fixture(target);
+        if target == Target::Motion {
+            worker
+                .handle_command(Command::MotionDownloaded {
+                    chat: message.chat,
+                    id: message.id,
+                    result,
+                })
+                .await;
+        } else {
+            worker.downloaded(
+                message.chat,
+                message.id,
+                (target == Target::Carousel).then_some(0),
+                result,
+            );
+        }
+    }
+
+    /// Returns the durable path of the exact attachment slot under test.
+    fn stored_path(message: &Message, target: Target) -> Option<&Path> {
+        match (&message.content, target) {
+            (
+                Content::Image {
+                    motion: Some(motion),
+                    ..
+                },
+                Target::Motion,
+            ) => motion.path.as_deref(),
+            (
+                Content::Interactive {
+                    card: Some(card), ..
+                },
+                Target::Carousel,
+            ) => card.carousel.first()?.image.as_ref()?.path.as_deref(),
+            (_, Target::Document) => message.content.media()?.path.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Extracts the existing interface completion event, not a test-only success signal.
+    fn outcome(events: &std::sync::mpsc::Receiver<Event>) -> Result<PathBuf, String> {
+        events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Media { result, .. } | Event::Motion { result, .. } => Some(result),
+                _ => None,
+            })
+            .expect("a completion event")
+    }
+
+    /// A write refusal is a failure; the verified bytes, edit and original keys survive.
+    #[tokio::test]
+    async fn completion_waits_for_the_archive_and_preserves_the_downloaded_file() {
+        for target in [Target::Document, Target::Carousel, Target::Motion] {
+            let (mut worker, events, _, _) = receipt_tests::worker();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), b"fixture").unwrap();
+            let message = fixture(target);
+            worker
+                .archive
+                .insert_message(&message, Some(b"synthetic download keys"))
+                .unwrap();
+            crate::archive::tests::set_derived_update_failure(&worker.archive, true);
+            finish(&mut worker, target, Err("fixture transfer failure".into())).await;
+            assert_eq!(outcome(&events).unwrap_err(), "fixture transfer failure");
+            if target != Target::Motion {
+                worker.downloads.insert((
+                    message.chat.clone(),
+                    message.id.clone(),
+                    (target == Target::Carousel).then_some(0),
+                ));
+            }
+            finish(&mut worker, target, Ok(file.path().to_owned())).await;
+            assert!(outcome(&events).unwrap_err().contains("file has been kept"));
+            assert!(
+                worker.downloads.is_empty(),
+                "failed persistence releases the active transfer"
+            );
+            assert!(
+                stored_path(
+                    &worker
+                        .archive
+                        .message(&message.chat, &message.id)
+                        .unwrap()
+                        .unwrap(),
+                    target
+                )
+                .is_none()
+            );
+            assert_eq!(std::fs::read(file.path()).unwrap(), b"fixture");
+            crate::archive::tests::set_derived_update_failure(&worker.archive, false);
+            finish(&mut worker, target, Ok(file.path().to_owned())).await;
+            assert_eq!(outcome(&events).unwrap(), file.path());
+            let stored = worker
+                .archive
+                .message(&message.chat, &message.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored_path(&stored, target), Some(file.path()));
+            assert!(stored.edited);
+            assert_eq!(
+                worker
+                    .archive
+                    .raw(&message.chat, &message.id)
+                    .unwrap()
+                    .as_deref(),
+                Some(b"synthetic download keys".as_slice())
+            );
+        }
+    }
+
+    /// A late completion cannot claim success for a deleted or replaced attachment.
+    #[tokio::test]
+    async fn missing_and_replaced_rows_cannot_report_a_saved_download() {
+        for target in [Target::Document, Target::Carousel, Target::Motion] {
+            let (mut worker, events, _, _) = receipt_tests::worker();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            finish(&mut worker, target, Ok(file.path().to_owned())).await;
+            assert!(outcome(&events).is_err());
+            let mut message = fixture(target);
+            assert!(
+                worker
+                    .archive
+                    .message(&message.chat, &message.id)
+                    .unwrap()
+                    .is_none()
+            );
+            message.content = Content::text("Replacement fixture");
+            worker.archive.insert_message(&message, None).unwrap();
+            finish(&mut worker, target, Ok(file.path().to_owned())).await;
+            assert!(outcome(&events).is_err());
+            assert_eq!(
+                worker
+                    .archive
+                    .message(&message.chat, &message.id)
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                message.content
+            );
+            assert!(file.path().is_file());
+        }
+    }
+
+    /// A storage error does not enter the picker's retry/re-upload path or refill the same file.
+    #[tokio::test]
+    async fn picker_storage_failure_does_not_retry_the_network_download() {
+        let (mut worker, events, mut commands, _) = receipt_tests::worker();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut message = fixture(Target::Document);
+        message.content = Content::Sticker {
+            media: message.content.media().unwrap().clone(),
+            animated: false,
+        };
+        worker.archive.insert_message(&message, None).unwrap();
+        let key = (message.chat.clone(), message.id.clone());
+        worker.sticker_downloads.insert(key.clone());
+        worker.sticker_clicked.insert(key.clone());
+        worker
+            .downloads
+            .insert((message.chat.clone(), message.id.clone(), None));
+        crate::archive::tests::set_derived_update_failure(&worker.archive, true);
+        finish(&mut worker, Target::Document, Ok(file.path().to_owned())).await;
+        assert!(outcome(&events).is_err());
+        assert!(worker.sticker_download_failed.contains(&key));
+        assert!(!worker.sticker_retried.contains(&key));
+        assert!(worker.downloads.is_empty() && worker.sticker_downloads.is_empty());
+        assert!(commands.try_recv().is_err());
+        assert!(file.path().is_file());
+    }
+}
+
+#[cfg(test)]
+mod missing_attachment_tests {
+    use super::*;
+
+    fn stored(worker: &Worker, path: &Path) -> Message {
+        let mut row = receipt_tests::own_message("file", 100);
+        row.edited = true;
+        let mut attachment = media(None, None, None, None);
+        attachment.path = Some(path.to_owned());
+        row.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: attachment,
+        };
+        worker.archive.insert_message(&row, Some(b"keys")).unwrap();
+        row
+    }
+
+    fn path_of(worker: &Worker, row: &Message) -> Option<PathBuf> {
+        let row = worker.archive.message(&row.chat, &row.id).unwrap().unwrap();
+        row.content.media().unwrap().path.clone()
+    }
+
+    #[test]
+    fn a_failed_open_gives_the_message_its_download_back() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        worker.privacy_ready = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let gone = cache.join("gone.jpg");
+        let row = stored(&worker, &gone);
+        worker.attachment_missing(&row.chat, &row.id, None, &gone);
+        assert_eq!(path_of(&worker, &row), None);
+        let kept = worker.archive.message(&row.chat, &row.id).unwrap().unwrap();
+        assert!(kept.edited, "the rest of the message stays");
+        assert_eq!(
+            worker.archive.raw(&row.chat, &row.id).unwrap().as_deref(),
+            Some(b"keys".as_slice()),
+            "and the keys to fetch it again"
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::MessageUpdated(_)))
+        );
+    }
+
+    #[test]
+    fn a_failed_open_repoints_a_moved_file() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker.privacy_ready = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let copy = cache.join("moved.jpg");
+        std::fs::write(&copy, b"jpeg").unwrap();
+        let gone = cache.join("old").join("moved.jpg");
+        let row = stored(&worker, &gone);
+        worker.attachment_missing(&row.chat, &row.id, None, &gone);
+        assert_eq!(path_of(&worker, &row), Some(copy));
+    }
+
+    #[test]
+    fn only_the_file_still_named_and_really_gone_counts() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker.privacy_ready = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let newer = cache.join("newer.jpg");
+        std::fs::write(&newer, b"jpeg").unwrap();
+        let row = stored(&worker, &newer);
+        worker.attachment_missing(&row.chat, &row.id, None, &newer);
+        assert_eq!(path_of(&worker, &row).as_ref(), Some(&newer), "it exists");
+        let other = cache.join("other.jpg");
+        worker.attachment_missing(&row.chat, &row.id, None, &other);
+        assert_eq!(path_of(&worker, &row), Some(newer), "another file");
     }
 }
