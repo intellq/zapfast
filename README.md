@@ -54,6 +54,11 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Fotos e vídeos HD sem aviso extra de “não suportado”.** A cópia auxiliar
+  enviada junto da mídia deixa de aparecer como outra mensagem. Ao abrir o
+  aplicativo, esses avisos antigos também são removidos do histórico local,
+  preservando as fotos, os vídeos e os arquivos já baixados. Correção de
+  [sonthomsen, upstream 424f5d2](https://github.com/crmne/zapfast/commit/424f5d2af338d4075f732020d6360c66924e59cc).
 - **Interface inteiramente em português brasileiro.** Com o idioma pt-BR, todo
   texto visível ao usuário aparece em português: menus e dicas, diálogos,
   avisos, mensagens de erro vindas do backend (conexão, proxy, microfone,
