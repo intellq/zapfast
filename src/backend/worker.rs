@@ -759,6 +759,9 @@ pub async fn run(
     // state rebuilt from a snapshot; a new link receives it with the first sync.
     let privacy_snapshot =
         !privacy_confirmed && archive.chats().is_ok_and(|chats| !chats.is_empty());
+    log::info!(
+        "chat lock state at startup: confirmed={privacy_confirmed}, snapshot={privacy_snapshot}"
+    );
     // A new link receives the phone's favorites with its first sync; only an
     // archive filled before favorites were followed needs them replayed.
     let favorites_recovered = archive
@@ -2685,6 +2688,7 @@ impl Worker {
         if self.privacy_snapshot {
             collections.push(whatsapp_rust::WAPatchName::RegularHigh);
         }
+        log::info!("chat lock state recovery started ({mode:?})");
         tokio::spawn(async move {
             use whatsapp_rust::WAPatchName;
             let (locks, complete) = match client.resync_app_state(collections, mode).await {
@@ -2725,6 +2729,7 @@ impl Worker {
         if generation != self.privacy_generation {
             return;
         }
+        log::info!("chat lock state recovery finished: locks={locks}, complete={complete}");
         self.privacy_recovering = false;
         if locks
             && (!complete
@@ -2756,6 +2761,12 @@ impl Worker {
             .privacy_reveal_at
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            log::info!(
+                "chat lock state grace expired: connected={}, recovering={}, attempts={}",
+                matches!(self.status, LinkStatus::Connected),
+                self.privacy_recovering,
+                self.privacy_attempts
+            );
             self.reveal_unconfirmed();
         }
     }
