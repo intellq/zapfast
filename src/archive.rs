@@ -23,6 +23,9 @@ mod pins;
 pub use pins::{Pinned, Pinner};
 mod polls;
 mod receipts;
+mod reconcile;
+#[cfg(test)]
+mod reconcile_tests;
 mod stars;
 mod stickers;
 mod transcripts;
@@ -1018,14 +1021,22 @@ impl Archive {
     /// favorite mark and the messages to the canonical chat. Returns whether
     /// that chat was touched.
     pub fn put_lid(&self, lid: &str, pn: &str) -> Result<bool> {
-        self.connection.execute(
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
             "INSERT INTO lids (lid, pn) VALUES (?1, ?2) ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn",
             params![lid, pn],
         )?;
-        self.merge_group_recipient(&format!("{lid}@lid"), &format!("{pn}@s.whatsapp.net"))?;
-        let favorite =
-            self.move_favorite(&format!("{lid}@lid"), &format!("{pn}@s.whatsapp.net"))?;
-        self.connection.execute(
+        Self::merge_group_recipient(
+            &transaction,
+            &format!("{lid}@lid"),
+            &format!("{pn}@s.whatsapp.net"),
+        )?;
+        let favorite = Self::move_favorite(
+            &transaction,
+            &format!("{lid}@lid"),
+            &format!("{pn}@s.whatsapp.net"),
+        )?;
+        transaction.execute(
             "INSERT INTO chat_removals (chat, through) SELECT ?2, through FROM chat_removals WHERE chat = ?1
              ON CONFLICT(chat) DO UPDATE SET through = MAX(through, excluded.through)",
             params![format!("{lid}@lid"), format!("{pn}@s.whatsapp.net")])?;
@@ -1056,7 +1067,8 @@ impl Archive {
                 archive_updated_at = NULLIF(MAX(COALESCE(archive_updated_at, -1), COALESCE(excluded.archive_updated_at, -1)), -1)",
             params![format!("{lid}@lid"), format!("{pn}@s.whatsapp.net"), pn],
         )?;
-        let merged = self.merge_lid_chat(lid, pn)?;
+        let merged = Self::merge_lid_chat_in(&transaction, lid, pn)?;
+        transaction.commit()?;
         Ok(changed > 0 || favorite || merged)
     }
 

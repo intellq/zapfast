@@ -24,17 +24,28 @@ impl Archive {
     /// there was anything to move. A row both chats have, as the same message archived twice, keeps
     /// the phone number's copy.
     pub fn merge_lid_chat(&self, lid: &str, pn: &str) -> Result<bool> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = Self::merge_lid_chat_in(&transaction, lid, pn)?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    pub(super) fn merge_lid_chat_in(
+        transaction: &rusqlite::Transaction<'_>,
+        lid: &str,
+        pn: &str,
+    ) -> Result<bool> {
         let from = format!("{lid}@lid");
         let to = format!("{pn}@s.whatsapp.net");
-        let messages: i64 = self.connection.query_row(
+        let messages: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM messages WHERE chat = ?1",
             params![from],
             |row| row.get(0),
         )?;
         if messages == 0 {
+            Self::move_message_metadata(transaction, &from, &to)?;
             return Ok(false);
         }
-        let transaction = self.connection.unchecked_transaction()?;
         // The chat under the number takes the newer activity and the unread count, or is made from
         // the privacy id's row when there is none yet.
         transaction.execute(
@@ -67,7 +78,18 @@ impl Archive {
             "UPDATE chats SET unread = 0, marked_unread = 0 WHERE id = ?1",
             params![from],
         )?;
-        for table in CHAT_ROWS {
+        transaction.execute(
+            "UPDATE OR IGNORE messages SET chat = ?2 WHERE chat = ?1
+             AND timestamp > COALESCE((SELECT through FROM chat_removals WHERE chat = ?2), -1)",
+            params![from, to],
+        )?;
+        transaction.execute(
+            "UPDATE messages SET sender = ?2 WHERE chat = ?2 AND sender = ?1",
+            params![from, to],
+        )?;
+        Self::move_message_metadata(transaction, &from, &to)?;
+        transaction.execute("DELETE FROM messages WHERE chat = ?1", [&from])?;
+        for table in CHAT_ROWS.into_iter().filter(|table| *table != "messages") {
             transaction.execute(
                 &format!("UPDATE OR IGNORE {table} SET chat = ?2 WHERE chat = ?1"),
                 params![from, to],
@@ -82,7 +104,6 @@ impl Archive {
             "UPDATE messages SET sender = ?2 WHERE chat = ?2 AND sender = ?1",
             params![from, to],
         )?;
-        transaction.commit()?;
         Ok(true)
     }
 

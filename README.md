@@ -54,6 +54,10 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Metadados preservados ao unir conversas:** estrelas, mensagens fixadas e
+  clipes de fotos em movimento acompanham a conversa quando o identificador
+  de privacidade passa a ser conhecido pelo número, respeitando alterações
+  mais recentes e mantendo a operação atômica.
 - **Reconexão após perda do socket:** quando a conexão cai sem um aviso de
   desconexão, o ZapFast pede reconexão na próxima verificação (até cinco
   segundos), preservando o modo anônimo e as contas separadas.

@@ -191,14 +191,13 @@ impl Archive {
 
     /// Files a favorite made under a privacy id under the phone number.
     /// Returns whether one moved.
-    pub(super) fn move_favorite(&self, from: &str, to: &str) -> Result<bool> {
-        let moved = self.connection.execute(
+    pub(super) fn move_favorite(connection: &Connection, from: &str, to: &str) -> Result<bool> {
+        let moved = connection.execute(
             "UPDATE OR IGNORE favorites SET chat = ?2 WHERE chat = ?1",
             params![from, to],
         )? > 0;
-        self.connection
-            .execute("DELETE FROM favorites WHERE chat = ?1", params![from])?;
-        self.connection.execute(
+        connection.execute("DELETE FROM favorites WHERE chat = ?1", params![from])?;
+        connection.execute(
             "UPDATE favorite_changes SET chat = ?2 WHERE chat = ?1",
             params![from, to],
         )?;
