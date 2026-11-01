@@ -54,6 +54,8 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Histórico em segundo plano:** uma conversa que não responde ao pedido
+  de histórico espera sua própria nova tentativa, sem atrasar as outras.
 - **Downloads mais confiáveis:** um anexo só é confirmado depois de seu
   caminho ser gravado no histórico. Arquivos temporários de downloads
   interrompidos são limpos; anexos cujo cache desapareceu voltam a oferecer
