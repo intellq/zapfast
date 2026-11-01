@@ -12449,6 +12449,15 @@ fn ogg_opus_seconds(bytes: &[u8]) -> Option<u32> {
     Some(((samples as f64 / 48_000.0).round() as u32).max(1))
 }
 
+/// Whether an attached video goes as a video message. Phones play only MP4
+/// inline, and WhatsApp drops a video message in another container (a
+/// QuickTime `.mov`, WebM, MKV, AVI) without telling either side, so the
+/// recipient gets nothing (#553). Those go as documents and arrive as the
+/// original file; ZapFast does not transcode.
+fn whatsapp_video_mime(mime: &str) -> bool {
+    mime == "video/mp4"
+}
+
 /// Uploads a file and builds its message. Images are encoded as JPEG.
 async fn prepare_media(
     client: &Client,
@@ -12470,7 +12479,6 @@ async fn stage_media(
     file_name: Option<&str>,
     gif: bool,
 ) -> Result<Prepared, String> {
-    let kind = mime.split('/').next().unwrap_or_default();
     let is_picture = matches!(
         mime,
         "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
@@ -12521,7 +12529,7 @@ async fn stage_media(
             file_name: None,
         });
     }
-    if kind == "video" {
+    if whatsapp_video_mime(mime) {
         // A GIF from the picker has no file to read a poster from, so its own
         // bytes give the picture, size, and length phones show before they
         // download it. A file attached from disk gets them in `with_poster`.
@@ -14296,6 +14304,22 @@ mod tests {
             attachment_timeout(Some(500 * 1024 * 1024)),
             Duration::from_secs(120 + 4000)
         );
+    }
+
+    #[test]
+    fn only_mp4_video_is_sent_as_a_video_message() {
+        let video = |name: &str| {
+            let mime = mime_guess2::from_path(name)
+                .first_or_octet_stream()
+                .to_string();
+            whatsapp_video_mime(&mime)
+        };
+        assert!(video("clip.mp4"));
+        // WhatsApp drops these as video messages, so the recipient got
+        // nothing (#553); they go as documents instead.
+        for document in ["clip.mov", "clip.webm", "clip.mkv", "clip.avi", "clip.wmv"] {
+            assert!(!video(document), "{document}");
+        }
     }
 
     #[tokio::test]
