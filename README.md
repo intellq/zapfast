@@ -54,6 +54,10 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Busca mais responsiva:** a pesquisa de mensagens espera uma breve pausa
+  na digitação, reaproveita a normalização dos nomes e evita desenhar linhas
+  fora da tela. Consultas antigas cedem à mais recente sem perder rascunhos
+  ou comandos pendentes ao sair.
 - **Seleção em conversas longas:** o texto selecionado mantém seus extremos
   registrados sem recalcular todo o histórico; arrastar e copiar continua
   estável ao rolar ou sair com o ponteiro da janela.
