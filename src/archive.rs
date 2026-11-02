@@ -1746,6 +1746,19 @@ impl Archive {
         rows.collect()
     }
 
+    /// Legacy Lottie placeholders and stickers; edited/deleted rows are never rebuilt.
+    pub fn lottie_candidates(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL AND edited = 0
+             AND json_valid(content) AND (json_extract(content, '$.kind') = 'sticker'
+             OR (json_extract(content, '$.kind') = 'unsupported'
+                 AND json_extract(content, '$.what') IN ('message', 'animated sticker')))",
+        )?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    }
+
     /// Interactive messages eligible for a derived presentation upgrade.
     /// Deleted and edited rows are left intact; callers preserve local media paths.
     pub fn interactive_placeholders(&self) -> Result<Vec<(String, String, Vec<u8>)>> {

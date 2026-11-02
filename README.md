@@ -54,6 +54,11 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Figurinhas Lottie recebidas:** animações `.was` são renderizadas localmente,
+  sem serviço externo. Figurinhas antigas antes não suportadas são recuperadas
+  a partir do arquivo local. Enviar, favoritar e adicionar Lottie a pacotes
+  ainda não são suportados. Prévia offline: `--demo-page lottie`.
+
 - **Vídeo em chamadas:** pacotes de reparo ajudam a recuperar perdas de rede,
   com espaço reservado na taxa de envio para essa proteção. Os quadros levam
   seu instante de captura para ajudar o telefone a sincronizar imagem e áudio.
@@ -72,8 +77,8 @@ sozinho a partir das Releases do fork (não das do upstream).
   canto inferior esquerdo e a janela independente mantêm o visual e os controles.
   Preferências antigas de dispositivo por nome migram para o identificador do
   sistema quando há uma correspondência única. Nenhuma gravação diagnóstica
-  de chamada é criada. A biblioteca de protocolo do fork permanece preservada;
-  FEC e a nova marcação de tempo de captura dependem de compatibilidade upstream.
+  de chamada é criada. Os patches locais da biblioteca de protocolo foram
+  preservados na atualização que integrou FEC e tempo de captura.
 
 - **Compatibilidade de mídia e vínculo:** áudios OGG toleram uma página inicial
   repetida no meio do arquivo; figurinhas WebP animadas com um único quadro

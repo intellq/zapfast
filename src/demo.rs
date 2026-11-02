@@ -1975,6 +1975,33 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     path: app.dirs.media_cache_dir().join("demo-video.mp4"),
                 });
             }
+            "lottie" => {
+                use std::io::Write;
+                let path = app.dirs.media_cache_dir().join("demo-lottie.was");
+                if let Ok(file) = std::fs::File::create(&path) {
+                    let mut zip = zip::ZipWriter::new(file);
+                    if zip
+                        .start_file("animation.json", zip::write::SimpleFileOptions::default())
+                        .is_ok()
+                    {
+                        let _ = zip.write_all(crate::lottie::SAMPLE.as_bytes());
+                        let _ = zip.finish();
+                    }
+                }
+                let mut attachment = media("application/was", 1024, Some(64), Some(64));
+                attachment.path = Some(path);
+                let row = message(
+                    SAMPLES[0].id,
+                    "demo-lottie",
+                    false,
+                    crate::util::now(),
+                    Content::Sticker {
+                        media: attachment,
+                        animated: true,
+                    },
+                );
+                app.conversations.get_mut(SAMPLES[0].id).unwrap().messages = vec![row];
+            }
             "video" => video_sample(app, None),
             "video-playing" => video_sample(app, Some("demo-video")),
             "media-album" => media_album_sample(app, true),
@@ -5901,6 +5928,7 @@ mod tests {
             "motion-playing",
             "motion-preview",
             "motion-viewer",
+            "lottie",
             "video",
             "video-playing",
             "shared-contact",
