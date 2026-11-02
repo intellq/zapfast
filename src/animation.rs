@@ -89,7 +89,6 @@ type Delivery = (PathBuf, Option<Decoded>, bool);
 #[derive(Clone, Default)]
 struct Inbox(Arc<Mutex<Vec<Delivery>>>);
 
-#[cfg(test)]
 fn cache(ctx: &egui::Context) -> Cache {
     cache_for(ctx, egui::Id::new("default"))
 }
@@ -345,6 +344,15 @@ pub(crate) fn resident(ctx: &egui::Context, scope: egui::Id, seed: Option<&Path>
         animations.entries.insert(path.to_path_buf(), Entry::Failed);
     }
     animations.entries.len()
+}
+
+/// Forgets what is known of `path`, a failure included, so the file there is
+/// decoded afresh the next time it is drawn.
+pub fn forget(ctx: &egui::Context, path: &Path) {
+    let cache = cache(ctx);
+    let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
+    animations.entries.remove(path);
+    animations.idle.remove(path);
 }
 
 /// Whether a decoder thread could be started.

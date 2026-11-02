@@ -5952,3 +5952,7 @@ msgstr ""
 #: src/ui/picker.rs
 msgid "Load more"
 msgstr ""
+
+#: src/app.rs
+msgid "ZapFast could not display this file"
+msgstr ""

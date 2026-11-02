@@ -6124,3 +6124,7 @@ msgstr "Este arquivo não está mais neste computador. Baixe novamente."
 #: src/ui/picker.rs
 msgid "Load more"
 msgstr "Carregar mais"
+
+#: src/app.rs
+msgid "ZapFast could not display this file"
+msgstr "O ZapFast não conseguiu exibir este arquivo"
