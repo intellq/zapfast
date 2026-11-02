@@ -12,6 +12,7 @@ use crate::model::{Chat, ChatKind, Contact, Content, Delivery, LastMessage, Medi
 mod broadcast_lists;
 pub use broadcast_lists::Adopted;
 mod calls;
+pub mod chat_export;
 pub use calls::CALL_LOG_LIMIT;
 mod drafts;
 mod encryption;

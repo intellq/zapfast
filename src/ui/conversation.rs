@@ -420,6 +420,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         palette.text,
                         tr("More"),
                     );
+                    let export_label = crate::i18n::gettext(app.locale, "Export chat…");
+
                     let width = widgets::menu_width(
                         ui,
                         &[
@@ -430,6 +432,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             tr("Clear chat"),
                             tr("Block…"),
                             tr("Unblock"),
+                            export_label.as_ref(),
                             leave_label.as_ref(),
                             tr("Copy number"),
                             tr("Close chat"),
@@ -481,6 +484,18 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             ) {
                                 app.actions
                                     .push(Action::SetArchived(chat.id.clone(), !chat.archived));
+                            }
+                            if widgets::menu_item_enabled(
+                                ui,
+                                &palette,
+                                Some(Icon::Download),
+                                export_label.as_ref(),
+                                !chat.locked && app.chat_export.is_none(),
+                            ) {
+                                app.actions.push(Action::ShowDialog(Dialog::ExportChat {
+                                    chat: chat.id.clone(),
+                                    include_media: false,
+                                }));
                             }
                             // Clearing reaches the phone, so it waits for a
                             // connection, as deleting does in the chat list.

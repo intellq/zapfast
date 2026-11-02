@@ -2272,6 +2272,10 @@ pub enum Dialog {
     ConfirmDeleteChat(ChatId),
     /// Confirms clearing a chat's messages, which cannot be undone.
     ConfirmClearChat(ChatId),
+    ExportChat {
+        chat: ChatId,
+        include_media: bool,
+    },
     /// Leaves a group or channel, optionally archiving the chat.
     ConfirmLeaveGroup(ChatId),
     /// Confirms blocking a contact.
@@ -2737,6 +2741,12 @@ pub enum Action {
         save_as: bool,
     },
     /// Saves a copy of a downloaded attachment where the person chooses.
+    ExportChat {
+        account: AccountId,
+        chat: ChatId,
+        include_media: bool,
+    },
+    CancelChatExport,
     SaveAttachmentAs {
         path: PathBuf,
         name: String,

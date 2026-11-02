@@ -5956,3 +5956,139 @@ msgstr ""
 #: src/app.rs
 msgid "ZapFast could not display this file"
 msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export chat"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export chat…"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export…"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Save all messages stored on this computer. Missing history and attachments will not be downloaded."
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Exported files are not encrypted. Locked chats cannot be exported."
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Include downloaded attachments (ZIP)"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Exporting…"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "{messages} messages, {files} attachments; {missing} unavailable"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Saved {path}. Messages: {messages}; attachments: {files}; unavailable: {missing}."
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "The archive is unavailable"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "This chat is no longer available"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "This chat is no longer available for export"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "This chat is not available for export"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Locked chats cannot be exported"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Choose an export folder"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Choose a folder outside ZapFast's application data"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "An archived message could not be read"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "An attachment could not be read; try exporting without attachments"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "An attachment is not a regular file"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export cancelled"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "The export stopped unexpectedly"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export cancellation is pending while storage finishes responding"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Chat export"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Chat with attachments"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Text file"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "ZapFast chat export"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Times are UTC. Only locally saved messages are included."
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "No history or attachments were downloaded for this export."
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid " [edited]"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "attachment unavailable"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Locally retained copy"
+msgstr ""
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Live location (last saved position)"
+msgstr ""
+
+#: src/archive/chat_export.rs
+msgid "file attached"
+msgstr ""
+
+#: src/archive/chat_export.rs
+msgid "attachment omitted"
+msgstr ""

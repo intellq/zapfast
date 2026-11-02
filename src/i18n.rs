@@ -429,6 +429,9 @@ mod tests {
             "View once photo",
             "The call was cancelled before it was placed",
             "Could not send the file",
+            "Export chat…",
+            "Include downloaded attachments (ZIP)",
+            "Exported files are not encrypted. Locked chats cannot be exported.",
         ] {
             let translated = gettext(Locale::PortugueseBrazil, source);
             assert!(

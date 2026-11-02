@@ -48,3 +48,6 @@ src/account.rs
 src/ui/accounts.rs
 src/app/calls.rs
 src/ui/calls.rs
+src/ui/chat_export.rs
+src/archive/chat_export.rs
+src/backend/worker/chat_export.rs

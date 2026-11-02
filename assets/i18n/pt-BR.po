@@ -6128,3 +6128,139 @@ msgstr "Carregar mais"
 #: src/app.rs
 msgid "ZapFast could not display this file"
 msgstr "O ZapFast não conseguiu exibir este arquivo"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export chat"
+msgstr "Exportar conversa"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export chat…"
+msgstr "Exportar conversa…"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export…"
+msgstr "Exportar…"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Save all messages stored on this computer. Missing history and attachments will not be downloaded."
+msgstr "Salvar todas as mensagens armazenadas neste computador. Histórico e anexos ausentes não serão baixados."
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Exported files are not encrypted. Locked chats cannot be exported."
+msgstr "Os arquivos exportados não são criptografados. Conversas trancadas não podem ser exportadas."
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Include downloaded attachments (ZIP)"
+msgstr "Incluir anexos já baixados (ZIP)"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Exporting…"
+msgstr "Exportando…"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "{messages} messages, {files} attachments; {missing} unavailable"
+msgstr "{messages} mensagens, {files} anexos; {missing} indisponíveis"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Saved {path}. Messages: {messages}; attachments: {files}; unavailable: {missing}."
+msgstr "Salvo em {path}. Mensagens: {messages}; anexos: {files}; indisponíveis: {missing}."
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "The archive is unavailable"
+msgstr "O arquivo de mensagens não está disponível"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "This chat is no longer available"
+msgstr "Esta conversa não está mais disponível"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "This chat is no longer available for export"
+msgstr "Esta conversa não está mais disponível para exportação"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "This chat is not available for export"
+msgstr "Esta conversa não está disponível para exportação"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Locked chats cannot be exported"
+msgstr "Conversas trancadas não podem ser exportadas"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Choose an export folder"
+msgstr "Escolha uma pasta para exportar"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Choose a folder outside ZapFast's application data"
+msgstr "Escolha uma pasta fora dos dados do ZapFast"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "An archived message could not be read"
+msgstr "Não foi possível ler uma mensagem armazenada"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "An attachment could not be read; try exporting without attachments"
+msgstr "Não foi possível ler um anexo; tente exportar sem anexos"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "An attachment is not a regular file"
+msgstr "Um anexo não é um arquivo comum"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export cancelled"
+msgstr "Exportação cancelada"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "The export stopped unexpectedly"
+msgstr "A exportação parou inesperadamente"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Export cancellation is pending while storage finishes responding"
+msgstr "O cancelamento da exportação aguarda a resposta do armazenamento"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Chat export"
+msgstr "Conversa exportada"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Chat with attachments"
+msgstr "Conversa com anexos"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Text file"
+msgstr "Arquivo de texto"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "ZapFast chat export"
+msgstr "Conversa exportada pelo ZapFast"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Times are UTC. Only locally saved messages are included."
+msgstr "Horários em UTC. Apenas mensagens salvas localmente estão incluídas."
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "No history or attachments were downloaded for this export."
+msgstr "Nenhum histórico ou anexo foi baixado para esta exportação."
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid " [edited]"
+msgstr " [editada]"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "attachment unavailable"
+msgstr "anexo indisponível"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Locally retained copy"
+msgstr "Cópia mantida localmente"
+
+#: src/ui/chat_export.rs src/archive/chat_export.rs src/backend/worker/chat_export.rs
+msgid "Live location (last saved position)"
+msgstr "Localização em tempo real (última posição salva)"
+
+#: src/archive/chat_export.rs
+msgid "file attached"
+msgstr "arquivo anexado"
+
+#: src/archive/chat_export.rs
+msgid "attachment omitted"
+msgstr "anexo não incluído"

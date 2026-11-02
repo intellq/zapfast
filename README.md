@@ -54,6 +54,13 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Exportação local de conversas:** no menu da conversa, **Exportar conversa…**
+  salva um TXT ou um ZIP com os anexos já baixados. Inclui somente o histórico
+  deste computador, sem pedir mensagens ou arquivos ao telefone. Conversas
+  trancadas não podem ser exportadas; bloquear o aplicativo cancela a exportação.
+  Cópias locais de mensagens apagadas mantidas pelo fork são incluídas.
+  Os arquivos exportados não são criptografados. Prévia: `--demo-page export-chat`.
+
 - **Figurinhas Lottie recebidas:** animações `.was` são renderizadas localmente,
   sem serviço externo. Figurinhas antigas antes não suportadas são recuperadas
   a partir do arquivo local. Enviar, favoritar e adicionar Lottie a pacotes
