@@ -54,6 +54,9 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Seleção em conversas longas:** o texto selecionado mantém seus extremos
+  registrados sem recalcular todo o histórico; arrastar e copiar continua
+  estável ao rolar ou sair com o ponteiro da janela.
 - **Histórico e envios:** edições antigas que chegam criptografadas são
   recuperadas pela biblioteca sob o identificador original. Recibos de
   mensagens posteriores não marcam envios pendentes como entregues ou lidos.

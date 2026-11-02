@@ -2568,6 +2568,14 @@ fn shows_sender_pictures(chat: &Chat) -> bool {
     chat.is_group()
 }
 
+/// Message endpoints whose text must remain registered while it is selected.
+/// Stable message ids survive older-page insertion and row-height changes.
+#[derive(Clone)]
+struct TextSelectionRows {
+    anchor: String,
+    extent: String,
+}
+
 fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     let palette = app.palette;
     // Taken up front: `names_or` below borrows the rest of `app` for the
@@ -2713,21 +2721,67 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     // later request to reach the end. Keyboard page, Home, and End scrolls
     // ease by applying small instant steps each frame instead (`KeyScroll`).
     let mut edge_scrolled_up = false;
-    // Rows far from the viewport are skipped rather than laid out, keeping the
-    // height they last took (or an estimate), so a long history costs the rows
-    // near the screen instead of every loaded one. A jump to a message, the
-    // unread divider's first placement, and a text selection lay out every
-    // row: a jump needs exact positions, and egui drops a selection whose
-    // ends it does not see in a frame. Rows near the viewport are measured
-    // again each frame, so a width change or an image that loads corrects
-    // them before they come into view.
+    // egui must see both selection endpoints and the text between them, not
+    // the entire history. Keep that span plus nearby rows laid out, so a
+    // selection does not remeasure distant rows and move the view.
+    let text_selection_id =
+        ui.make_persistent_id(("message-text-selection", &app.account().id, &chat.id));
+    let has_text_selection = ui
+        .ctx()
+        .plugin_opt::<egui::text_selection::LabelSelectionState>()
+        .is_some_and(|plugin| plugin.lock().has_selection());
+    let (pressed, extending, drag_frame, origin) = ui.input(|input| {
+        (
+            input.pointer.primary_pressed(),
+            input.modifiers.shift,
+            (input.pointer.primary_down() || input.pointer.primary_released()),
+            input.pointer.press_origin(),
+        )
+    });
+    let mut text_selection = ui
+        .ctx()
+        .data(|data| data.get_temp::<TextSelectionRows>(text_selection_id));
+    if !has_text_selection || (pressed && !extending) {
+        text_selection = None;
+    }
+    if pressed
+        && let Some(origin) =
+            origin.filter(|origin| ui.available_rect_before_wrap().contains(*origin))
+        && let Some(row) = conversation.messages.iter().find(|row| {
+            ui.ctx().data(|data| {
+                data.get_temp::<Rect>(text_selection_id.with(&row.id))
+                    .is_some_and(|rect| rect.contains(origin))
+            })
+        })
+    {
+        match &mut text_selection {
+            Some(span) if extending => span.extent.clone_from(&row.id),
+            _ => {
+                text_selection = Some(TextSelectionRows {
+                    anchor: row.id.clone(),
+                    extent: row.id.clone(),
+                })
+            }
+        }
+    }
+    let selected_rows = text_selection.as_ref().and_then(|span| {
+        let anchor = conversation
+            .messages
+            .iter()
+            .position(|row| row.id == span.anchor)?;
+        let extent = conversation
+            .messages
+            .iter()
+            .position(|row| row.id == span.extent)?;
+        Some((anchor, anchor.min(extent)..=anchor.max(extent)))
+    });
+    if selected_rows.is_none() {
+        text_selection = None;
+    }
+    // Jumps and first unread-divider placement need exact absolute positions.
+    // Normal reading and text selection retain virtualization.
     let layout_width = ui.available_width();
-    let lay_out_all = view.anchor.is_some()
-        || divider.as_ref().is_some_and(|(.., placed)| !placed)
-        || ui
-            .ctx()
-            .plugin_opt::<egui::text_selection::LabelSelectionState>()
-            .is_some_and(|plugin| plugin.lock().has_selection());
+    let lay_out_all = view.anchor.is_some() || divider.as_ref().is_some_and(|(.., placed)| !placed);
     let pass = ui.ctx().cumulative_pass_nr();
     let redo = ui.ctx().current_pass_index() > 0;
     let mut rows = std::mem::take(&mut conversation.rows);
@@ -2787,10 +2841,25 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     let mut pinned = false;
     // The newest day at the top of the view, for the floating date.
     let mut top_day: Option<i64> = None;
-    let output = egui::ScrollArea::vertical()
+    // A pending stick-to-bottom adjustment may already have changed the stored
+    // offset since the last paint. Start a text drag at the offset the user saw,
+    // and let edge scrolling move it instead of snapping away from the pointer.
+    let selection_offset = (pressed && text_selection.is_some())
+        .then(|| {
+            ui.ctx()
+                .data(|data| data.get_temp::<f32>(text_selection_id.with("painted-offset")))
+        })
+        .flatten();
+    let scroll = egui::ScrollArea::vertical();
+    let scroll = if let Some(offset) = selection_offset {
+        scroll.vertical_scroll_offset(offset)
+    } else {
+        scroll
+    };
+    let output = scroll
         .id_salt(("messages", &chat.id))
         .auto_shrink([false, false])
-        .stick_to_bottom(view.reaction.is_none())
+        .stick_to_bottom(view.reaction.is_none() && !(text_selection.is_some() && drag_frame))
         .scroll_source(if view.reaction.is_some() {
             egui::scroll_area::ScrollSource::NONE
         } else {
@@ -2801,6 +2870,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             // Scroll while selecting near an edge. `scroll_with_delta` also
             // releases stick-to-bottom; setting the offset directly does not.
             let viewport = ui.clip_rect();
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    text_selection_id.with("painted-offset"),
+                    (viewport.top() - ui.max_rect().top()).max(0.0),
+                );
+            });
             *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(viewport);
             if carried != 0.0 {
                 ui.scroll_with_delta_animation(
@@ -2881,6 +2956,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                     // and their height remembered, so scrolling finds them
                     // measured before they show.
                     let margin = (viewport.height() * 3.0).max(600.0);
+                    let sweep_pointer = ui
+                        .input(|input| input.pointer.interact_pos())
+                        .filter(|pos| viewport.contains(*pos));
+                    let mut first_row = None;
+                    let mut swept_to = None;
                     for (message_index, message) in conversation.messages.iter().enumerate() {
                         // WhatsApp marks every item in a media album with the
                         // same parent id. Only its first item owns a row; the
@@ -2949,7 +3029,16 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         };
                         let near = before + height >= viewport.top() - reach
                             && before <= viewport.bottom() + reach;
-                        if !lay_out_all && !near {
+                        let selected = selected_rows.as_ref().is_some_and(|(anchor, span)| {
+                            span.contains(&message_index)
+                                || (drag_frame
+                                    && if message_index < *anchor {
+                                        before + height >= viewport.top() - margin
+                                    } else {
+                                        before <= viewport.bottom() + margin
+                                    })
+                        });
+                        if !lay_out_all && !near && !selected {
                             // The notices this row carries are in its height.
                             placed += here;
                             // The body rect of a row that just left the
@@ -2958,7 +3047,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                 .is_some_and(|row| row.pass.is_some_and(|last| last + 1 == pass))
                             {
                                 let id = bubble_id(&chat.id, &message.id).with("body");
-                                ui.ctx().data_mut(|data| data.remove::<Rect>(id));
+                                ui.ctx().data_mut(|data| {
+                                    data.remove::<Rect>(id);
+                                    data.remove::<Rect>(text_selection_id.with(&message.id));
+                                });
                             }
                             ui.add_space(height);
                             if known.is_none() {
@@ -2981,6 +3073,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         {
                             let id = bubble_id(&chat.id, &message.id).with("rect");
                             ui.ctx().data_mut(|data| data.remove::<Rect>(id));
+                        }
+                        if text_selection.is_some() && drag_frame {
+                            first_row.get_or_insert(message.id.as_str());
+                            if sweep_pointer.is_some_and(|pointer| pointer.y >= before) {
+                                swept_to = Some(message.id.as_str());
+                            }
                         }
                         if new_day {
                             ui.add_space(8.0);
@@ -3240,6 +3338,15 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                             anchored = true;
                         }
                         let measured = ui.cursor().top() - before;
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                text_selection_id.with(&message.id),
+                                Rect::from_min_max(
+                                    pos2(viewport.left(), before),
+                                    pos2(viewport.right(), before + measured),
+                                ),
+                            );
+                        });
                         if before + height <= viewport.top() {
                             grew_above += measured - height;
                         }
@@ -3254,6 +3361,13 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                             },
                         );
                         previous = Some(message);
+                    }
+                    if drag_frame
+                        && sweep_pointer.is_some()
+                        && let Some(span) = &mut text_selection
+                        && let Some(row) = swept_to.or(first_row)
+                    {
+                        span.extent = row.to_owned();
                     }
                     // A pin made after the newest message keeps its notice at
                     // the end of the transcript.
@@ -3340,12 +3454,28 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
         });
     app.scroll_route
         .place(crate::app::ScrollPane::Messages, output.inner_rect);
+    ui.ctx().data_mut(|data| match text_selection {
+        Some(span) => {
+            data.insert_temp(text_selection_id, span);
+        }
+        None => {
+            data.remove::<TextSelectionRows>(text_selection_id);
+        }
+    });
     let at_bottom =
         output.state.offset.y + output.inner_rect.height() >= output.content_size.y - 24.0;
     ui.ctx().data_mut(|data| {
         data.insert_temp(
             scroll_metrics_id(&chat.id),
             (output.state.offset.y, output.inner_rect.height()),
+        );
+        #[cfg(test)]
+        data.insert_temp(
+            scroll_metrics_id(&chat.id).with("bounds"),
+            (
+                output.id,
+                (output.content_size.y - output.inner_rect.height()).max(0.0),
+            ),
         );
     });
     // Keep the view at the end while initial content expands, until the user
@@ -3394,7 +3524,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
         && key_scroll.is_none_or(|scroll| scroll.kind != Scroll::Top)
     {
         let mut state = output.state;
-        state.offset.y = (state.offset.y + grew_above).max(0.0);
+        let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        state.offset.y = (state.offset.y + grew_above).clamp(0.0, max_offset);
         state.store(ui.ctx(), output.id);
         ui.ctx()
             .request_discard("transcript rows above the viewport changed height");
