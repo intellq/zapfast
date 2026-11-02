@@ -322,6 +322,10 @@ fn run() -> eframe::Result<()> {
         log::error!("could not move the linked account into its folder: {error}");
         return Err(eframe::Error::AppCreation(error.into()));
     }
+    let _ = fastframe_audio::set_app_info(fastframe_audio::AppInfo {
+        name: "ZapFast".into(),
+        icon: Some("zapfast".into()),
+    });
     let first_run = !dirs.settings_file().exists();
     let mut settings = settings::Settings::load(&dirs.settings_file());
     // On the first run, a WhatsApp emoji font already in place turns its

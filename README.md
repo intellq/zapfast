@@ -54,6 +54,16 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Áudio e chamadas:** reprodução e gravação usam `fastframe-audio`, com
+  saída compartilhada para mensagens, vídeos e sons, recuperação dos dispositivos
+  e liberação quando ociosos. Chamadas têm cancelamento local de eco e vídeo
+  a 25 quadros por segundo, com ajuste à rede. O atendimento customizado no
+  canto inferior esquerdo e a janela independente mantêm o visual e os controles.
+  Preferências antigas de dispositivo por nome migram para o identificador do
+  sistema quando há uma correspondência única. Nenhuma gravação diagnóstica
+  de chamada é criada. A biblioteca de protocolo do fork permanece preservada;
+  FEC e a nova marcação de tempo de captura dependem de compatibilidade upstream.
+
 - **Compatibilidade de mídia e vínculo:** áudios OGG toleram uma página inicial
   repetida no meio do arquivo; figurinhas WebP animadas com um único quadro
   continuam visíveis. Câmeras YU12/I420 são aceitas no Linux, e a tela de
@@ -1731,9 +1741,9 @@ it also needs GUI development packages:
 
 ```sh
 # Debian and Ubuntu
-sudo apt install libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev cmake perl
+sudo apt install libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake perl
 # Arch
-sudo pacman -S libxkbcommon wayland mesa alsa-lib cmake perl
+sudo pacman -S libxkbcommon wayland mesa alsa-lib libpipewire clang cmake perl
 ```
 
 Then:

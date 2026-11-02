@@ -318,7 +318,7 @@ impl Sound {
             Err(_) if has_audio_track(path) == Some(false) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let device = match crate::audio::open_output(crate::audio::Health::new("video sound")) {
+        let device = match crate::audio::open_output(None) {
             Ok(device) => device,
             Err(error) => {
                 log::warn!("video plays without sound: {error}");

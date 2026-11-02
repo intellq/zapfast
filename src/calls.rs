@@ -260,7 +260,7 @@ impl CallUpdate {
 /// A microphone or speaker the platform reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioDevice {
-    /// The name the platform reports and accepts back when a stream is opened.
+    /// The stable system id; unique legacy names are adopted when resolving preferences.
     pub id: String,
     /// What the picker shows.
     pub label: String,
@@ -353,6 +353,21 @@ pub fn resolve_devices(
     speaker: Option<String>,
     camera: Option<String>,
 ) -> ResolvedDevices {
+    // Before fastframe-audio, preferences used the device name. Adopt a
+    // unique old label as its stable system id; an exact id always wins.
+    fn adopt_audio_name(wanted: Option<String>, devices: &[AudioDevice]) -> Option<String> {
+        let wanted = wanted?;
+        if devices.iter().any(|device| device.id == wanted) {
+            return Some(wanted);
+        }
+        let mut matching = devices.iter().filter(|device| device.label == wanted);
+        match (matching.next(), matching.next()) {
+            (Some(device), None) => Some(device.id.clone()),
+            _ => Some(wanted),
+        }
+    }
+    let microphone = adopt_audio_name(microphone, &list.microphones);
+    let speaker = adopt_audio_name(speaker, &list.speakers);
     let microphones: Vec<&str> = list.microphones.iter().map(|d| d.id.as_str()).collect();
     let speakers: Vec<&str> = list.speakers.iter().map(|d| d.id.as_str()).collect();
     let cameras: Vec<&str> = list.cameras.iter().map(|d| d.id.as_str()).collect();
@@ -718,8 +733,9 @@ pub struct VideoPipeline {
     /// What the peer's RTCP feedback has asked of our video, for the heartbeat's log line.
     feedback: crate::video_rate::PeerFeedback,
     /// The WhatsApp extension of the peer's latest report on our video: 24 bytes of transport
-    /// statistics after the standard report block, whose fields are not decoded yet. Logged so a
-    /// call's numbers can be set beside what we know we sent.
+    /// statistics after the standard report block, of which only the bytes and the rate received
+    /// are decoded ([`crate::video_rate::peer_receiving`]). Logged whole so a call's numbers can be
+    /// set beside what we know we sent.
     report_extension: Vec<u8>,
     /// The peer's latest interarrival jitter for our video, in the 90 kHz clock, for the log.
     peer_jitter: Option<u32>,
@@ -792,6 +808,14 @@ impl VideoPipeline {
             estimates,
             Instant::now(),
         )
+    }
+
+    /// What the peer says it receives of our video, from its report's extension.
+    fn on_peer_receiving(
+        &mut self,
+        receiving: crate::video_rate::PeerReceiving,
+    ) -> Option<RateChange> {
+        self.rate.on_peer_receiving(receiving, Instant::now())
     }
 
     /// The relay connection could not take all the video queued for it.
@@ -1189,6 +1213,7 @@ fn capture_frames(
         if encode {
             match encoder.encode(&planes, keyframe) {
                 Ok(unit) => {
+                    let len = unit.len();
                     let frame = TimedVideoFrame::builder()
                         .data(unit)
                         .timestamp(clock.stamp(captured))
@@ -1199,8 +1224,11 @@ fn capture_frames(
                     if timed.try_send(frame).is_err() {
                         resync = true;
                         controls.rate.note_queue_drop();
-                    } else if keyframe {
-                        resync = false;
+                    } else {
+                        controls.rate.note_sent(len);
+                        if keyframe {
+                            resync = false;
+                        }
                     }
                 }
                 Err(error) => log::warn!("[CALL] camera frame could not be encoded: {error}"),
@@ -1381,6 +1409,9 @@ fn log_rate_change(call_id: &str, change: RateChange) {
         Reason::SendDrops => "video was dropped before it was sent".to_owned(),
         Reason::CaptureDrops => "camera frames backed up before the engine".to_owned(),
         Reason::Estimate(bitrate) => format!("the peer can take {} kbps", bitrate / 1000),
+        Reason::Receiving(bitrate) => {
+            format!("the peer receives only {} kbps", bitrate / 1000)
+        }
         Reason::Delay(queued) => format!(
             "the round trip stood {} ms above its shortest",
             queued.as_millis()
@@ -1700,8 +1731,9 @@ impl Call {
             // The camera, if one started, is released as the pipeline drops.
             return Err(Cancelled.into());
         }
-        let (mic, mic_rx) = AudioInput::spawn(microphone.clone());
-        let (output, output_tx) = AudioOutput::spawn(speaker.clone());
+        let far_end = crate::call_audio::FarEnd::new();
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
 
         let voip = client.voip();
         let builder = voip.call(&peer).audio(mic_rx, output_tx);
@@ -1833,8 +1865,9 @@ impl Call {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
         }
-        let (mic, mic_rx) = AudioInput::spawn(None);
-        let (output, output_tx) = AudioOutput::spawn(None);
+        let far_end = crate::call_audio::FarEnd::new();
+        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
+        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2157,8 +2190,9 @@ impl Call {
             }
         }
         require_video(self.video, pipe.is_some())?;
-        let (mic, mic_rx) = AudioInput::spawn(microphone.clone());
-        let (output, output_tx) = AudioOutput::spawn(speaker.clone());
+        let far_end = crate::call_audio::FarEnd::new();
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
 
         let voip = client.voip();
         // From here the library owns the answer: if it fails, its own guard ends the call with the
@@ -2535,6 +2569,10 @@ impl Call {
                 let pipe = self.video_pipe.as_mut()?;
                 for item in feedback {
                     pipe.feedback.note(item.packet_type, item.fmt, &item.fci);
+                    // A PLI or a FIR: a picture the peer could not rebuild.
+                    if item.packet_type == 206 && matches!(item.fmt, 1 | 4) {
+                        pipe.rate.on_picture_lost(Instant::now());
+                    }
                 }
                 // The peer's native video report covers our video stream alone.
                 if *reports_video
@@ -2579,6 +2617,17 @@ impl Call {
                     .collect();
                 if let Some(change) =
                     pipe.on_rtcp(*reports_audio, *reports_video, &blocks, &estimates)
+                {
+                    log_rate_change(&self.call_id, change);
+                }
+                // After the estimates, so that a path falling short is capped at what it carries
+                // even when the same packet's REMB says more.
+                if *reports_video
+                    && !*reports_audio
+                    && let Some(block) = report_blocks.first()
+                    && let Some(receiving) =
+                        crate::video_rate::peer_receiving(&block.profile_extension)
+                    && let Some(change) = pipe.on_peer_receiving(receiving)
                 {
                     log_rate_change(&self.call_id, change);
                 }
@@ -3177,6 +3226,45 @@ mod tests {
 
     /// The pickers list what rodio reports, each device named and labelled.
     #[test]
+    fn legacy_audio_names_adopt_stable_ids_without_changing_devices() {
+        let list = DeviceList {
+            microphones: vec![AudioDevice {
+                id: "mic:1".into(),
+                label: "USB microphone".into(),
+            }],
+            speakers: vec![AudioDevice {
+                id: "speaker:1".into(),
+                label: "USB speaker".into(),
+            }],
+            cameras: Vec::new(),
+        };
+        let resolved = resolve_devices(
+            &list,
+            Some("USB microphone".into()),
+            Some("USB speaker".into()),
+            None,
+        );
+        assert_eq!(resolved.microphone.as_deref(), Some("mic:1"));
+        assert_eq!(resolved.speaker.as_deref(), Some("speaker:1"));
+        assert!(resolved.lost_devices.is_empty());
+        let mut ambiguous = list.clone();
+        ambiguous.speakers.push(AudioDevice {
+            id: "speaker:2".into(),
+            label: "USB speaker".into(),
+        });
+        let resolved = resolve_devices(&ambiguous, None, Some("USB speaker".into()), None);
+        assert!(resolved.speaker.is_none());
+        assert_eq!(
+            resolved.lost_devices.len(),
+            1,
+            "ambiguous legacy names do not pick another device silently"
+        );
+        let resolved = resolve_devices(&ambiguous, None, Some("speaker:2".into()), None);
+        assert_eq!(resolved.speaker.as_deref(), Some("speaker:2"));
+        assert!(resolved.lost_devices.is_empty());
+    }
+
+    #[test]
     fn the_audio_pickers_name_every_device() {
         let listed = super::devices();
         for device in listed.microphones.iter().chain(&listed.speakers) {
@@ -3208,8 +3296,8 @@ mod tests {
         let samples: Vec<f32> = (0..960).map(|sample| sample as f32 / 1_920.0).collect();
         let (_devices, speaker) = crate::call_audio::fake::install(samples, 2, 48_000, (48_000, 2));
         let mut call = dialing();
-        let (input, frames) = AudioInput::spawn(None);
-        let (output, _tx) = AudioOutput::spawn(None);
+        let (input, frames) = AudioInput::spawn(None, &crate::call_audio::FarEnd::new());
+        let (output, _tx) = AudioOutput::spawn(None, &crate::call_audio::FarEnd::new());
         call.mic = Some(input);
         call.speaker = Some(output);
 
@@ -3287,7 +3375,7 @@ mod tests {
         let (_devices, _speaker) =
             crate::call_audio::fake::install(samples, 2, 48_000, (48_000, 2));
         let mut call = dialing();
-        let (output, _frames) = AudioOutput::spawn(None);
+        let (output, _frames) = AudioOutput::spawn(None, &crate::call_audio::FarEnd::new());
         call.speaker = Some(output);
         call.video = true;
         call.video_pipe = Some(pipeline_with_a_running_camera());
@@ -3353,7 +3441,7 @@ mod tests {
         let samples: Vec<f32> = (0..960).map(|sample| sample as f32 / 1_920.0).collect();
         let (_devices, _speaker) =
             crate::call_audio::fake::install(samples, 2, 48_000, (48_000, 2));
-        let (input, frames) = AudioInput::spawn(None);
+        let (input, frames) = AudioInput::spawn(None, &crate::call_audio::FarEnd::new());
         let mut heard: Vec<Vec<i16>> = Vec::new();
         let mut quiet: Vec<Vec<i16>> = Vec::new();
         let mut microphone_while_muted: Vec<i16> = Vec::new();
@@ -3433,8 +3521,8 @@ mod tests {
         let samples: Vec<f32> = (0..960).map(|sample| sample as f32 / 1_920.0).collect();
         let (_devices, speaker) = crate::call_audio::fake::install(samples, 2, 48_000, (48_000, 2));
         let mut call = dialing();
-        let (input, frames) = AudioInput::spawn(None);
-        let (output, _tx) = AudioOutput::spawn(None);
+        let (input, frames) = AudioInput::spawn(None, &crate::call_audio::FarEnd::new());
+        let (output, _tx) = AudioOutput::spawn(None, &crate::call_audio::FarEnd::new());
         call.mic = Some(input);
         call.speaker = Some(output);
         call.signaling(&accept()).expect("the peer answered");
@@ -4001,8 +4089,8 @@ mod tests {
             plans.iter().map(|plan| plan.size).collect::<Vec<_>>(),
             [(852, 480), (960, 540), (1280, 720)]
         );
-        assert!(plans.iter().all(|plan| plan.every == 3), "{plans:?}");
-        assert!((plans[2].sent_fps() - 50.0 / 3.0).abs() < 1e-9);
+        assert!(plans.iter().all(|plan| plan.every == 2), "{plans:?}");
+        assert!((plans[2].sent_fps() - 25.0).abs() < 1e-9);
         assert_eq!(plans[2].frame_len(), 1280 * 720 * 3 / 2);
         // A portrait camera keeps its shape at every step.
         let upright = SendPlan::new(
@@ -4014,7 +4102,10 @@ mod tests {
             },
         );
         assert_eq!(upright.size, (480, 852));
-        assert_eq!(upright.every, 2, "15 frames a second from a 30 fps camera");
+        assert_eq!(
+            upright.every, 1,
+            "every frame of a 30 fps camera, the nearest to 25"
+        );
     }
 
     #[test]
@@ -4172,6 +4263,56 @@ mod tests {
             }
         );
         assert_eq!(pipe.report_extension, vec![0xab; 24]);
+    }
+
+    /// A report on our video alone whose extension says the peer receives far less than we send
+    /// caps the rate; the same extension on a report that covers audio as well does not.
+    #[test]
+    fn what_the_peer_receives_of_our_video_caps_the_rate() {
+        use whatsapp_rust::voip_control::MediaRtcpReportBlock;
+        let mut extension = vec![0; 24];
+        extension[..4].copy_from_slice(&2_000_000u32.to_be_bytes());
+        extension[20..].copy_from_slice(&400_000u32.to_be_bytes());
+        let report = |reports_audio: bool| CallEvent::RtcpReceived {
+            packet_types: vec![201],
+            sender_ssrc: 1,
+            referenced_ssrcs: vec![9],
+            reports_audio,
+            reports_video: true,
+            report_blocks: vec![
+                MediaRtcpReportBlock::builder()
+                    .ssrc(9)
+                    .fraction_lost(0)
+                    .cumulative_lost(0)
+                    .extended_highest_sequence(0)
+                    .jitter(0)
+                    .last_sender_report(0)
+                    .delay_since_last_sender_report(0)
+                    .profile_extension(extension.clone())
+                    .build(),
+            ],
+            feedback: Vec::new(),
+        };
+        let mut call = dialing();
+        call.video = true;
+        let mut pipe = pipeline_with_a_running_camera();
+        // Two seconds ago nothing had been sent; since then 700 kbit/s has.
+        let earlier = Instant::now() - std::time::Duration::from_secs(2);
+        let nothing_yet = crate::video_rate::PeerReceiving {
+            bytes: 0,
+            bitrate: 0,
+        };
+        assert_eq!(pipe.rate.on_peer_receiving(nothing_yet, earlier), None);
+        pipe.rate_share.note_sent(175_000);
+        call.video_pipe = Some(pipe);
+        let rate = |call: &Call| call.video_pipe.as_ref().expect("video").rate().bitrate;
+        assert_eq!(call.media(&report(true)), None);
+        assert!(
+            rate(&call) >= crate::video_rate::START_BITRATE,
+            "not about our video alone: read only for its clean loss"
+        );
+        assert_eq!(call.media(&report(false)), None, "nothing for the screen");
+        assert_eq!(rate(&call), 360_000);
     }
 
     #[test]

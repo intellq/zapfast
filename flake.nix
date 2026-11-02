@@ -45,6 +45,9 @@
             cmake
             perl
             alsa-lib
+            pipewire
+            clang
+            libclang
             libxkbcommon
             wayland
             libGL
@@ -53,6 +56,7 @@
             libxi
             libxrandr
           ];
+          LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
           # The GUI dlopens its Wayland, X11 and GL libraries at run time.
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
             with pkgs;
@@ -105,12 +109,16 @@
               cmake
               perl
               makeWrapper
+              clang
+              libclang
             ];
             buildInputs = with pkgs; [
               alsa-lib
+              pipewire
               libGL
               libx11
             ];
+            LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
             ZAPFAST_TEST_RTL_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
 
             # The GUI dlopens its Wayland, X11 and GL libraries at run time.

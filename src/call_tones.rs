@@ -166,8 +166,7 @@ impl Playing {
         let spawned = std::thread::Builder::new()
             .name("call-tone".into())
             .spawn(move || {
-                let device = match crate::audio::open_output(crate::audio::Health::new("call tone"))
-                {
+                let device = match crate::audio::open_output(None) {
                     Ok(device) => device,
                     Err(error) => {
                         log::debug!("call tone not played: {error}");
@@ -211,11 +210,10 @@ impl Playing {
 
 /// Plays `chime` to its end on `speaker`, or on the default speaker if that one cannot be opened.
 fn play_once(chime: Chime, speaker: Option<&str>) -> Result<(), String> {
-    let health = crate::audio::Health::new("call chime");
-    let device = crate::call_audio::open_output(speaker, &health).or_else(|error| {
+    let mut device = crate::call_audio::open_chime_output(speaker).or_else(|error| {
         if speaker.is_some() {
             log::debug!("call chime on the default speaker: {error}");
-            crate::call_audio::open_output(None, &health)
+            crate::call_audio::open_chime_output(None)
         } else {
             Err(error)
         }
@@ -224,7 +222,10 @@ fn play_once(chime: Chime, speaker: Option<&str>) -> Result<(), String> {
     let decoder = rodio::Decoder::new(std::io::Cursor::new(chime.bytes()))
         .map_err(|error| error.to_string())?;
     player.append(decoder);
-    while !player.empty() && !health.failed() {
+    while !player.empty() {
+        if device.maintain("call chime").lost {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(30));
     }
     player.stop();

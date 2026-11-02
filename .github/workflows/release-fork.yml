@@ -54,14 +54,15 @@ jobs:
     name: Linux x86_64
     needs: release-source
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    container: debian:12
     steps:
       - name: Build dependencies
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential pkg-config cmake perl curl ca-certificates git \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev \
+            libpipewire-0.3-dev clang libclang-dev
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:

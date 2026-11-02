@@ -15,7 +15,7 @@
 //! [`RateShare`] is what it publishes for the capture thread, which reads it between frames.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// One step of picture size and frame rate.
@@ -32,27 +32,29 @@ pub struct Tier {
     pub name: &'static str,
 }
 
-/// The steps, smallest first. The top one is the budget a call's camera was always encoded within.
+/// The steps, smallest first. Every step keeps 25 frames a second: a call reads as live through
+/// smooth motion more than through a larger picture, so a slower path gets a smaller picture, never
+/// a choppier one. 720p only comes once the path clearly carries it.
 pub const TIERS: [Tier; 3] = [
     Tier {
         long_side: 854,
         short_side: 480,
-        fps: 15,
+        fps: 25,
         max_bitrate: 600_000,
         name: "480p",
     },
     Tier {
         long_side: 960,
         short_side: 540,
-        fps: 20,
-        max_bitrate: 1_000_000,
+        fps: 25,
+        max_bitrate: 1_300_000,
         name: "540p",
     },
     Tier {
         long_side: 1280,
         short_side: 720,
-        fps: 20,
-        max_bitrate: 1_500_000,
+        fps: 25,
+        max_bitrate: 1_800_000,
         name: "720p",
     },
 ];
@@ -67,7 +69,7 @@ pub const START_BITRATE: u32 = 700_000;
 const STEP_UP: [u32; 2] = [TIERS[0].max_bitrate, TIERS[1].max_bitrate];
 /// The rate below which the picture steps down from tier `n + 1` to `n`. Lower than the step up,
 /// so a rate hovering at a boundary does not flip the picture size back and forth.
-const STEP_DOWN: [u32; 2] = [450_000, 850_000];
+const STEP_DOWN: [u32; 2] = [450_000, 1_100_000];
 /// How long a rate has to hold before the picture grows, the first time.
 const STEP_UP_HOLD: Duration = Duration::from_secs(4);
 /// How soon after a step up a sign of congestion means the larger picture is what the path could
@@ -82,13 +84,28 @@ const CONGESTION_HOLD: Duration = Duration::from_secs(3);
 const RISE: f64 = 1.08;
 const RISE_EVERY: Duration = Duration::from_secs(1);
 /// Reported loss above this is congestion; below `LOSS_CLEAN` the path is clean. Between the two
-/// the rate holds, since a few percent is what a healthy wireless link loses anyway.
+/// the rate is not cut, since a few percent is what a healthy wireless link loses anyway, but it
+/// holds off rising as after congestion: a peer that never asks for a packet again freezes on any
+/// loss its repair packets cannot rebuild, and in a live call the rate kept climbing through a
+/// stretch of such losses, each one a frozen picture.
 const LOSS_CONGESTED: f64 = 0.10;
 const LOSS_CLEAN: f64 = 0.02;
 /// What one round of send-queue drops costs the rate.
 const DROP_CUT: f64 = 0.7;
 /// How long a receiver estimate keeps capping the rate after the last one arrived.
 const REMB_TTL: Duration = Duration::from_secs(10);
+/// The bytes the peer must have received before what it says it receives is read: its rate starts
+/// from nothing when the video does, and read earlier it held the call at the floor for seconds.
+const RECEIVING_AFTER_BYTES: u32 = 500_000;
+/// The share of what we sent that the peer must receive for the path to count as carrying it.
+const RECEIVING_SHORT: f64 = 0.75;
+/// How far back what we sent is measured, to set beside what the peer says it receives; at least
+/// [`SENT_SPAN_MIN`] of it before anything is compared.
+const SENT_SPAN: Duration = Duration::from_secs(3);
+const SENT_SPAN_MIN: Duration = Duration::from_secs(1);
+/// The share of what the peer receives that a path falling short is sent: a little under, so the
+/// queue it built drains.
+const RECEIVING_CAP: f64 = 0.9;
 /// Our own audio streams the reports can name; a call has one, a renumbered one two.
 const AUDIO_SSRC_MEMORY: usize = 4;
 /// Round trip above the call's shortest that means a queue is filling on the path. A path at its
@@ -111,6 +128,7 @@ pub struct RateShare {
     bitrate: AtomicU32,
     tier: AtomicUsize,
     queue_drops: AtomicU32,
+    sent_bytes: AtomicU64,
 }
 
 impl Default for RateShare {
@@ -120,6 +138,7 @@ impl Default for RateShare {
             bitrate: AtomicU32::new(start.bitrate),
             tier: AtomicUsize::new(start.tier),
             queue_drops: AtomicU32::new(0),
+            sent_bytes: AtomicU64::new(0),
         }
     }
 }
@@ -135,6 +154,15 @@ impl RateShare {
     fn store(&self, setting: Setting) {
         self.bitrate.store(setting.bitrate, Ordering::Relaxed);
         self.tier.store(setting.tier, Ordering::Relaxed);
+    }
+
+    /// Encoded bytes successfully handed to the engine, excluding dropped frames.
+    pub fn note_sent(&self, bytes: usize) {
+        self.sent_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn sent_bytes(&self) -> u64 {
+        self.sent_bytes.load(Ordering::Relaxed)
     }
 
     /// The capture thread found the queue to the engine full and dropped a frame.
@@ -187,6 +215,8 @@ pub enum Reason {
     CaptureDrops,
     /// The peer's own estimate of what it can receive.
     Estimate(u32),
+    /// The peer receives only this much of our video, in bits per second: a queue on the path.
+    Receiving(u32),
     /// The round trip stood this far above the call's shortest: a queue on the path.
     Delay(Duration),
 }
@@ -219,6 +249,10 @@ pub struct RateControl {
     round_trip_floor: Option<Duration>,
     round_trip: Option<Duration>,
     delay_cut_at: Option<Instant>,
+    /// The video handed to the engine so far, at each of the peer's recent reports of what it
+    /// receives: what we actually sent over the last few seconds, which a calm picture keeps well
+    /// under the rate.
+    sent: std::collections::VecDeque<(Instant, u64)>,
     /// Our own audio SSRCs, learnt from reports that cover audio alone, so that a report covering
     /// both directions of media can be read for its video block alone.
     audio_ssrcs: Vec<u32>,
@@ -240,6 +274,7 @@ impl RateControl {
             round_trip_floor: None,
             round_trip: None,
             delay_cut_at: None,
+            sent: std::collections::VecDeque::new(),
             audio_ssrcs: Vec::new(),
             share,
         }
@@ -302,9 +337,19 @@ impl RateControl {
             self.setting.bitrate = scale(self.setting.bitrate, RISE);
             Reason::Clean
         } else {
+            if loss >= LOSS_CLEAN {
+                self.congested_at = Some(now);
+            }
             return self.restep(now, before, Reason::Loss(loss));
         };
         self.restep(now, before, reason)
+    }
+
+    /// The peer asked for a keyframe: a picture it could not rebuild, so the rate holds off rising
+    /// for a while, as after congestion. Not cut, and no ceiling remembered: an iPhone asks once
+    /// near the start of a clean call too.
+    pub fn on_picture_lost(&mut self, now: Instant) {
+        self.congested_at = Some(now);
     }
 
     /// The latest round trip and the call's shortest, for the log.
@@ -367,6 +412,41 @@ impl RateControl {
         let before = self.setting;
         self.estimate = Some((bitrate, now));
         self.restep(now, before, Reason::Estimate(bitrate))
+    }
+
+    /// What the peer says it receives of our video caps the rate, like its estimate, once it falls
+    /// well short of what we sent: the path is queueing what it cannot carry, and the picture the
+    /// peer sees freezes and then rushes to catch up. Ignored until the peer has had half a
+    /// megabyte, since its rate starts from nothing when the video does. Set beside what the
+    /// encoder actually made, never the rate: a calm picture comes out well under the rate, and
+    /// read against the rate each cap made the next one, down to the floor.
+    pub fn on_peer_receiving(&mut self, receiving: PeerReceiving, now: Instant) -> Option<Change> {
+        let sent = self.sent_rate(now)?;
+        if receiving.bytes <= RECEIVING_AFTER_BYTES
+            || receiving.bitrate == 0
+            || f64::from(receiving.bitrate) >= sent * RECEIVING_SHORT
+        {
+            return None;
+        }
+        let before = self.setting;
+        self.estimate = Some((scale(receiving.bitrate, RECEIVING_CAP), now));
+        self.restep(now, before, Reason::Receiving(receiving.bitrate))
+    }
+
+    /// The encoded video's bitrate over the last few seconds, once a second of it is known.
+    fn sent_rate(&mut self, now: Instant) -> Option<f64> {
+        self.sent.push_back((now, self.share.sent_bytes()));
+        while self
+            .sent
+            .get(1)
+            .is_some_and(|&(at, _)| now.duration_since(at) >= SENT_SPAN)
+        {
+            self.sent.pop_front();
+        }
+        let &(since, before) = self.sent.front()?;
+        let span = now.duration_since(since);
+        (span >= SENT_SPAN_MIN)
+            .then(|| (self.share.sent_bytes() - before) as f64 * 8.0 / span.as_secs_f64())
     }
 
     /// A sign of congestion: the rate holds off rising, and a step up still on probation failed.
@@ -481,6 +561,29 @@ pub fn remb_bitrate(fci: &[u8]) -> Option<u32> {
     let mantissa =
         (u64::from(fci[5] & 0x03) << 16) | (u64::from(*fci.get(6)?) << 8) | u64::from(*fci.get(7)?);
     Some(u32::try_from(mantissa << exponent.min(40)).unwrap_or(u32::MAX))
+}
+
+/// What the peer says it has received of our video, from the 24-byte WhatsApp extension it appends
+/// to its report block on our video stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerReceiving {
+    /// All the bytes received since the video started (word 0).
+    pub bytes: u32,
+    /// The rate it receives at now, in bits per second (word 5).
+    pub bitrate: u32,
+}
+
+/// Reads [`PeerReceiving`] from a report block's profile extension: big-endian 32-bit words, of
+/// which the first and the sixth are understood. `None` for one shorter than 24 bytes.
+pub fn peer_receiving(extension: &[u8]) -> Option<PeerReceiving> {
+    let word = |at: usize| {
+        let bytes = extension.get(at * 4..at * 4 + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+    Some(PeerReceiving {
+        bytes: word(0)?,
+        bitrate: word(5)?,
+    })
 }
 
 /// What the peer's feedback has asked of our video over the call, for the log.
@@ -688,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn loss_lowers_the_rate_and_a_lot_of_it_drops_the_picture_to_480p_at_15_fps() {
+    fn loss_lowers_the_rate_and_a_lot_of_it_drops_the_picture_to_480p() {
         let (mut control, share) = control();
         let now = Instant::now();
         // A quarter of the video lost: the rate comes down by an eighth.
@@ -700,7 +803,7 @@ mod tests {
         let setting = control.setting();
         assert!(setting.bitrate < 450_000, "{setting:?}");
         assert_eq!(setting.tier().name, "480p");
-        assert_eq!(setting.tier().fps, 15);
+        assert_eq!(setting.tier().fps, 25);
         assert_eq!(share.load(), setting);
         // And never below the floor.
         for step in 0..30 {
@@ -713,17 +816,37 @@ mod tests {
     fn a_few_percent_holds_the_rate_and_a_clean_path_raises_it_slowly() {
         let (mut control, _) = control();
         let now = Instant::now();
-        assert_eq!(control.on_loss(12, now), None, "5% is held, not acted on");
+        assert_eq!(control.on_loss(12, now), None, "5% is not cut");
+        assert_eq!(
+            control.on_loss(0, now + Duration::from_secs(1)),
+            None,
+            "nor followed by a rise for a while"
+        );
+        let later = now + CONGESTION_HOLD;
         let change = control
-            .on_loss(0, now)
+            .on_loss(0, later)
             .expect("a clean report raises the rate");
         assert_eq!(change.reason, Reason::Clean);
         assert_eq!(change.to.bitrate, 756_000);
         assert_eq!(
-            control.on_loss(0, now + Duration::from_millis(300)),
+            control.on_loss(0, later + Duration::from_millis(300)),
             None,
             "at most once a second"
         );
+        // Under 2% is a clean path, and rises go on.
+        assert!(control.on_loss(4, later + Duration::from_secs(1)).is_some());
+    }
+
+    /// A keyframe request is a picture the peer could not rebuild: the rate stops climbing for a
+    /// while, but is not cut.
+    #[test]
+    fn a_lost_picture_holds_the_rate_from_rising() {
+        let (mut control, _) = control();
+        let now = Instant::now();
+        control.on_picture_lost(now);
+        assert_eq!(control.on_loss(0, now + Duration::from_secs(1)), None);
+        assert_eq!(control.setting().bitrate, START_BITRATE);
+        assert!(control.on_loss(0, now + CONGESTION_HOLD).is_some());
     }
 
     #[test]
@@ -839,6 +962,69 @@ mod tests {
         );
         // An estimate that has gone quiet stops holding the rate down.
         assert!(control.on_loss(0, now + Duration::from_secs(11)).is_some());
+    }
+
+    /// A WhatsApp report extension with `bytes` in word 0 and `bitrate` in word 5.
+    fn extension(bytes: u32, bitrate: u32) -> Vec<u8> {
+        let mut extension = vec![0xee; 24];
+        extension[..4].copy_from_slice(&bytes.to_be_bytes());
+        extension[20..].copy_from_slice(&bitrate.to_be_bytes());
+        extension
+    }
+
+    #[test]
+    fn the_report_extension_says_what_the_peer_has_received() {
+        assert_eq!(
+            peer_receiving(&extension(1_234_567, 640_000)),
+            Some(PeerReceiving {
+                bytes: 1_234_567,
+                bitrate: 640_000,
+            })
+        );
+        assert_eq!(
+            peer_receiving(&extension(1_234_567, 640_000)[..23]),
+            None,
+            "too short to hold word 5"
+        );
+        assert_eq!(peer_receiving(&[]), None);
+    }
+
+    #[test]
+    fn the_peer_receiving_far_less_than_we_send_caps_the_rate() {
+        let (mut control, share) = control();
+        let start = Instant::now();
+        let receiving = |bytes, bitrate| PeerReceiving { bytes, bitrate };
+        // Nothing is compared before a second of what we sent is known.
+        assert_eq!(
+            control.on_peer_receiving(receiving(600_000, 100_000), start),
+            None
+        );
+        // A second at 600 kbit/s.
+        share.note_sent(75_000);
+        let now = start + Duration::from_secs(1);
+        // Before half a megabyte its rate is still climbing from nothing.
+        assert_eq!(
+            control.on_peer_receiving(receiving(RECEIVING_AFTER_BYTES, 100_000), now),
+            None
+        );
+        // Three quarters of what we sent is a path carrying it.
+        assert_eq!(
+            control.on_peer_receiving(receiving(600_000, 450_000), now),
+            None
+        );
+        assert_eq!(control.setting().bitrate, START_BITRATE);
+        // Less is a queue: send a little under what gets through.
+        let change = control
+            .on_peer_receiving(receiving(600_000, 400_000), now)
+            .expect("a cap");
+        assert_eq!(change.reason, Reason::Receiving(400_000));
+        assert_eq!(change.to.bitrate, 360_000);
+        assert_eq!(change.to.tier().name, "480p");
+        assert_eq!(
+            control.on_loss(0, now + Duration::from_secs(1)),
+            None,
+            "capped like an estimate"
+        );
     }
 
     #[test]
@@ -1033,5 +1219,24 @@ mod tests {
         clock.respace(15.0);
         let next = clock.stamp(start + Duration::from_millis(1066));
         assert_eq!(next, 96_000);
+    }
+    /// A calm picture leaves the encoder well under the rate. The peer receiving all of that is a
+    /// path carrying it, not a queue, however far it is under the rate.
+    #[test]
+    fn a_calm_picture_under_the_rate_is_not_read_as_a_queue() {
+        let (mut control, share) = control();
+        let start = Instant::now();
+        let receiving = |bitrate| PeerReceiving {
+            bytes: 2_000_000,
+            bitrate,
+        };
+        assert_eq!(control.on_peer_receiving(receiving(300_000), start), None);
+        for second in 1..=10 {
+            // 300 kbit/s made at a 700 kbit/s rate, and all of it received.
+            share.note_sent(37_500);
+            let now = start + Duration::from_secs(second);
+            assert_eq!(control.on_peer_receiving(receiving(300_000), now), None);
+        }
+        assert_eq!(control.setting().bitrate, START_BITRATE);
     }
 }

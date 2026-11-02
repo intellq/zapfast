@@ -125,3 +125,11 @@ disclosure of generated material. Review the manifests and these changes before
 submitting. The manifests use the current Freedesktop 26.08 runtime; the CI builder
 container is 25.08 and installs the runtime and SDK named by the manifest. The GitHub release job includes the bundle
 in `checksums.txt`. No existing release files are replaced by this change.
+
+
+Audio builds require PipeWire headers and libclang (`libpipewire-0.3-dev clang
+libclang-dev` on Debian/Ubuntu; `libpipewire clang` on Arch). Linux binaries
+link `libpipewire-0.3.so.0`, in addition to ALSA. The fork release container is
+Debian 12, matching the audio backend's supported PipeWire baseline; future
+Linux releases therefore require glibc 2.36 or newer and the PipeWire library.
+The custom call UI and the fork's updater remain unchanged.

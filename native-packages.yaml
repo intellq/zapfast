@@ -6,6 +6,9 @@ tool:
   nfpm: 2.47.0
 # Ubuntu 24.04 and Debian 13 use ALSA's t64 package name.
 libraries:
+  libpipewire-0.3.so.0:
+    deb: libpipewire-0.3-0
+    rpm: pipewire-libs
   libasound.so.2:
     deb: libasound2t64
     rpm: alsa-lib
@@ -64,7 +67,7 @@ nfpm:
       - libxi6
       - libxrandr2
       - libasound2t64
-      - libasound2-plugins
+      - libpipewire-0.3-0
       - libgcc-s1
       - libstdc++6
     rpm:
@@ -83,7 +86,7 @@ nfpm:
       - libXi
       - libXrandr
       - alsa-lib
-      - alsa-plugins-pulseaudio
+      - pipewire-libs
       - libgcc
       - libstdc++
   rpm:

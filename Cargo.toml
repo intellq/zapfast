@@ -113,15 +113,16 @@ openh264 = "0.9"
 # which openh264 does not wrap. Already included through openh264.
 openh264-sys2 = { version = "0.9", default-features = false }
 mp4 = "0.14"
-# The crmne/rodio fork (branch `zapfast`): upstream's master plus
-# MicrophoneBuilder::with_error_callback (RustAudio/rodio#931), so a
-# microphone's stream errors reach `audio::Health` instead of stderr (#507).
-# Master also carries what no release has yet: RustAudio/rodio#833, without
-# which a video with a picture and a sound track plays a tenth of a second of
-# its sound (0.23.0 was cut from the 0.22 branch without it), and cpal 0.18,
-# whose ALSA backend recovers from an underrun instead of reporting POLLERR in
-# a loop (RustAudio/cpal#1122). Drop the pin at the first release with both.
-rodio = { git = "https://github.com/crmne/rodio", rev = "742090d57a4c83b23bd990ba0dcf939d09dbeb94", default-features = false, features = ["playback", "recording", "mp3", "mp4", "wav", "vorbis"] }
+# rodio only decodes and mixes; fastframe-audio owns the devices. Keep this
+# pin for RustAudio/rodio#833, required by WhatsApp MP4 audio playback.
+rodio = { git = "https://github.com/crmne/rodio", rev = "742090d57a4c83b23bd990ba0dcf939d09dbeb94", default-features = false, features = ["mp3", "mp4", "wav", "vorbis"] }
+# Device I/O is independent of egui. Keep the UI foundation pinned while
+# migrating audio, preserving the fork's custom call windows and Wayland DnD.
+fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.15.4" }
+# Lock-free captured audio and the reference for the local echo canceller.
+rtrb = "0.3"
+sonora = "0.2"
+sonora-aec3 = "0.2"
 # rodio's own copy, named to decode a video's AAC track that `mp4` reads:
 # symphonia 0.5's MP4 reader refuses the sound of WhatsApp's videos (#265).
 symphonia = { version = "0.5.5", default-features = false, features = ["aac"] }
@@ -135,8 +136,9 @@ webp-animation = "0.10"
 # Encodes stickers made from pictures as still lossy WebP. Already included
 # through webp-animation, whose animation encoder always writes an animation.
 libwebp-sys2 = { version = "0.2", features = ["1_2"] }
-# Shared foundation of Carmine's egui apps (github.com/crmne/fastframe). Every
-# crate comes from the same revision.
+# Shared UI foundation of Carmine's egui apps (github.com/crmne/fastframe).
+# These UI crates keep one revision; the device-only audio backend above
+# is independent and does not change egui or the fork's window behavior.
 # Bundled gettext catalogs: lookups and system language detection.
 fastframe-i18n = { git = "https://github.com/crmne/fastframe", rev = "6699f993d61af09719d8d61a02a345119226b056" }
 # The icons! table, a loader that survives reduce_texture_memory, and the Lucide
