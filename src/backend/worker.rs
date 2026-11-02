@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::download::MediaType;
 use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::features::message_edit::{
@@ -56,7 +56,9 @@ mod prefetch;
 mod sticker_pace;
 mod stickers;
 
-use super::{Command, Event, GroupEdit, LinkStatus, Refusal, Unsent, Waker, read_sync::ReadSync};
+use super::{
+    Command, Event, GroupEdit, LinkStatus, Refusal, SendTurn, Unsent, Waker, read_sync::ReadSync,
+};
 use crate::app::PAGE;
 use crate::archive::Archive;
 use crate::model::{
@@ -963,6 +965,7 @@ pub async fn run(
         media_sending: HashSet::new(),
         media_uploads: HashMap::new(),
         media_cancelled: HashSet::new(),
+        send_turns: HashMap::new(),
         receipts_watch: None,
         receipts_pruned: Instant::now(),
         link_watch: Default::default(),
@@ -1288,6 +1291,8 @@ struct Worker {
     media_uploads: HashMap<(ChatId, String), Upload>,
     /// Cancelled attachments whose upload may still report back.
     media_cancelled: HashSet<(ChatId, String)>,
+    /// Per chat, resolved when the attachment queued last has gone out.
+    send_turns: HashMap<ChatId, oneshot::Receiver<()>>,
     /// The group message whose "Message info" is open.
     receipts_watch: Option<(ChatId, String)>,
     /// When receipts that never found their message were last dropped.
@@ -4096,6 +4101,12 @@ impl Worker {
         self.sticker_clicked.clear();
         self.sticker_retried.clear();
         self.sticker_arrivals = 0;
+        for (_, upload) in self.media_uploads.drain() {
+            upload.cancel();
+        }
+        self.media_sending.clear();
+        self.media_cancelled.clear();
+        self.send_turns.clear();
         // End any call the old account was on before its data is cleared. A runtime left standing
         // would keep running for an account that is gone, hold the next account's calls off, and
         // later write its record into the archive this logout is about to clear.
@@ -6930,7 +6941,12 @@ impl Worker {
                 mentions,
                 quoting,
             } => self.send_pasted_image(chat, width, height, rgba, caption, mentions, quoting),
-            Command::Outbound { chat, row, raw } => self.outbound(chat, *row, raw),
+            Command::Outbound {
+                chat,
+                row,
+                raw,
+                turn,
+            } => self.outbound(chat, *row, raw, turn),
             Command::SendSticker {
                 chat,
                 path,
@@ -7606,7 +7622,10 @@ impl Worker {
             } => self.send_voice(chat, samples, quoting, view_once),
             Command::CancelMedia { chat, message } => self.cancel_media(chat, message),
             Command::RetrySend { chat, message } => self.retry_send(chat, message),
-            Command::Staged { row } => {
+            Command::Staged { row, generation } => {
+                if generation.is_some_and(|generation| generation != self.privacy_generation) {
+                    return;
+                }
                 let (chat, id) = (row.chat.clone(), row.id.clone());
                 self.media_sending.insert((chat.clone(), id.clone()));
                 self.emit(Event::MediaSending {
@@ -10493,6 +10512,18 @@ impl Worker {
         });
     }
 
+    /// Takes the chat's next place for an attachment: the first value resolves
+    /// once the attachment queued before it has gone out or failed, and the
+    /// second goes in its `Command::Outbound` for the one queued after.
+    fn send_turn(&mut self, chat: &ChatId) -> (Option<oneshot::Receiver<()>>, SendTurn) {
+        let (done, next) = oneshot::channel();
+        let turn = SendTurn {
+            done,
+            generation: self.privacy_generation,
+        };
+        (self.send_turns.insert(chat.clone(), next), turn)
+    }
+
     /// Dispatches selected files with the first attachment carrying the caption and quote.
     fn send_files(
         &mut self,
@@ -10637,8 +10668,11 @@ impl Worker {
     ) {
         let id = client.generate_message_id().to_string();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let (previous, turn) = self.send_turn(&chat.to_owned());
+        let mut sender = self.attachment_sender(client, chat);
+        sender.order = Some((previous, turn));
         let task = tokio::spawn(send_attachment(
-            self.attachment_sender(client, chat),
+            sender,
             id.clone(),
             Arc::clone(&cancelled),
             staging,
@@ -10664,6 +10698,7 @@ impl Worker {
             chat: chat.to_owned(),
             me: self.me(),
             dir: self.dirs.media_cache_dir(),
+            order: None,
         }
     }
 
@@ -10833,6 +10868,7 @@ impl Worker {
                         chat,
                         row: Box::new(row),
                         raw,
+                        turn: None,
                     });
                 }
                 Err(error) => {
@@ -11080,6 +11116,7 @@ impl Worker {
                         chat,
                         row: Box::new(row),
                         raw,
+                        turn: None,
                     });
                 }
                 Err(error) => {
@@ -11157,6 +11194,7 @@ impl Worker {
                         chat,
                         row: Box::new(row),
                         raw,
+                        turn: None,
                     });
                 }
                 Err(error) => {
@@ -11219,6 +11257,7 @@ impl Worker {
                         chat,
                         row: Box::new(row),
                         raw,
+                        turn: None,
                     });
                 }
                 Err(error) => {
@@ -11235,8 +11274,15 @@ impl Worker {
         });
     }
 
-    /// Archives and sends an uploaded attachment message.
-    fn outbound(&mut self, chat: ChatId, row: Message, raw: Vec<u8>) {
+    /// Archives and sends an uploaded attachment message, then resolves its turn.
+    fn outbound(&mut self, chat: ChatId, row: Message, raw: Vec<u8>, turn: Option<SendTurn>) {
+        let done = match turn {
+            // Staged before a sign-out: the account it was meant for is gone.
+            // Dropping `done` lets the next one in line go.
+            Some(turn) if turn.generation != self.privacy_generation => return,
+            Some(turn) => Some(turn.done),
+            None => None,
+        };
         self.media_uploads.remove(&(chat.clone(), row.id.clone()));
         if self.media_cancelled.remove(&(chat.clone(), row.id.clone())) {
             return;
@@ -11258,15 +11304,13 @@ impl Worker {
         let raw = message.encode_to_vec();
         let id = row.id.clone();
         self.store_message(row, Some(raw), None);
-        tokio::spawn(send_outgoing(
-            client,
-            self.commands.clone(),
-            chat,
-            jid,
-            id,
-            message,
-            expiration,
-        ));
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            send_outgoing(client, commands, chat, jid, id, message, expiration).await;
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
+        });
     }
 
     /// Reports an attachment that could not go out: as a failed send when
@@ -13418,6 +13462,7 @@ struct AttachmentSender {
     chat: ChatId,
     me: String,
     dir: PathBuf,
+    order: Option<(Option<oneshot::Receiver<()>>, SendTurn)>,
 }
 
 /// Sends one attachment as the phone does: once `staging` has read and
@@ -13441,7 +13486,19 @@ async fn send_attachment(
         chat,
         me,
         dir,
+        order,
     } = sender;
+    // Serialize this chat's staging and upload together: its pending bubbles
+    // and final sends retain the same order. Other chats remain independent.
+    let turn = match order {
+        Some((previous, turn)) => {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            Some(turn)
+        }
+        None => None,
+    };
     let (context, quoted) = quote.unzip();
     let shown = async {
         let mut staged = staging.await?;
@@ -13472,6 +13529,7 @@ async fn send_attachment(
     };
     let _ = commands.send(Command::Staged {
         row: Box::new(row.clone()),
+        generation: turn.as_ref().map(|turn| turn.generation),
     });
     let outcome = async {
         let progress = Progress {
@@ -13491,6 +13549,7 @@ async fn send_attachment(
                 chat,
                 row: Box::new(row),
                 raw,
+                turn,
             });
         }
         Err(error) => {
@@ -19422,6 +19481,7 @@ mod receipt_tests {
             media_sending: HashSet::new(),
             media_uploads: HashMap::new(),
             media_cancelled: HashSet::new(),
+            send_turns: HashMap::new(),
             receipts_watch: None,
             receipts_pruned: Instant::now(),
             link_watch: Default::default(),
@@ -23950,6 +24010,82 @@ mod background_history_tests {
         }
         assert_eq!(worker.late_older.len(), LATE_OLDER_LIMIT);
         assert_eq!(worker.late_older[0].serial, 5, "the oldest go first");
+    }
+}
+
+#[cfg(test)]
+mod send_order_tests {
+    use super::*;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    #[tokio::test]
+    async fn a_staged_bubble_from_the_previous_session_is_ignored() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let chat = "1@s.whatsapp.net";
+        worker.privacy_generation = 1;
+        worker
+            .handle_command(Command::Staged {
+                row: Box::new(crate::archive::tests::message(chat, "stale", 100, true)),
+                generation: Some(0),
+            })
+            .await;
+        assert!(worker.archive.message(chat, "stale").unwrap().is_none());
+        assert!(worker.media_sending.is_empty());
+        assert!(events.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn attachments_to_one_chat_go_out_one_after_another() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let chat: ChatId = "1@s.whatsapp.net".into();
+        let (first_waits, first) = worker.send_turn(&chat);
+        assert!(first_waits.is_none());
+        let (second_waits, _second) = worker.send_turn(&chat);
+        let mut second_waits = second_waits.expect("the second waits for the first");
+        assert!(matches!(second_waits.try_recv(), Err(TryRecvError::Empty)));
+        let (other_waits, _) = worker.send_turn(&"2@s.whatsapp.net".into());
+        assert!(other_waits.is_none(), "another chat does not wait");
+        first.done.send(()).unwrap();
+        assert!(second_waits.try_recv().is_ok());
+    }
+
+    #[test]
+    fn an_attachment_that_cannot_go_out_lets_the_next_one_go() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let chat: ChatId = "1@s.whatsapp.net".into();
+        let (_, turn) = worker.send_turn(&chat);
+        let (next, _) = worker.send_turn(&chat);
+        let mut next = next.unwrap();
+        let row = crate::archive::tests::message(&chat, "attachment", 100, true);
+        // The test worker has no client, so `outbound` gives up and drops `done`.
+        worker.outbound(chat, row, Vec::new(), Some(turn));
+        assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn an_attachment_staged_before_a_sign_out_is_dropped() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let chat: ChatId = "1@s.whatsapp.net".into();
+        let (_, turn) = worker.send_turn(&chat);
+        let (next, _) = worker.send_turn(&chat);
+        let mut next = next.unwrap();
+        worker.privacy_generation = worker.privacy_generation.wrapping_add(1);
+        let row = crate::archive::tests::message(&chat, "attachment", 100, true);
+        worker.outbound(chat.clone(), row, Vec::new(), Some(turn));
+        assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
+        // Dropped before the connection is looked at, so nothing is reported.
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::Error(_)))
+        );
+        assert!(
+            worker
+                .archive
+                .message(&chat, "attachment")
+                .unwrap()
+                .is_none()
+        );
     }
 }
 

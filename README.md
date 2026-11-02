@@ -65,6 +65,9 @@ sozinho a partir das Releases do fork (não das do upstream).
 - **Seleção em conversas longas:** o texto selecionado mantém seus extremos
   registrados sem recalcular todo o histórico; arrastar e copiar continua
   estável ao rolar ou sair com o ponteiro da janela.
+- **Anexos na ordem escolhida:** arquivos e imagens coladas seguem a ordem
+  em que foram adicionados, com legenda e resposta no primeiro item. O envio
+  de anexos é sequencial por conversa, preservando cancelar e tentar novamente.
 - **Histórico e envios:** edições antigas que chegam criptografadas são
   recuperadas pela biblioteca sob o identificador original. Recibos de
   mensagens posteriores não marcam envios pendentes como entregues ou lidos.
