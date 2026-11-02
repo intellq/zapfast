@@ -55,6 +55,8 @@ pub fn populate(app: &mut App) -> Result<()> {
         gifs.push(Gif {
             id: format!("tour-{index}"),
             still: Some(still),
+            animated: None,
+            animated_source: None,
             mp4: String::new(),
             width: 320,
             height: 240,
