@@ -133,6 +133,39 @@ async fn with_attachment_deadline<T>(
         .unwrap_or_else(|_| Err(tr("Download timed out").to_owned()))
 }
 
+/// A download may read the CDN while anonymous, but must not ask another
+/// device to upload expired media. Keep both its starting mode and the live
+/// account switch: a download that began anonymously stays read-only.
+struct MediaRecovery {
+    enabled: bool,
+    anonymous: Arc<AtomicBool>,
+}
+
+impl MediaRecovery {
+    async fn after_download<T, F, R>(
+        &self,
+        result: Result<T, String>,
+        request: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(String) -> R,
+        R: std::future::Future<Output = Result<T, String>>,
+    {
+        match result {
+            Err(error)
+                if self.enabled
+                    && !self.anonymous.load(Ordering::Acquire)
+                    && ["403", "404", "410"]
+                        .iter()
+                        .any(|code| error.contains(code)) =>
+            {
+                request(error).await
+            }
+            result => result,
+        }
+    }
+}
+
 /// A streaming download sink that refuses to grow beyond the attachment limit.
 ///
 /// WhatsApp's declared file length is useful to reject an oversized attachment
@@ -866,6 +899,7 @@ pub async fn run(
         attachment_limit,
         keep_deleted: false,
         anonymous: anonymous.0,
+        anonymous_downloads: Arc::new(AtomicBool::new(anonymous.0)),
         anonymous_until: anonymous.1,
         privacy_ready: privacy_confirmed,
         privacy_confirmed,
@@ -1247,6 +1281,8 @@ struct Worker {
     keep_deleted: bool,
     /// Anonymous mode: nothing goes out for this account (see `anonymous_refuses`).
     anonymous: bool,
+    /// Live mode for download tasks, which can outlive a settings change.
+    anonymous_downloads: Arc<AtomicBool>,
     /// When anonymous mode was last turned off: older messages never get a read receipt.
     anonymous_until: Option<i64>,
     /// Private content may reach the UI.
@@ -7204,6 +7240,7 @@ impl Worker {
             Command::SetKeepDeletedMessages(keep) => self.keep_deleted = keep,
             Command::SetAnonymous { on, until } => {
                 self.anonymous = on;
+                self.anonymous_downloads.store(on, Ordering::Release);
                 self.anonymous_until = until;
                 if let Some(client) = &self.client {
                     client.set_withhold_receipts(on);
@@ -9678,6 +9715,13 @@ impl Worker {
         self.download_media(chat, id, None);
     }
 
+    fn media_recovery(&self, eligible: bool) -> MediaRecovery {
+        MediaRecovery {
+            enabled: eligible && !self.anonymous,
+            anonymous: Arc::clone(&self.anonymous_downloads),
+        }
+    }
+
     fn download_media(&mut self, chat: ChatId, id: String, card: Option<usize>) {
         if !self.downloads.insert((chat.clone(), id.clone(), card)) {
             // A click while only the picker is fetching it: the picker's
@@ -9802,7 +9846,8 @@ impl Worker {
         // A sticker only the picker wanted is not worth a re-upload request:
         // the picker fetches in the background, and each request counts
         // toward the server's rate limit (#405). A click on its bubble asks.
-        let reupload = !self.sticker_downloads.contains(&(chat.clone(), id.clone()));
+        let recovery =
+            self.media_recovery(!self.sticker_downloads.contains(&(chat.clone(), id.clone())));
         let jid = Self::jid_of(&chat);
         let row = self.archive.message(&chat, &id).ok().flatten();
         let is_from_me = row.as_ref().is_some_and(|row| row.from_me);
@@ -9859,7 +9904,7 @@ impl Worker {
                 .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
             let deadline = attachment_timeout(downloadable.file_length());
             let result = with_attachment_deadline(deadline, async {
-                match fetch_attachment(
+                let fetched = fetch_attachment(
                     &client,
                     &*downloadable,
                     &dir,
@@ -9867,61 +9912,63 @@ impl Worker {
                     attachment_limit,
                     keep_others,
                 )
-                .await
-                {
-                    Ok(path) => Ok(path),
-                    Err(error) => {
-                        let text = error.to_string();
-                        let expired = ["403", "404", "410"].iter().any(|code| text.contains(code));
-                        match (&jid, expired && reupload && !media_key.is_empty()) {
-                            (Some(jid), true) => {
-                                // Ask the phone to re-upload expired media, then retry once.
-                                let target = whatsapp_rust::MessageId::new(&id).and_then(|id| {
-                                    whatsapp_rust::MessageRef::new(
-                                        jid,
-                                        id,
-                                        participant.as_ref(),
-                                        is_from_me,
-                                    )
-                                });
-                                let (Ok(target), Ok(media_key)) =
-                                    (target, <&[u8; 32]>::try_from(media_key.as_slice()))
-                                else {
-                                    return Err(text);
-                                };
-                                let request = MediaReuploadRequest { target, media_key };
-                                match client.media_reupload().request(&request).await {
-                                    Ok(MediaRetryResult::Success { direct_path }) => {
-                                        match refreshed(direct_path) {
-                                            Some(again) => {
-                                                fetch_attachment(
-                                                    &client,
-                                                    &*again,
-                                                    &dir,
-                                                    &path,
-                                                    attachment_limit,
-                                                    keep_others,
-                                                )
-                                                .await
-                                            }
-                                            None => Err(text),
+                .await;
+                recovery
+                    .after_download(fetched, |text| {
+                        let client = &client;
+                        let jid = jid.as_ref();
+                        let id = &id;
+                        let media_key = &media_key;
+                        let refreshed = &mut refreshed;
+                        let dir = &dir;
+                        let path = &path;
+                        async move {
+                            let Some(jid) = jid else {
+                                return Err(text);
+                            };
+                            // Ask the phone to re-upload expired media, then retry once.
+                            let target = whatsapp_rust::MessageId::new(id).and_then(|id| {
+                                whatsapp_rust::MessageRef::new(
+                                    jid,
+                                    id,
+                                    participant.as_ref(),
+                                    is_from_me,
+                                )
+                            });
+                            let (Ok(target), Ok(media_key)) =
+                                (target, <&[u8; 32]>::try_from(media_key.as_slice()))
+                            else {
+                                return Err(text);
+                            };
+                            let request = MediaReuploadRequest { target, media_key };
+                            match client.media_reupload().request(&request).await {
+                                Ok(MediaRetryResult::Success { direct_path }) => {
+                                    match refreshed(direct_path) {
+                                        Some(again) => {
+                                            fetch_attachment(
+                                                client,
+                                                &*again,
+                                                dir,
+                                                path,
+                                                attachment_limit,
+                                                keep_others,
+                                            )
+                                            .await
                                         }
-                                    }
-                                    Ok(_) => {
-                                        Err(tr("No longer available on WhatsApp's servers")
-                                            .to_owned())
-                                    }
-                                    Err(_error) => {
-                                        log::info!("media re-upload was not granted");
-                                        Err(tr("No longer available on WhatsApp's servers")
-                                            .to_owned())
+                                        None => Err(text),
                                     }
                                 }
+                                Ok(_) => {
+                                    Err(tr("No longer available on WhatsApp's servers").to_owned())
+                                }
+                                Err(_error) => {
+                                    log::info!("media re-upload was not granted");
+                                    Err(tr("No longer available on WhatsApp's servers").to_owned())
+                                }
                             }
-                            _ => Err(text),
                         }
-                    }
-                }
+                    })
+                    .await
             })
             .await;
             let _ = commands.send(Command::Downloaded {
@@ -19656,6 +19703,7 @@ mod receipt_tests {
             attachment_limit: ATTACHMENT_DOWNLOAD_LIMIT,
             keep_deleted: false,
             anonymous: false,
+            anonymous_downloads: Arc::new(AtomicBool::new(false)),
             anonymous_until: None,
             privacy_ready: true,
             privacy_confirmed: true,
@@ -25418,5 +25466,166 @@ mod broadcast_tests {
             Content::REVOKED
         );
         assert!(worker.archive.message(PEER, "old").unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod anonymous_media_recovery_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    async fn attempt(
+        recovery: &MediaRecovery,
+        result: Result<u8, String>,
+        requests: &AtomicUsize,
+    ) -> Result<u8, String> {
+        recovery
+            .after_download(result, |_| async {
+                // This callback is the boundary that starts the SDK re-upload
+                // request. None of these tests contacts a server.
+                requests.fetch_add(1, Ordering::Relaxed);
+                Ok(2)
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn anonymous_expired_media_never_starts_a_reupload_request() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker
+            .handle_command(Command::SetAnonymous {
+                on: true,
+                until: None,
+            })
+            .await;
+        let recovery = worker.media_recovery(true);
+        let requests = AtomicUsize::new(0);
+        for status in [403, 404, 410] {
+            let error = format!("Download failed with status: {status}");
+            assert_eq!(
+                attempt(&recovery, Err(error.clone()), &requests).await,
+                Err(error)
+            );
+        }
+        assert_eq!(
+            attempt(&recovery, Ok(1), &requests).await,
+            Ok(1),
+            "ordinary CDN downloads still succeed"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn enabling_anonymous_during_a_download_blocks_its_later_reupload() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let recovery = worker.media_recovery(true);
+        worker
+            .handle_command(Command::SetAnonymous {
+                on: true,
+                until: None,
+            })
+            .await;
+        let requests = AtomicUsize::new(0);
+        let error = "Download failed with status: 403".to_owned();
+        assert_eq!(
+            attempt(&recovery, Err(error.clone()), &requests).await,
+            Err(error)
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn leaving_anonymous_requires_a_new_download_to_request_reupload() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker
+            .handle_command(Command::SetAnonymous {
+                on: true,
+                until: None,
+            })
+            .await;
+        let started_anonymously = worker.media_recovery(true);
+        worker
+            .handle_command(Command::SetAnonymous {
+                on: false,
+                until: Some(100),
+            })
+            .await;
+        let requests = AtomicUsize::new(0);
+        let error = "Download failed with status: 410".to_owned();
+        assert_eq!(
+            attempt(&started_anonymously, Err(error.clone()), &requests).await,
+            Err(error.clone())
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            attempt(&worker.media_recovery(true), Err(error), &requests).await,
+            Ok(2)
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn anonymous_reupload_policy_is_isolated_between_accounts() {
+        let (mut left, _, _, _) = receipt_tests::worker();
+        let (right, _, _, _) = receipt_tests::worker();
+        let left_download = left.media_recovery(true);
+        let right_download = right.media_recovery(true);
+        left.handle_command(Command::SetAnonymous {
+            on: true,
+            until: None,
+        })
+        .await;
+        let left_requests = AtomicUsize::new(0);
+        let right_requests = AtomicUsize::new(0);
+        let error = "Download failed with status: 404".to_owned();
+        assert!(
+            attempt(&left_download, Err(error.clone()), &left_requests)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            attempt(&right_download, Err(error), &right_requests).await,
+            Ok(2)
+        );
+        assert_eq!(left_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(right_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn normal_recovery_keeps_expired_media_and_picker_rules() {
+        let (worker, _, _, _) = receipt_tests::worker();
+        let requests = AtomicUsize::new(0);
+        for status in [403, 404, 410] {
+            assert_eq!(
+                attempt(
+                    &worker.media_recovery(true),
+                    Err(format!("status: {status}")),
+                    &requests
+                )
+                .await,
+                Ok(2)
+            );
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        for result in [
+            Ok(1),
+            Err("status: 500".into()),
+            Err("decode failed".into()),
+        ] {
+            assert_eq!(
+                attempt(&worker.media_recovery(true), result.clone(), &requests).await,
+                result
+            );
+        }
+        let error = "status: 403".to_owned();
+        assert_eq!(
+            attempt(&worker.media_recovery(false), Err(error.clone()), &requests).await,
+            Err(error)
+        );
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            3,
+            "success, other failures and picker fetches do not request a re-upload"
+        );
     }
 }

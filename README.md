@@ -54,6 +54,12 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Modo anônimo e mídia expirada:** downloads comuns continuam disponíveis,
+  mas um arquivo removido dos servidores não provoca pedido de recuperação de
+  mídia ao telefone enquanto o modo anônimo está ligado. Isso também vale ao ativar
+  o modo durante um download. Para pedir a recuperação, desligue o modo e
+  tente baixar novamente. Conexão e confirmações técnicas ao servidor continuam.
+
 - **Áudio e chamadas:** reprodução e gravação usam `fastframe-audio`, com
   saída compartilhada para mensagens, vídeos e sons, recuperação dos dispositivos
   e liberação quando ociosos. Chamadas têm cancelamento local de eco e vídeo
