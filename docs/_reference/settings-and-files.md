@@ -17,7 +17,8 @@ ZapFast follows each platform's conventions. On Linux:
 | Profile pictures | `~/.cache/zapfast/avatars/` | Always |
 | Stickers | `~/.cache/zapfast/stickers/` | Always |
 | GIF search stills | `~/.cache/zapfast/gifs/` | Always |
-| Last run's log | `~/.local/state/zapfast/zapfast.log` | Always |
+| Previous run’s log | `~/.local/state/zapfast/zapfast.previous.log` | Retained at restart |
+| Current run’s log | `~/.local/state/zapfast/zapfast.log` | Always |
 | Crash log | `~/.local/state/zapfast/panic.log` | Always |
 
 Back up the archive if you need its history. WhatsApp sends only recent
@@ -144,5 +145,8 @@ the one above: it stays on only if both were on.
 
 ## The log
 
-Each run replaces `zapfast.log` and records warnings and errors. Include the
-end of this file when reporting an issue.
+Each run moves `zapfast.log` to `zapfast.previous.log` before starting a new
+log. Only one earlier run is retained, so diagnostics survive restarting a
+stuck app. Demo runs leave these files alone. If rotation fails, the current
+run logs to stderr to preserve the existing file. Include the end of the
+relevant run’s file when reporting an issue.

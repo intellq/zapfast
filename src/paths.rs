@@ -246,9 +246,38 @@ impl AppDirs {
         self.state.join("archive.db")
     }
 
-    /// Current-run log, replaced at startup.
+    /// Current-run log, with the previous run moved aside at startup.
     pub fn log_file(&self) -> PathBuf {
         self.state.join("zapfast.log")
+    }
+
+    /// The run before the current one, useful after restarting a stuck app.
+    pub fn previous_log_file(&self) -> PathBuf {
+        self.state.join("zapfast.previous.log")
+    }
+
+    /// Retains one earlier run without reading its contents. Only ordinary
+    /// files are rotated; an unexpected directory or symlink is left alone.
+    pub fn rotate_log(&self) -> std::io::Result<()> {
+        let current = self.log_file();
+        match std::fs::symlink_metadata(&current) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => return Err(std::io::Error::other("current log is not a regular file")),
+        }
+        let previous = self.previous_log_file();
+        match std::fs::symlink_metadata(&previous) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(metadata) if metadata.file_type().is_file() => {
+                // Windows rename does not replace an existing destination.
+                #[cfg(windows)]
+                std::fs::remove_file(&previous)?;
+            }
+            Ok(_) => return Err(std::io::Error::other("previous log is not a regular file")),
+        }
+        std::fs::rename(current, previous)
     }
 
     /// Panic log written before process exit.
@@ -737,5 +766,81 @@ mod tests {
         );
         assert!(!account.session_db().exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::*;
+
+    #[test]
+    fn one_previous_run_survives_each_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(root.path());
+        dirs.ensure().unwrap();
+        dirs.rotate_log().unwrap();
+        assert!(!dirs.previous_log_file().exists());
+        std::fs::write(dirs.log_file(), b"first synthetic run").unwrap();
+        dirs.rotate_log().unwrap();
+        assert_eq!(
+            std::fs::read(dirs.previous_log_file()).unwrap(),
+            b"first synthetic run"
+        );
+        assert!(!dirs.log_file().exists());
+        // A restart with no current log does not erase the earlier run.
+        dirs.rotate_log().unwrap();
+        assert_eq!(
+            std::fs::read(dirs.previous_log_file()).unwrap(),
+            b"first synthetic run"
+        );
+        std::fs::write(dirs.log_file(), b"second synthetic run").unwrap();
+        dirs.rotate_log().unwrap();
+        assert_eq!(
+            std::fs::read(dirs.previous_log_file()).unwrap(),
+            b"second synthetic run"
+        );
+        assert!(!dirs.log_file().exists());
+    }
+
+    #[test]
+    fn an_unexpected_directory_preserves_both_paths() {
+        for blocked_current in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = AppDirs::under(root.path());
+            dirs.ensure().unwrap();
+            let (directory, file) = if blocked_current {
+                (dirs.log_file(), dirs.previous_log_file())
+            } else {
+                (dirs.previous_log_file(), dirs.log_file())
+            };
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(&file, b"synthetic run").unwrap();
+            assert!(dirs.rotate_log().is_err());
+            assert!(directory.is_dir());
+            assert_eq!(std::fs::read(file).unwrap(), b"synthetic run");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_symlink_is_never_followed_or_replaced() {
+        for linked_current in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = AppDirs::under(root.path());
+            dirs.ensure().unwrap();
+            let target = root.path().join("synthetic-target");
+            std::fs::write(&target, b"untouched fixture").unwrap();
+            let (link, file) = if linked_current {
+                (dirs.log_file(), dirs.previous_log_file())
+            } else {
+                (dirs.previous_log_file(), dirs.log_file())
+            };
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            std::fs::write(&file, b"synthetic run").unwrap();
+            assert!(dirs.rotate_log().is_err());
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched fixture");
+            assert_eq!(std::fs::read(file).unwrap(), b"synthetic run");
+        }
     }
 }

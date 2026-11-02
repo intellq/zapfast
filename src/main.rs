@@ -296,13 +296,14 @@ fn run() -> eframe::Result<()> {
     // directories have been created and secured successfully.
     dirs.ensure()
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    let log_rotation = if demo { Ok(()) } else { dirs.rotate_log() };
     let logging = fastframe_log::Logging::new("zapfast", env!("CARGO_PKG_VERSION"))
         .filter(default_filter)
         .panic_log(dirs.panic_log())
         .redact(redact_protocol);
     // Write desktop-session logs to disk. Demo runs use stderr so they do not
     // replace a live session's log.
-    let logging = if demo {
+    let logging = if demo || log_rotation.is_err() {
         logging
     } else {
         logging.file(dirs.log_file())
@@ -310,6 +311,11 @@ fn run() -> eframe::Result<()> {
     logging
         .init()
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    if let Err(error) = log_rotation {
+        // Keep the existing log intact when rotation fails, and use stderr
+        // for this run so initializing the logger cannot truncate it.
+        log::warn!("could not retain the previous run's log; logging to stderr: {error}");
+    }
     // Moving a single-account setup into its account folder needs the
     // keyring; when it cannot finish, the log says why.
     if !demo && let Err(error) = dirs.adopt_single_account() {

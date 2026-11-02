@@ -75,6 +75,8 @@ sozinho a partir das Releases do fork (não das do upstream).
   original para que ele chegue ao destinatário.
 - **Histórico em segundo plano:** uma conversa que não responde ao pedido
   de histórico espera sua própria nova tentativa, sem atrasar as outras.
+- **Log anterior preservado:** ao reiniciar, `zapfast.log` passa a ser
+  `zapfast.previous.log`, mantendo o diagnóstico da execução anterior.
 - **Listas de transmissão recebidas:** as mensagens aparecem na conversa de
   quem enviou, com arquivos, reações, enquetes e transcrições preservados.
   Conversas antigas de listas recebidas são reorganizadas localmente ao abrir.
@@ -1943,7 +1945,8 @@ from the environment and honors `NO_PROXY`.
 | Wallpaper image | `~/.local/state/zapfast/accounts/<id>/wallpaper.jpg` | Copy of the chosen picture for that number, or `.png`, `.webp`, `.gif`; deleted by **Remove image** |
 | Per-number settings | `~/.local/state/zapfast/accounts/<id>/settings.json` | Notifications, receipts, typing, automatic downloads, the last open chat, and the wallpaper of that number |
 | Transcription models | `~/.local/state/zapfast/whisper/` | Downloaded on the first transcription; **Delete models** in Settings, or `uninstall.sh --purge`, removes them |
-| Log of the last run | `~/.local/state/zapfast/zapfast.log` | `--verbose` for more; **Settings > Files > Log > Open** shows it in its folder when no app opens it |
+| Previous run’s log | `~/.local/state/zapfast/zapfast.previous.log` | Retains one earlier run after restarting |
+| Log of the current run | `~/.local/state/zapfast/zapfast.log` | `--verbose` for more; **Settings > Files > Log > Open** shows it in its folder when no app opens it |
 
 macOS and Windows use the standard platform directories selected by the
 `directories` crate. On first start, ZapFast moves settings, the linked session,
