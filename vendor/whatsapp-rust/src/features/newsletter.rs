@@ -30,6 +30,12 @@ use waproto::whatsapp as wa;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NewsletterError {
+    /// The poll definition failed validation.
+    #[error("{0}")]
+    Poll(#[from] super::polls::PollError),
+    /// Publishing channel content failed.
+    #[error("{0}")]
+    Send(#[from] crate::SendError),
     /// Invalid or missing target identifiers, rejected before network work.
     #[error("{0}")]
     MessageRef(#[from] crate::MessageRefError),
@@ -511,10 +517,11 @@ impl<'a> Newsletter<'a> {
             .client
             .mex()
             .execute(mex_request!(create_newsletter {
-                input: Some(create_newsletter::Input {
-                    name: Some(name.to_string()),
-                    description: description.map(str::to_string),
-                    picture: None,
+                input: Some({
+                    let mut value = create_newsletter::Input::default();
+                    value.name = Some(name.to_string());
+                    value.description = description.map(str::to_string);
+                    value
                 }),
             }))
             .await?;
@@ -590,11 +597,11 @@ impl<'a> Newsletter<'a> {
             .mex()
             .execute(mex_request!(update_newsletter {
                 newsletter_id: Some(jid.to_string()),
-                updates: Some(update_newsletter::Updates {
-                    name: name.map(str::to_string),
-                    description: description.map(str::to_string),
-                    picture: None,
-                    settings: None,
+                updates: Some({
+                    let mut value = update_newsletter::Updates::default();
+                    value.name = name.map(str::to_string);
+                    value.description = description.map(str::to_string);
+                    value
                 }),
             }))
             .await?;
@@ -861,6 +868,40 @@ impl<'a> Newsletter<'a> {
         let server_id = target.require_server_id()?;
         self.send_reaction_raw(target.chat(), server_id.get(), reaction)
             .await
+    }
+
+    /// Publish a text poll to a channel the account can post to.
+    ///
+    /// Use `selectable_count` 1 for a single answer or 0 for multiple answers.
+    /// The poll must have 2 to 12 distinct options, as with [`crate::Polls::create`].
+    /// Channel polls are plaintext and carry no message secret. Vote with
+    /// [`Self::send_poll_vote`] after obtaining the poll's server id.
+    /// The result identifies the sent stanza; it does not confirm server acceptance.
+    ///
+    /// ```no_run
+    /// # use whatsapp_rust::{Client, Jid, NewsletterError};
+    /// # async fn example(client: &Client, channel: &Jid) -> Result<(), NewsletterError> {
+    /// let options = ["Yes".to_owned(), "No".to_owned()];
+    /// let sent = client.newsletter().send_poll(channel, "Continue?", &options, 1).await?;
+    /// let poll = sent.newsletter_ref()?;
+    /// // Obtain the server id from channel history or a live update before voting.
+    /// # let _ = poll;
+    /// # Ok(()) }
+    /// ```
+    pub async fn send_poll(
+        &self,
+        jid: &Jid,
+        name: &str,
+        options: &[String],
+        selectable_count: u32,
+    ) -> Result<crate::SendResult, NewsletterError> {
+        if !jid.is_newsletter() {
+            return Err(NewsletterError::InvalidRequest(
+                "send_poll is only valid for newsletter (channel) JIDs".into(),
+            ));
+        }
+        let message = super::polls::build_newsletter_poll_message(name, options, selectable_count)?;
+        Ok(self.client.send_message(jid, message).await?)
     }
 
     /// Replace a poll selection using only the poll's server content id.
@@ -1717,15 +1758,14 @@ fn picture_update_variables(jid: &Jid, jpeg: Option<&[u8]>) -> update_newsletter
     let picture = jpeg
         .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
         .unwrap_or_default();
-    update_newsletter::Variables {
-        newsletter_id: Some(jid.to_string()),
-        updates: Some(update_newsletter::Updates {
-            name: None,
-            description: None,
-            picture: Some(picture),
-            settings: None,
-        }),
-    }
+    let mut value = update_newsletter::Variables::default();
+    value.newsletter_id = Some(jid.to_string());
+    value.updates = Some({
+        let mut value = update_newsletter::Updates::default();
+        value.picture = Some(picture);
+        value
+    });
+    value
 }
 
 /// Variables for `WAWebMexFetchNewsletterJobQuery`, addressing a channel by
@@ -1735,54 +1775,58 @@ fn picture_update_variables(jid: &Jid, jpeg: Option<&[u8]>) -> update_newsletter
 /// WA Web puts each behind a feature flag and sends the flag's value either
 /// way. `view_role` is `GUEST` because WA Web maps an absent role to it.
 fn newsletter_variables(key: &str, key_type: &str) -> fetch_newsletter::Variables {
-    fetch_newsletter::Variables {
-        input: Some(fetch_newsletter::Input {
-            key: Some(key.to_string()),
-            r#type: Some(key_type.to_string()),
-            view_role: Some("GUEST".into()),
-        }),
-        fetch_viewer_metadata: Some(true),
-        fetch_full_image: Some(true),
-        fetch_creation_time: Some(true),
-        fetch_pinned_messages: Some(false),
-        fetch_status_metadata: Some(false),
-        fetch_wamo_sub: Some(false),
-    }
+    let mut value = fetch_newsletter::Variables::default();
+    value.input = Some({
+        let mut value = fetch_newsletter::Input::default();
+        value.key = Some(key.to_string());
+        value.r#type = Some(key_type.to_string());
+        value.view_role = Some("GUEST".into());
+        value
+    });
+    value.fetch_viewer_metadata = Some(true);
+    value.fetch_full_image = Some(true);
+    value.fetch_creation_time = Some(true);
+    value.fetch_pinned_messages = Some(false);
+    value.fetch_status_metadata = Some(false);
+    value.fetch_wamo_sub = Some(false);
+    value
 }
 
 fn delete_variables(jid: &Jid) -> delete_newsletter::Variables {
-    delete_newsletter::Variables {
-        newsletter_id: Some(jid.to_string()),
-    }
+    let mut value = delete_newsletter::Variables::default();
+    value.newsletter_id = Some(jid.to_string());
+    value
 }
 
 fn change_owner_variables(jid: &Jid, user: &Jid) -> change_newsletter_owner::Variables {
-    change_newsletter_owner::Variables {
-        newsletter_id: Some(jid.to_string()),
-        user_id: Some(user.to_string()),
-    }
+    let mut value = change_newsletter_owner::Variables::default();
+    value.newsletter_id = Some(jid.to_string());
+    value.user_id = Some(user.to_string());
+    value
 }
 
 fn demote_admin_variables(jid: &Jid, user: &Jid) -> demote_newsletter_admin::Variables {
-    demote_newsletter_admin::Variables {
-        newsletter_id: Some(jid.to_string()),
-        user_id: Some(user.to_string()),
-    }
+    let mut value = demote_newsletter_admin::Variables::default();
+    value.newsletter_id = Some(jid.to_string());
+    value.user_id = Some(user.to_string());
+    value
 }
 
 fn admin_info_variables(jid: &Jid) -> fetch_newsletter_admin_info::Variables {
-    fetch_newsletter_admin_info::Variables {
-        newsletter_id: Some(jid.to_string()),
-    }
+    let mut value = fetch_newsletter_admin_info::Variables::default();
+    value.newsletter_id = Some(jid.to_string());
+    value
 }
 
 fn followers_variables(jid: &Jid, count: u32) -> fetch_newsletter_followers::Variables {
-    fetch_newsletter_followers::Variables {
-        input: Some(fetch_newsletter_followers::Input {
-            newsletter_id: Some(jid.to_string()),
-            count: Some(count.into()),
-        }),
-    }
+    let mut value = fetch_newsletter_followers::Variables::default();
+    value.input = Some({
+        let mut value = fetch_newsletter_followers::Input::default();
+        value.newsletter_id = Some(jid.to_string());
+        value.count = Some(count.into());
+        value
+    });
+    value
 }
 
 fn mute_user_setting_variables(jid: &Jid, mute_type: &str, muted: bool) -> serde_json::Value {
@@ -3731,6 +3775,123 @@ mod tests {
             .await;
         assert!(matches!(repeated, Err(NewsletterError::InvalidRequest(_))));
 
+        assert_eq!(transport.sent_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn send_poll_publishes_plaintext_without_a_secret() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let jid = newsletter_jid();
+        let options = vec!["Yes".to_owned(), "No".to_owned(), "Maybe".to_owned()];
+        for (index, count) in [1, 0].into_iter().enumerate() {
+            let result = client
+                .newsletter()
+                .send_poll(&jid, "Question?", &options, count)
+                .await
+                .expect("publish poll");
+            let sent = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let node = sent.get();
+            assert_eq!(node.tag.as_ref(), "message");
+            assert_eq!(node.attrs().jid("to"), jid);
+            assert_eq!(
+                node.attrs().required_string("id").unwrap(),
+                result.message_id.as_str()
+            );
+            assert_eq!(node.attrs().required_string("type").unwrap(), "poll");
+            assert!(node.attrs().optional_u64("server_id").is_none());
+            assert!(node.get_optional_child("enc").is_none());
+            assert!(node.get_optional_child("participants").is_none());
+            let meta = node.get_optional_child("meta").unwrap();
+            assert_eq!(
+                meta.attrs().required_string("polltype").unwrap(),
+                "creation"
+            );
+            assert_eq!(meta.attrs().required_string("contenttype").unwrap(), "text");
+            let plaintext = node.get_optional_child("plaintext").unwrap();
+            assert!(plaintext.attrs().optional_string("mediatype").is_none());
+            let NodeContentRef::Bytes(bytes) = plaintext.content.as_ref().unwrap() else {
+                panic!("poll payload must be protobuf bytes");
+            };
+            let message = waproto::codec::message_decode(bytes.as_ref()).unwrap();
+            assert_eq!(message, *result.message);
+            assert!(message.message_context_info.is_unset());
+            assert!(message.poll_creation_message_v2.is_unset());
+            let poll = if count == 1 {
+                assert!(message.poll_creation_message.is_unset());
+                message.poll_creation_message_v3.as_option().unwrap()
+            } else {
+                assert!(message.poll_creation_message_v3.is_unset());
+                message.poll_creation_message.as_option().unwrap()
+            };
+            assert_eq!(poll.name.as_deref(), Some("Question?"));
+            assert_eq!(poll.selectable_options_count, Some(count));
+            assert_eq!(
+                poll.poll_content_type,
+                Some(wa::message::PollContentType::TEXT)
+            );
+            assert!(poll.enc_key.is_none());
+            assert!(poll.context_info.is_unset());
+            assert!(poll.correct_answer.is_unset());
+            assert_eq!(
+                poll.options
+                    .iter()
+                    .map(|o| o.option_name.as_deref().unwrap())
+                    .collect::<Vec<_>>(),
+                ["Yes", "No", "Maybe"]
+            );
+            assert!(poll.options.iter().all(|o| o.option_hash.is_none()));
+        }
+    }
+
+    #[tokio::test]
+    async fn send_poll_rejects_invalid_inputs_before_sending() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let options = vec!["Yes".to_owned(), "No".to_owned()];
+        for target in [
+            "123456789@s.whatsapp.net",
+            "123456@g.us",
+            "123456@broadcast",
+            "status@broadcast",
+        ] {
+            let jid: Jid = target.parse().unwrap();
+            assert!(matches!(
+                client.newsletter().send_poll(&jid, "Q", &options, 1).await,
+                Err(NewsletterError::InvalidRequest(_))
+            ));
+        }
+        let jid = newsletter_jid();
+        for (options, count) in [
+            (vec![], 1),
+            (vec!["A".into(), " ".into()], 1),
+            (vec!["A".into()], 1),
+            ((0..13).map(|i| i.to_string()).collect(), 1),
+            (vec!["A".into(), "A".into()], 1),
+            (options.clone(), 2),
+            (options.clone(), 3),
+        ] {
+            assert!(matches!(
+                client
+                    .newsletter()
+                    .send_poll(&jid, "Q", &options, count)
+                    .await,
+                Err(NewsletterError::Poll(crate::PollError::InvalidPoll(_)))
+            ));
+        }
+        assert!(matches!(
+            client.newsletter().send_poll(&jid, " ", &options, 1).await,
+            Err(NewsletterError::Poll(crate::PollError::InvalidPoll(_)))
+        ));
+        for target in ["123456@newsletter", "123456@broadcast", "status@broadcast"] {
+            let jid: Jid = target.parse().unwrap();
+            assert!(matches!(
+                client.polls().create(&jid, "Q", &options, 1).await,
+                Err(crate::PollError::Send(crate::SendError::InvalidRequest(_)))
+            ));
+            assert!(matches!(
+                client.polls().create_quiz(&jid, "Q", &options, 0).await,
+                Err(crate::PollError::Send(crate::SendError::InvalidRequest(_)))
+            ));
+        }
         assert_eq!(transport.sent_count(), 0);
     }
 }

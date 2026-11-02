@@ -16,7 +16,7 @@ pub struct IdentityTags {
 impl Client {
     /// Whether a finished connection will be retried by [`Self::run`].
     pub fn auto_reconnect_enabled(&self) -> bool {
-        self.enable_auto_reconnect.load(Ordering::Acquire)
+        self.session_state.load(Ordering::Acquire)
     }
 
     /// Change the reconnect preference without closing the current connection.
@@ -26,13 +26,13 @@ impl Client {
     /// shut down or resume a paused session. Re-enabling cannot clear a terminal
     /// shutdown or protocol verdict; construct a new Client for a new session.
     pub fn set_auto_reconnect(&self, enabled: bool) {
-        if self.enable_auto_reconnect.swap(enabled, Ordering::AcqRel) != enabled {
+        if self.session_state.swap(enabled, Ordering::AcqRel) != enabled {
             self.notify_session_state();
         }
     }
 
     pub(crate) fn stop_auto_reconnect_permanently(&self) {
-        self.enable_auto_reconnect.stop_permanently();
+        self.session_state.stop_permanently();
         self.notify_session_state();
     }
 
@@ -48,15 +48,8 @@ impl Client {
     /// [`ClientBuilder::with_enc_handler`] or [`ClientBuilder::with_enc_handler_arc`].
     pub fn has_enc_handler(&self, payload_type: &str) -> bool {
         self.custom_enc_handlers
-            .get()
+            .as_ref()
             .is_some_and(|handlers| handlers.contains_key(payload_type))
-    }
-
-    pub(crate) fn install_enc_handlers(
-        &self,
-        handlers: HashMap<String, Arc<dyn EncHandler>>,
-    ) -> bool {
-        self.custom_enc_handlers.set(handlers).is_ok()
     }
 
     pub(crate) fn initialized_group_cache(&self) -> Option<&Arc<GroupCache>> {
@@ -66,11 +59,11 @@ impl Client {
     pub(crate) fn get_group_cache(&self) -> &Arc<GroupCache> {
         self.group_cache.get_or_init(|| {
             debug!("Initializing Group Cache for the first time.");
-            Arc::new(
-                self.cache_config
-                    .group_cache
-                    .build_typed_ttl(self.cache_config.group_cache_store.clone(), "group"),
-            )
+            Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
+                self.cache_config.group_cache_store.clone(),
+                "group",
+                &self.runtime,
+            ))
         })
     }
 
@@ -339,24 +332,6 @@ impl Client {
         self.resend_rate_limiter.set_rate(burst, refill_per_min);
     }
 
-    /// Register a [`RetryAdmission`] policy: an opt-in gate that can drop inbound
-    /// group/status retry receipts from other accounts before any repair work
-    /// runs. Unset (the default) admits every receipt, matching WhatsApp Web,
-    /// with zero overhead on the receive path.
-    ///
-    /// Set once, before connecting; a later call is ignored and returns `false`
-    /// (the already-registered policy stays in effect). Live tuning belongs
-    /// inside the policy itself (e.g. atomics), not in re-registration. See
-    /// `examples/retry_quarantine.rs`.
-    ///
-    /// [`RetryAdmission`]: crate::types::retry_admission::RetryAdmission
-    pub fn set_retry_admission(
-        &self,
-        policy: Arc<dyn crate::types::retry_admission::RetryAdmission>,
-    ) -> bool {
-        self.retry_admission.set(policy).is_ok()
-    }
-
     /// intellq fork: withhold receipts (off by default). On, a message from someone
     /// else is only acknowledged to the server, so it is not redelivered, and
     /// nothing reaches its sender: no delivery receipt (not even `inactive`,
@@ -375,8 +350,23 @@ impl Client {
     /// headers and AEAD tags included; handshake and TLS/WebSocket overhead
     /// excluded), so two clients in one process can be compared directly.
     pub fn stats(&self) -> StatsSnapshot {
-        let mut snapshot = self.stats.snapshot();
-        snapshot.reconnect_errors = self.auto_reconnect_errors.load(Ordering::Relaxed);
+        let mut snapshot = {
+            #[cfg(feature = "instance-clock")]
+            {
+                if let Some(clock) = self.runtime.instance_clock() {
+                    self.stats.snapshot_with_clock(|| {
+                        clock
+                            .reading()
+                            .expect("clock implementation returned an invalid calendar time")
+                    })
+                } else {
+                    self.stats.snapshot()
+                }
+            }
+            #[cfg(not(feature = "instance-clock"))]
+            self.stats.snapshot()
+        };
+        snapshot.reconnect_errors = self.reconnect_errors(Ordering::Relaxed);
         snapshot.resends_throttled = self.resend_rate_limiter.throttled_total();
         snapshot.messages_suppressed_duplicate =
             self.duplicate_dispatch_suppressed.load(Ordering::Relaxed);
@@ -447,6 +437,11 @@ impl Client {
         let group_distribution_locks = self.group_distribution_locks.capacity_stats().await;
         // One awaited walk: a lane's queue length is a channel counter, so this
         // reads each lane once and allocates nothing.
+        let (inbound_chat_budgets, inbound_chat_charged_bytes, inbound_ack_charged_bytes) = self
+            .inbound_queues
+            .get()
+            .map(|q| q.memory_stats())
+            .unwrap_or_default();
         let (chat_lanes, chat_lane_backlog) = self
             .chat_lanes
             .fold_entries((0u64, 0u64), |(lanes, backlog), _, lane| {
@@ -476,6 +471,15 @@ impl Client {
                 ),
                 None => (0, 0),
             };
+        // `get()` for the same reason: a client that never received a
+        // recovery reply has nothing queued and builds nothing here.
+        let (
+            app_state_unrequested_recoveries_queued,
+            app_state_unrequested_recoveries_queued_bytes,
+        ) = self
+            .snapshot_recovery
+            .get()
+            .map_or((0, 0), |state| state.queued_unrequested());
         let offline_receipt_buffer = {
             let buffer = self
                 .offline_receipt_buffer
@@ -533,7 +537,7 @@ impl Client {
                         .unwrap_or(u64::MAX),
                     )
                 });
-        let subsystems = subsystem::memory(&self.subsystems);
+        let subsystems = subsystem::memory(&self.subsystems, || self.runtime.monotonic_time());
         #[cfg(feature = "plugins")]
         let plugin_stats = self.plugin_stats();
         #[cfg(feature = "plugins")]
@@ -613,6 +617,9 @@ impl Client {
             ensure_inflight: self.ensure_inflight.len() as u64,
             group_metadata_inflight: self.group_metadata_inflight.len() as u64,
             chat_lanes,
+            inbound_chat_budgets,
+            inbound_chat_charged_bytes,
+            inbound_ack_charged_bytes,
             pending_call_offers: self.pending_call_offers.len() as u64,
             chat_lane_backlog,
             group_distribution_locks: group_distribution_locks.entries,
@@ -621,7 +628,11 @@ impl Client {
             resend_rate_limiter_chats: self.resend_rate_limiter.entry_count_async().await,
             session_recreate_history: self.session_recreate_history.entry_count_async().await,
             skdm_warm_memo: self.skdm_warm_memo.entry_count_async().await,
-            transport_ack_queue: self.transport_ack_queue.get().map_or(0, |tx| tx.len()),
+            transport_ack_queue: self
+                .inbound_queues
+                .get()
+                .and_then(|q| q.ack_queue.get())
+                .map_or(0, |tx| tx.len()),
             delivery_receipt_queue: self.delivery_receipt_queue.get().map_or(0, |tx| tx.len()),
             response_waiters,
             node_waiters: self.node_waiter_count.load(Ordering::Relaxed),
@@ -634,6 +645,8 @@ impl Client {
             app_state_key_requests,
             app_state_key_cache,
             app_state_recovery_requests,
+            app_state_unrequested_recoveries_queued,
+            app_state_unrequested_recoveries_queued_bytes,
             app_state_syncing,
             status_privacy,
             signal_sessions,
@@ -662,7 +675,7 @@ impl Client {
                 plugin_event_router.queued_payload_bytes,
             ),
             chatstate_handlers,
-            custom_enc_handlers: self.custom_enc_handlers.get().map_or(0, |m| m.len()),
+            custom_enc_handlers: self.custom_enc_handlers.as_ref().map_or(0, |m| m.len()),
             stanza_interceptors: self.stanza_interceptors().len(),
             core_event_handlers: self.core.event_bus.memory_stats(),
         }

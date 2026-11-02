@@ -157,7 +157,7 @@ impl Client {
         slot: (usize, &'static str, u8),
         plaintext: &bytes::Bytes,
     ) {
-        if self.inbound_durability_hook.get().is_some() {
+        if self.inbound_journal_enabled() {
             self.inbound_commit_batch.live_retention.stage_owned(
                 info,
                 producer,
@@ -169,7 +169,7 @@ impl Client {
 
     #[inline(never)]
     pub(super) fn finish_retained_raw(&self, origin: raw_pending::DeliveryOrigin) {
-        if self.inbound_durability_hook.get().is_some() {
+        if self.inbound_journal_enabled() {
             self.inbound_commit_batch.live_retention.finish_raw(origin);
         }
     }
@@ -290,6 +290,12 @@ impl Client {
         }
         let sender_encryption_jid = self.resolve_encryption_jid(&info.source.sender).await;
 
+        let ack_recipient = if info.source.recipient.is_none() {
+            nr.attrs().optional_jid("recipient")
+        } else {
+            None
+        };
+
         let unavailable_node = nr.get_optional_child("unavailable");
 
         if all_enc_nodes.is_empty() && unavailable_node.is_none() {
@@ -362,7 +368,9 @@ impl Client {
                     client.run_pdo_request(&info2).await
                 };
                 if !skip_ack && should_ack {
-                    client.send_transport_ack(&info2).await;
+                    client
+                        .send_transport_ack(&info2, ack_recipient.as_ref())
+                        .await;
                 }
             });
             return None;
@@ -379,7 +387,7 @@ impl Client {
         // Custom enc handlers are set once at Bot::build and immutable after, so
         // read the map lock-free once instead of acquiring an async RwLock guard
         // per enc node. `None` (the common zero-handler bot) skips the lookup.
-        let custom_enc_handlers = self.custom_enc_handlers.get();
+        let custom_enc_handlers = self.custom_enc_handlers.as_ref();
 
         for (enc_index, enc_node) in all_enc_nodes.iter().enumerate() {
             max_sender_retry_count = max_sender_retry_count.max(sender_retry_count(enc_node));
@@ -526,6 +534,7 @@ impl Client {
             } else {
                 crate::types::events::DecryptFailMode::Show
             },
+            ack_recipient,
         })
     }
 
@@ -547,6 +556,7 @@ impl Client {
             bot_payloads,
             max_sender_retry_count,
             decrypt_fail_mode,
+            ack_recipient,
         } = msg;
 
         // Acquire the global processing permit (1 during offline sync, N after).
@@ -589,7 +599,7 @@ impl Client {
 
         let stanza_origin = raw_pending::StanzaOrigin::new();
         let mut receipt_producer = None;
-        if self.inbound_durability_hook().is_some()
+        if self.inbound_journal_enabled()
             && self.inbound_commit_batch.is_active()
             && self.inbound_commit_batch.has_entries()
             && self
@@ -601,7 +611,7 @@ impl Client {
             wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
             return;
         }
-        if self.inbound_durability_hook().is_some()
+        if self.inbound_journal_enabled()
             && self
                 .inbound_commit_batch
                 .live_retention
@@ -637,7 +647,7 @@ impl Client {
         }
         // Admission precedes every ratchet mutation. Refusal leaves ciphertext
         // untouched for server redelivery; reset never evicts a retained live row.
-        let _live_admission = if self.inbound_durability_hook().is_some() {
+        let _live_admission = if self.inbound_journal_enabled() {
             if let Err(error) = self.persist_live_retained_before_decrypt(&info).await {
                 wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
                 log::warn!(
@@ -689,7 +699,7 @@ impl Client {
             None
         };
         // Scope only receipts; predecessor hooks continue streaming.
-        if receipt_producer.is_none() && self.inbound_durability_hook().is_some() {
+        if receipt_producer.is_none() && self.inbound_journal_enabled() {
             receipt_producer = match self
                 .inbound_commit_batch
                 .live_retention
@@ -738,6 +748,7 @@ impl Client {
                     &info,
                     &sender_encryption_jid,
                     decrypt_fail_mode,
+                    ack_recipient.as_ref(),
                     stanza_origin,
                 )
                 .await
@@ -759,7 +770,7 @@ impl Client {
             }
             SessionBatchOutcome::default()
         };
-        if session_outcome.had_failure && self.inbound_durability_hook.get().is_some() {
+        if session_outcome.had_failure && self.inbound_journal_enabled() {
             self.inbound_commit_batch.live_retention.fail_receipt(&info);
         }
         let session_decrypted_successfully = session_outcome.decrypted;
@@ -792,6 +803,7 @@ impl Client {
                         &info,
                         &sender_encryption_jid,
                         decrypt_fail_mode,
+                        ack_recipient.as_ref(),
                         stanza_origin,
                     )
                     .await
@@ -829,7 +841,7 @@ impl Client {
                 }
                 // Only show warning if session messages actually FAILED (not duplicates)
                 if !session_had_duplicates {
-                    if info.is_expired_status() {
+                    if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         log::debug!(
                             "[msg:{}] Silently dropping expired status from {}",
                             info.id,
@@ -953,6 +965,7 @@ impl Client {
             info,
             sender_encryption_jid,
             decrypt_fail_mode,
+            None,
             raw_pending::StanzaOrigin::new(),
         )
         .await
@@ -964,6 +977,7 @@ impl Client {
         info: &Arc<MessageInfo>,
         sender_encryption_jid: &Jid,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        ack_recipient: Option<&Jid>,
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> SessionBatchOutcome {
         // Decrypt and projection are sequential phases. Keeping their state in
@@ -974,6 +988,7 @@ impl Client {
                 info,
                 sender_encryption_jid,
                 decrypt_fail_mode,
+                ack_recipient,
                 stanza_origin,
             ));
             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
@@ -1043,6 +1058,7 @@ impl Client {
         info: &Arc<MessageInfo>,
         sender_encryption_jid: &Jid,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        ack_recipient: Option<&Jid>,
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> (
         SessionBatchOutcome,
@@ -1448,6 +1464,7 @@ impl Client {
                                                     info,
                                                     RetryReason::InvalidKeyId,
                                                     decrypt_fail_mode,
+                                                    ack_recipient,
                                                 )
                                                 .await;
                                         }
@@ -1489,6 +1506,7 @@ impl Client {
                                             info,
                                             RetryReason::InvalidKey,
                                             decrypt_fail_mode,
+                                            ack_recipient,
                                         )
                                         .await;
                                 }
@@ -1569,7 +1587,12 @@ impl Client {
                             terminal.unwrap_or(EncDecryptFailureReason::NoSession),
                         );
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(info, RetryReason::NoSession, decrypt_fail_mode)
+                            .handle_decrypt_failure(
+                                info,
+                                RetryReason::NoSession,
+                                decrypt_fail_mode,
+                                ack_recipient,
+                            )
                             .await;
                         continue;
                     } else if matches!(
@@ -1648,7 +1671,7 @@ impl Client {
                             terminal.unwrap_or(failure),
                         );
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(info, reason, decrypt_fail_mode)
+                            .handle_decrypt_failure(info, reason, decrypt_fail_mode, ack_recipient)
                             .await;
                         continue;
                     } else if matches!(e, SignalProtocolError::InvalidPreKeyId) {
@@ -1715,6 +1738,7 @@ impl Client {
                                 info,
                                 RetryReason::InvalidKeyId,
                                 decrypt_fail_mode,
+                                ack_recipient,
                             )
                             .await;
                         continue;
@@ -1742,6 +1766,7 @@ impl Client {
                                 info,
                                 RetryReason::InvalidKeyId,
                                 decrypt_fail_mode,
+                                ack_recipient,
                             )
                             .await;
                         continue;
@@ -1795,6 +1820,7 @@ impl Client {
         info: &Arc<MessageInfo>,
         _sender_encryption_jid: &Jid,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        ack_recipient: Option<&Jid>,
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> Result<(), DecryptionError> {
         if payloads.is_empty() {
@@ -1919,7 +1945,7 @@ impl Client {
                         enc_type,
                         EncDecryptFailureReason::NoSenderKey,
                     );
-                    if info.is_expired_status() {
+                    if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         log::debug!(
                             "[msg:{}] Skipping retry for expired status from {}",
                             info.id,
@@ -1946,8 +1972,13 @@ impl Client {
                         self.handle_unknown_device_sync(info).await;
                     }
 
-                    self.handle_decrypt_failure(info, retry_reason, decrypt_fail_mode)
-                        .await;
+                    self.handle_decrypt_failure(
+                        info,
+                        retry_reason,
+                        decrypt_fail_mode,
+                        ack_recipient,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     // Envelope and storage failures are named by the shared
@@ -1967,7 +1998,7 @@ impl Client {
                             reason => reason,
                         },
                     );
-                    if info.is_expired_status() {
+                    if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         log::debug!(
                             "[msg:{}] Ignoring decrypt error for expired status from {}: {:?}",
                             info.id,
@@ -1988,7 +2019,7 @@ impl Client {
                             sender_key_name.sender_id(),
                             e
                         );
-                        self.handle_decrypt_failure(info, reason, decrypt_fail_mode)
+                        self.handle_decrypt_failure(info, reason, decrypt_fail_mode, ack_recipient)
                             .await;
                         continue;
                     }
@@ -2180,8 +2211,7 @@ impl Client {
         // Retain the exact unpadded carrier before detached-history decode,
         // DSM unwrapping or consumer projection construction can discard it.
         let carrier = self
-            .inbound_durability_hook()
-            .is_some()
+            .inbound_journal_enabled()
             .then(|| u32::try_from(enc_index).map(|index| (Some(index), source.clone())))
             .transpose()?;
         let (original_msg, history_sync_taken) =
@@ -2359,10 +2389,10 @@ impl Client {
         // history, so honour it only from self. WA Web
         // `WAWebHandleHistorySyncNotification` gates on `isMePrimaryNonLid`.
         if let Some(history_sync) = history_sync_taken {
-            if info.source.is_from_me {
+            if info.source.is_from_me && self.history_sync_durability_hook.get().is_none() {
                 self.handle_history_sync(info.id.to_string(), history_sync)
                     .await;
-            } else {
+            } else if !info.source.is_from_me {
                 warn!(
                     "[msg:{}] Dropping history_sync_notification from non-self sender {}",
                     info.id,
@@ -2409,7 +2439,7 @@ impl Client {
                     // message again: that is the documented at-least-once shape, not a
                     // suppression, so it is not counted as one.
                     let (replayed, commit_state) =
-                        if self.inbound_durability_hook().is_some() && carrier.is_some() {
+                        if self.inbound_journal_enabled() && carrier.is_some() {
                             // A consumer claim does not prove that this raw occurrence
                             // is stored. Commit it directly instead of recursively
                             // replaying the raw entry that is currently being prepared.

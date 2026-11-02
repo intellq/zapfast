@@ -1021,7 +1021,7 @@ mod tests {
                     .as_ref()
                     .and_then(Weak::upgrade)
                     .expect("installed client");
-                client.shutdown().await;
+                let _ = client.shutdown().await;
                 self.events
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1438,9 +1438,7 @@ mod tests {
             .expect("client build");
         let client = build.into_client();
         const GENERATION: u64 = 9;
-        client
-            .connection_generation
-            .store(GENERATION, Ordering::SeqCst);
+        client.set_generation_for_test(GENERATION, Ordering::SeqCst);
         let registration = client.lifecycle.as_ref().expect("lifecycle registration");
         assert!(registration.begin_scope_if_current(GENERATION, || true));
         client.dispatch_connected(GENERATION).await;
@@ -1517,7 +1515,7 @@ mod tests {
 
         let disconnect_client = Arc::clone(&client);
         let disconnect = tokio::spawn(async move {
-            disconnect_client.shutdown().await;
+            let _ = disconnect_client.shutdown().await;
         });
         tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
             .await
@@ -1594,9 +1592,7 @@ mod tests {
             .expect("client build")
             .into_client();
         const GENERATION: u64 = 13;
-        client
-            .connection_generation
-            .store(GENERATION, Ordering::SeqCst);
+        client.set_generation_for_test(GENERATION, Ordering::SeqCst);
         assert!(
             client
                 .lifecycle
@@ -1669,9 +1665,7 @@ mod tests {
             .expect("client build")
             .into_client();
         const GENERATION: u64 = 17;
-        client
-            .connection_generation
-            .store(GENERATION, Ordering::SeqCst);
+        client.set_generation_for_test(GENERATION, Ordering::SeqCst);
         assert!(
             client
                 .lifecycle
@@ -1696,7 +1690,7 @@ mod tests {
             vec!["ready-started", "ready-finished", "closed", "shutdown"]
         );
         assert!(!client.is_logged_in());
-        assert!(!client.is_ready.load(Ordering::Relaxed));
+        assert!(!client.session_ready_reached(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -1723,9 +1717,7 @@ mod tests {
                 .expect("client build")
                 .into_client();
             const GENERATION: u64 = 18;
-            client
-                .connection_generation
-                .store(GENERATION, Ordering::SeqCst);
+            client.set_generation_for_test(GENERATION, Ordering::SeqCst);
             let registration = client.lifecycle.as_ref().expect("lifecycle registration");
             assert!(registration.begin_scope_if_current(GENERATION, || true));
 
@@ -1739,10 +1731,10 @@ mod tests {
                 .scope_for(GENERATION)
                 .expect("cancelled connection scope");
             assert_eq!(scope.state(), ConnectionScopeState::Cancelled);
-            assert!(!client.is_ready.load(Ordering::Relaxed));
+            assert!(!client.session_ready_reached(Ordering::Relaxed));
 
             registration.close_scope(GENERATION);
-            registration.shutdown().await;
+            let _ = registration.shutdown().await;
             assert_eq!(
                 *lifecycle
                     .events
@@ -2087,9 +2079,7 @@ mod tests {
             .expect("client build")
             .into_client();
         const GENERATION: u64 = 37;
-        client
-            .connection_generation
-            .store(GENERATION, Ordering::SeqCst);
+        client.set_generation_for_test(GENERATION, Ordering::SeqCst);
         let registration = client.lifecycle.as_ref().expect("lifecycle registration");
         assert!(registration.begin_scope_if_current(GENERATION, || true));
         client.dispatch_connected(GENERATION).await;
@@ -2123,7 +2113,7 @@ mod tests {
         .expect("detached cleanup closed the scope");
         assert!(registration.scope_for(GENERATION).is_none());
 
-        registration.shutdown().await;
+        let _ = registration.shutdown().await;
         assert_eq!(
             lifecycle.events(),
             vec!["install", "ready:37", "closed:37", "shutdown"]
@@ -2150,9 +2140,7 @@ mod tests {
             .expect("client build")
             .into_client();
         const GENERATION: u64 = 41;
-        client
-            .connection_generation
-            .store(GENERATION, Ordering::SeqCst);
+        client.set_generation_for_test(GENERATION, Ordering::SeqCst);
         let registration = client.lifecycle.as_ref().expect("lifecycle registration");
         assert!(registration.begin_scope_if_current(GENERATION, || true));
         client.dispatch_connected(GENERATION).await;
@@ -2224,12 +2212,10 @@ mod tests {
             .into_client();
         const STALE_GENERATION: u64 = 60;
         const CURRENT_GENERATION: u64 = 62;
-        client
-            .connection_generation
-            .store(CURRENT_GENERATION, Ordering::SeqCst);
+        client.set_generation_for_test(CURRENT_GENERATION, Ordering::SeqCst);
         // Announcing now requires an authenticated session, so the fixture has to
         // be one; this test is about which generation wins, not about login.
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         let registration = client.lifecycle.as_ref().expect("lifecycle registration");
         assert!(registration.begin_scope_if_current(CURRENT_GENERATION, || true));
 
@@ -2239,17 +2225,17 @@ mod tests {
             .scope_for(CURRENT_GENERATION)
             .expect("current scope");
         assert_eq!(scope.state(), ConnectionScopeState::Open);
-        assert!(!client.is_ready.load(Ordering::Relaxed));
+        assert!(!client.session_ready_reached(Ordering::Relaxed));
         assert_eq!(lifecycle.events(), vec!["install"]);
 
         client.dispatch_connected(CURRENT_GENERATION).await;
         assert_eq!(scope.state(), ConnectionScopeState::Ready);
-        assert!(client.is_ready.load(Ordering::Relaxed));
+        assert!(client.session_ready_reached(Ordering::Relaxed));
         assert_eq!(lifecycle.events(), vec!["install", "ready:62"]);
 
         registration.cancel_scope(CURRENT_GENERATION);
         registration.close_scope(CURRENT_GENERATION);
-        registration.shutdown().await;
+        let _ = registration.shutdown().await;
         client.signal_shutdown_sync();
     }
 
@@ -2278,6 +2264,7 @@ mod tests {
             .signal_shutdown_sync();
 
         let success = wacore_binary::builder::NodeBuilder::new("success").build();
+        client.set_connected_for_test(true);
         client.handle_success(&success.as_node_ref()).await;
 
         assert!(!client.is_logged_in());
@@ -2307,7 +2294,7 @@ mod tests {
         assert!(registration.scope_for(32).is_some());
 
         registration.close_scope(32);
-        registration.shutdown().await;
+        let _ = registration.shutdown().await;
         assert_eq!(
             lifecycle.events(),
             vec!["ready:31", "ready:32", "closed:31", "closed:32", "shutdown",]
@@ -2329,7 +2316,7 @@ mod tests {
 
         let shutdown_registration = Arc::clone(&registration);
         let shutdown = tokio::spawn(async move {
-            shutdown_registration.shutdown().await;
+            let _ = shutdown_registration.shutdown().await;
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !scope.is_cancelled() {
@@ -2350,7 +2337,7 @@ mod tests {
         assert!(!registration.begin_scope_if_current(GENERATION + 1, || true));
         assert!(registration.scope_for(GENERATION + 1).is_none());
         assert!(!registration.ready(GENERATION + 1).await);
-        registration.shutdown().await;
+        let _ = registration.shutdown().await;
         assert_eq!(lifecycle.shutdowns.load(Ordering::SeqCst), 1);
     }
 
@@ -2378,7 +2365,7 @@ mod tests {
             }))
             .detach();
 
-        client.logout().await;
+        let _ = client.logout().await;
 
         assert_eq!(
             lifecycle.events(),

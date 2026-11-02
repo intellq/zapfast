@@ -14,6 +14,7 @@ use wacore::net::DisconnectReason;
 /// A host timeout does not confirm cleanup or backend I/O has stopped.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "inspect shutdown drains and persistence failures before releasing the store"]
 pub struct ShutdownReport {
     /// Pre-close inbound rows/Signal durability decision. Hook failure can
     /// still mean Completed: durable replay rows remain, not successful callbacks.
@@ -32,6 +33,7 @@ pub struct ShutdownReport {
 /// a join of the run loop, callbacks or backend owners.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "inspect deregistration and local shutdown outcomes"]
 pub struct LogoutReport {
     /// The best-effort deregistration request's actual outcome.
     pub deregistration: DeregistrationOutcome,
@@ -134,6 +136,12 @@ pub enum ConflictKind {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
+enum CleanupRequest {
+    Owner(Option<wacore::session_engine::lifecycle::TransportTicket>),
+    Orphaned,
+}
+
 struct ConnectionEnd {
     unexpected: Option<DisconnectReason>,
     terminal_reason: Option<ProtocolTerminalReason>,
@@ -175,7 +183,9 @@ impl Client {
     }
     /// WA Web `resetDelay: 30000` — only after a connection has stayed up this
     /// long is the reconnect backoff counter reset to its base.
-    pub(crate) const STABLE_CONNECTION_RESET: Duration = Duration::from_secs(30);
+    #[cfg(test)]
+    pub(crate) const STABLE_CONNECTION_RESET: Duration =
+        wacore::protocol::reconnect::STABLE_CONNECTION_RESET;
 
     /// How long a teardown waits for the socket to close before walking away
     /// from it.
@@ -244,38 +254,6 @@ impl Client {
         self.notify_connection_shutdown();
     }
 
-    /// Publish "the session is over, and no reconnect follows" as one
-    /// transition.
-    ///
-    /// The order and the `Release` are the whole point, and pair with the
-    /// `Acquire` load in [`run`](Self::run)'s expected-disconnect branch: that
-    /// branch reads `expected_disconnect` first and `is_running` second, so the
-    /// reader flag has to be cleared *before* the verdict is published. Stored
-    /// the other way round — or both `Relaxed`, as they were — the branch can
-    /// read a torn pair, see a planned end with a reader still live, and
-    /// announce a reconnect that this call has already ruled out.
-    fn publish_terminal_verdict(&self) {
-        self.is_running.store(false, Ordering::Relaxed);
-        self.expected_disconnect.store(true, Ordering::Release);
-    }
-
-    /// Forget what the connection that just ended owed the reconnect backoff.
-    ///
-    /// A planned end is not a failure, whether the application asked for it or a
-    /// protocol step like the post-pairing 515 did, so the consecutive-failure
-    /// count driving the Fibonacci delay goes back to zero. Both planned exits
-    /// call this because `stats().reconnect_errors` reports that count, and a
-    /// number that depended on which exit was taken would make a change of
-    /// branch a change of public behaviour.
-    ///
-    /// The auth timestamp is consumed for a separate reason: left standing, a
-    /// later failed connect reads this cycle's value as a "stable" connection
-    /// and resets the backoff on the strength of it.
-    fn clear_connection_backoff_state(&self) {
-        self.auto_reconnect_errors.store(0, Ordering::Relaxed);
-        self.connected_at.clear();
-    }
-
     pub(crate) fn connection_shutdown_signal(&self) -> wacore::runtime::ShutdownSignal {
         self.connection_shutdown
             .lock()
@@ -292,7 +270,7 @@ impl Client {
             .notify();
         // Also the session signal, because this is the one point every
         // connection ends through — planned or fatal. `handle_stream_error`
-        // makes a client terminal by setting `enable_auto_reconnect` and
+        // makes a client terminal by setting `session_state` and
         // `expected_disconnect` and then calling only this; work parked in
         // `await_connection` would otherwise wait for the run loop to unwind far
         // enough to announce it, and the invariant on `is_terminal` promises
@@ -309,14 +287,27 @@ impl Client {
     /// The previous notifier's subscribers have already been woken (either
     /// by notify on disconnect, or by falling out of scope).
     pub(crate) fn reset_connection_shutdown(&self) {
-        *self
+        let mut connection = self
             .connection_shutdown
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = wacore::runtime::ShutdownNotifier::new();
+            .unwrap_or_else(|p| p.into_inner());
+        connection.notify();
+        *connection = wacore::runtime::ShutdownNotifier::new();
+        self.inbound_queues().work.reopen();
+        self.inbound_queues()
+            .draining
+            .store(false, Ordering::Release);
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
-        self.expected_disconnect.load(Ordering::Relaxed) || !self.is_running.load(Ordering::Relaxed)
+        self.expected_session_disconnect(Ordering::Relaxed)
+            || !self.driver_running(Ordering::Relaxed)
+    }
+
+    /// A permanent verdict, independent of whether the host has started a run
+    /// loop or enabled reconnects. Local durable replay also works before run.
+    pub(crate) fn is_permanently_stopped(&self) -> bool {
+        self.shutdown_signal().is_fired() || self.session_state.is_terminal()
     }
 
     /// Whether the client is finished for good, as opposed to being between
@@ -343,7 +334,7 @@ impl Client {
     /// waiter parked on a connection that is never coming has no other way to
     /// learn that it should stop.
     pub(crate) fn is_terminal(&self) -> bool {
-        if self.shutdown_signal().is_fired() || self.enable_auto_reconnect.is_terminal() {
+        if self.is_permanently_stopped() {
             return true;
         }
         // The reconnect preference alone is not proof: an application may
@@ -361,9 +352,9 @@ impl Client {
         // of those with a live connection is not finished, it just never had a
         // loop to end. By the time the run loop breaks, `cleanup_connection_state`
         // has already cleared `is_connected`, so the real exit still reads as one.
-        !self.enable_auto_reconnect.load(Ordering::Relaxed)
-            && (self.expected_disconnect.load(Ordering::Relaxed)
-                || (!self.is_running.load(Ordering::Relaxed) && !self.is_socket_connected()))
+        !self.session_state.load(Ordering::Relaxed)
+            && (self.expected_session_disconnect(Ordering::Relaxed)
+                || (!self.driver_running(Ordering::Relaxed) && !self.is_socket_connected()))
     }
 
     /// Wake everything waiting on whether this client can still do work.
@@ -386,7 +377,7 @@ impl Client {
     /// alone — and announces no socket, ever again. Work parked waiting for a
     /// connection finds out here or not at all.
     pub(crate) fn stop_supervision_loop(&self) {
-        self.is_running.store(false, Ordering::Relaxed);
+        self.stop_driver_state();
         self.notify_session_state();
     }
 
@@ -395,13 +386,7 @@ impl Client {
     /// one way or the other. This is the condition `wait_for_session_ready` uses to
     /// resolve.
     fn is_fully_ready(&self) -> bool {
-        self.is_socket_connected()
-            && self.is_logged_in()
-            && self.is_ready.load(Ordering::Relaxed)
-            // A pause publishes its flag before the read loop has cleared any
-            // of the three above, so without this the waiters hand a caller the
-            // very connection the application just asked to have closed.
-            && !self.is_paused()
+        self.session_state.ready()
     }
 
     /// Dispatch the Connected event and notify waiters for the originating connection.
@@ -471,13 +456,15 @@ impl Client {
     /// consumer can observe.
     fn still_announceable(&self, expected_generation: u64) -> bool {
         self.connection_generation.load(Ordering::SeqCst) == expected_generation
-            && !self.expected_disconnect.load(Ordering::Acquire)
+            && !self.expected_session_disconnect(Ordering::Acquire)
             && !self.is_paused()
             && self.is_logged_in()
     }
 
     fn publish_connected(&self) {
-        self.is_ready.store(true, Ordering::Relaxed);
+        if !self.mark_session_ready() {
+            return;
+        }
         wacore::telemetry::set_connected(true);
         let app_version_fallback = self
             .app_version_fallback
@@ -495,7 +482,7 @@ impl Client {
     #[cfg(feature = "client-lifecycle")]
     pub(super) async fn shutdown_lifecycle(&self) {
         if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.shutdown().await;
+            let _ = lifecycle.shutdown().await;
         }
     }
 
@@ -520,6 +507,13 @@ impl Client {
             lifecycle,
             #[cfg(feature = "plugins")]
             plugin_host,
+            inbound_durability_hook,
+            history_sync_capture_hook,
+            history_sync_durability_hook,
+            group_notification_durability_hook,
+            custom_enc_handlers,
+            retry_admission,
+            decrypt_failure_admission,
             noise_cert_policy,
             history_sync_admission,
             connect_admission,
@@ -554,19 +548,15 @@ impl Client {
                 runtime.clone(),
             ),
             persistence_manager: persistence_manager.clone(),
-            media_conn: Arc::new(RwLock::new(None)),
+            media_conn: RwLock::new(None),
             media_conn_flight: Arc::new(std::sync::Mutex::new(None)),
             media_conn_seq: AtomicU64::new(0),
             #[cfg(test)]
             media_conn_test_block_store: AtomicBool::new(false),
             #[cfg(test)]
             media_conn_test_in_store: AtomicU32::new(0),
-            is_logged_in: AtomicBool::new(false),
             #[cfg(feature = "client-lifecycle")]
             login_transition: std::sync::Mutex::new(()),
-            is_connecting: AtomicBool::new(false),
-            is_running: AtomicBool::new(false),
-            is_connected: AtomicBool::new(false),
             send_active_receipts: AtomicU32::new(0),
             ik_handshake_failures: AtomicU32::new(0),
             noise_cert_policy,
@@ -618,24 +608,24 @@ impl Client {
                 .max_capacity(cache_config.chat_lanes_capacity.max(1))
                 .evict_guard(|lane: &ChatLane| Arc::strong_count(&lane.enqueue_lock) <= 1)
                 .build(),
-            lid_pn_cache: Arc::new(LidPnCache::with_config(
+            lid_pn_cache: Arc::new(LidPnCache::with_config_on(
                 &cache_config.lid_pn_cache,
                 cache_config.cache_stores.lid_pn_cache.clone(),
+                &runtime,
             )),
             pending_call_offers: crate::handlers::call::pending_offers::PendingOffers::default(),
             ab_props: Arc::new(wacore::store::ab_props::AbPropsCache::new()),
             group_cache: std::sync::OnceLock::new(),
 
-            expected_disconnect: AtomicBool::new(false),
-            intentional_reconnect: AtomicBool::new(false),
             connection_generation: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "bench-harness")]
             bench_startup: Arc::default(),
 
-            recent_messages: cache_config.recent_messages.build_with_ttl(),
+            recent_messages: cache_config.recent_messages.build_with_ttl_on(&runtime),
 
-            sender_key_device_cache: crate::sender_key_device_cache::SenderKeyDeviceCache::new(
+            sender_key_device_cache: crate::sender_key_device_cache::SenderKeyDeviceCache::new_on(
                 &cache_config.sender_key_devices_cache,
+                &runtime,
             ),
 
             pending_device_sync: crate::pending_device_sync::PendingDeviceSync::new(),
@@ -653,9 +643,13 @@ impl Client {
 
             pending_lid_refreshes: Arc::new(std::sync::Mutex::new(HashSet::new())),
 
-            message_retry_counts: cache_config.message_retry_counts.build_with_ttl(),
+            message_retry_counts: cache_config
+                .message_retry_counts
+                .build_with_ttl_on(&runtime),
 
-            session_recreate_history: cache_config.session_recreate_history.build_with_ttl(),
+            session_recreate_history: cache_config
+                .session_recreate_history
+                .build_with_ttl_on(&runtime),
 
             resend_rate_limiter: crate::resend_rate_limiter::ResendRateLimiter::new(
                 cache_config.resend_rate_limiter_capacity,
@@ -663,12 +657,15 @@ impl Client {
                 crate::resend_rate_limiter::DEFAULT_RESEND_REFILL_PER_MIN,
             ),
 
-            undecryptable_dispatched: cache_config.undecryptable_dispatched.build_with_ttl(),
+            undecryptable_dispatched: cache_config
+                .undecryptable_dispatched
+                .build_with_ttl_on(&runtime),
 
             dispatched_messages: crate::portable_cache::SyncTtlCache::new(
                 cache_config.dispatched_messages.capacity,
                 cache_config.dispatched_messages.timeout,
-            ),
+            )
+            .on_runtime(&runtime),
             duplicate_dispatch_suppressed: AtomicU64::new(0),
 
             offline_sync_metrics: Arc::new(OfflineSyncMetrics {
@@ -679,26 +676,22 @@ impl Client {
             }),
             offline_batch: Arc::new(offline_resume::OfflineBatchCoordinator::new()),
 
-            enable_auto_reconnect: Arc::new(AutoReconnect::new(true)),
-            paused: AtomicBool::new(false),
+            session_state: SessionState::new(true),
             pause_state_notifier: event_listener::Event::new(),
-            pause_teardown_pending: AtomicBool::new(false),
             pause_generation: AtomicU64::new(0),
             connection_publish: Mutex::new(()),
-            auto_reconnect_errors: AtomicU32::new(0),
-            connected_at: wacore::time::AtomicInstant::unset(),
-            backoff_reset_suppressed: AtomicBool::new(false),
 
             needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(false)),
 
             app_state_processor: std::sync::OnceLock::new(),
-            app_state_key_requests: Arc::new(Mutex::new(HashMap::new())),
+            app_state_key_requests: Mutex::new(HashMap::new()),
             app_state_syncing: app_state::SyncInFlight::new(),
             app_state_send_lock: Mutex::new(()),
+            snapshot_recovery: std::sync::OnceLock::new(),
             initial_keys_synced_notifier: Arc::new(event_listener::Event::new()),
             initial_app_state_keys_received: AtomicBool::new(false),
-            prekey_upload_lock: Arc::new(Mutex::new(())),
-            signed_pre_key_rotation_lock: Arc::new(Mutex::new(())),
+            prekey_upload_lock: Mutex::new(()),
+            signed_pre_key_rotation_lock: Mutex::new(()),
             offline_sync_notifier: event_listener::Event::new(),
             offline_sync_completed: AtomicBool::new(false),
             offline_sync_finish_started: AtomicU64::new(0),
@@ -708,17 +701,16 @@ impl Client {
             history_sync_activity: Arc::new(crate::sync_task::HistorySyncActivity::new()),
             outbound_flush: Arc::new(crate::flush_scope::FlushScope::new()),
             delivery_receipt_queue: std::sync::OnceLock::new(),
-            transport_ack_queue: std::sync::OnceLock::new(),
-            presence_subscriptions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            inbound_queues: std::sync::OnceLock::new(),
+            presence_subscriptions: std::sync::Mutex::new(HashSet::new()),
             socket_ready_notifier: event_listener::Event::new(),
-            is_ready: AtomicBool::new(false),
             connected_notifier: event_listener::Event::new(),
             authenticated_generation: AtomicU64::new(NO_AUTHENTICATED_GENERATION),
             session_state_notifier: event_listener::Event::new(),
             major_sync_task_sender: tx,
-            pairing_cancellation_tx: Arc::new(Mutex::new(None)),
-            pairing_qr_refresh_tx: Arc::new(Mutex::new(None)),
-            pair_code_state: Arc::new(Mutex::new(wacore::pair_code::PairCodeState::default())),
+            pairing_cancellation_tx: Mutex::new(None),
+            pairing_qr_refresh_tx: Mutex::new(None),
+            pair_code_state: Mutex::new(wacore::pair_code::PairCodeState::default()),
             subsystems: subsystem::Subsystems::default(),
             signal_flush_state: AtomicU64::new(0),
             signal_flush_lifecycle: Mutex::new(()),
@@ -735,22 +727,37 @@ impl Client {
             app_state_key_share_prepare_test_failures: AtomicU32::new(0),
             #[cfg(test)]
             chatstate_events_built: AtomicU32::new(0),
-            custom_enc_handlers: std::sync::OnceLock::new(),
-            inbound_durability_hook: std::sync::OnceLock::new(),
-            history_sync_capture_hook: std::sync::OnceLock::new(),
-            group_notification_durability_hook: std::sync::OnceLock::new(),
-            retry_admission: std::sync::OnceLock::new(),
+            custom_enc_handlers,
+            inbound_durability_hook: inbound_durability_hook
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
+            history_sync_durability_hook: history_sync_durability_hook
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
+            history_sync_capture_hook: history_sync_capture_hook
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
+            group_notification_durability_hook: group_notification_durability_hook
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
+            #[cfg(feature = "generated-group-notifications")]
+            group_notification_facts_provider: std::sync::OnceLock::new(),
             withhold_receipts: std::sync::atomic::AtomicBool::new(false),
+            retry_admission,
+            decrypt_failure_admission,
             history_sync_admission,
             connect_admission,
             chatstate_handler_count: Arc::new(AtomicUsize::new(0)),
-            pdo_pending_requests: cache_config.pdo_pending_requests.build_with_ttl(),
-            pdo_requested: cache_config.pdo_requested.build_with_ttl(),
+            pdo_pending_requests: cache_config
+                .pdo_pending_requests
+                .build_with_ttl_on(&runtime),
+            pdo_requested: cache_config.pdo_requested.build_with_ttl_on(&runtime),
             pdo_explicit_published: AtomicBool::new(false),
             device_registry_cache: device_topology::DeviceRegistryCache::new(
-                cache_config.device_registry_cache.build_typed_ttl(
+                cache_config.device_registry_cache.build_typed_ttl_on(
                     cache_config.cache_stores.device_registry_cache.clone(),
                     "device_registry",
+                    &runtime,
                 ),
                 Arc::clone(&device_topology),
             ),
@@ -867,15 +874,24 @@ impl Client {
             client_log!(self, warn, "Client `run` called after shutdown.");
             return RunCompletionReason::ShutdownRequested;
         }
-        if self.is_running.swap(true, Ordering::SeqCst) {
-            client_log!(
-                self,
-                warn,
-                "Client `run` method called while already running."
-            );
-            return RunCompletionReason::AlreadyRunning;
-        }
-        if self.enable_auto_reconnect.is_terminal() {
+        let driver =
+            match self.claim_driver(wacore::session_engine::lifecycle::DriveKind::Supervisor) {
+                Ok(lease) => lease,
+                Err(wacore::session_engine::lifecycle::LifecycleError::AlreadyDriving) => {
+                    client_log!(
+                        self,
+                        warn,
+                        "Client `run` method called while already running."
+                    );
+                    return RunCompletionReason::AlreadyRunning;
+                }
+                Err(error) => {
+                    client_log!(self, error, "Client driver claim failed: {error}");
+                    return RunCompletionReason::Stopped;
+                }
+            };
+        let _driver = scopeguard::guard(driver, |lease| self.cancel_driver(lease));
+        if self.session_state.is_terminal() {
             self.stop_supervision_loop();
             return RunCompletionReason::AutoReconnectDisabled {
                 connection: None,
@@ -884,8 +900,13 @@ impl Client {
             };
         }
         if shutdown.is_fired() {
-            self.is_running.store(false, Ordering::SeqCst);
+            self.stop_driver_state();
             return RunCompletionReason::ShutdownRequested;
+        }
+        if self.needs_orphan_cleanup() {
+            // Cancellation drops the reader's partial frame buffer. Retire its transport before redial.
+            let _ =
+                Box::pin(self.cleanup_connection_state_requested(CleanupRequest::Orphaned)).await;
         }
         // Count only at the attempt boundary, after admission: abandoned host
         // reservations are not reconnect attempts.
@@ -894,7 +915,7 @@ impl Client {
         let mut last_disconnect_reason: Option<DisconnectReason> = None;
         let mut last_protocol_reason: Option<ProtocolTerminalReason> = None;
         let mut completion = RunCompletionReason::Stopped;
-        while self.is_running.load(Ordering::Relaxed) {
+        while self.driver_running(Ordering::Relaxed) {
             // The one place a pause is honoured, and it is before the attempt
             // rather than after one fails: a `pause()` can land during a
             // reconnect backoff as easily as during a live connection, and
@@ -902,7 +923,7 @@ impl Client {
             // Parking here rather than where the connection ended is what makes
             // that true for both. `continue` re-tests `is_running`, so a
             // `shutdown()` during the pause ends the session from here.
-            if self.paused.load(Ordering::Relaxed) {
+            if self.is_paused() {
                 client_log!(self, info, "Session paused; not connecting until resumed.");
                 self.wait_while_paused().await;
                 continue;
@@ -926,7 +947,7 @@ impl Client {
                     {
                         // No attempt consumed this pause's teardown fact. Do
                         // not let it waive backoff for a later real failure.
-                        self.pause_teardown_pending.store(false, Ordering::Relaxed);
+                        self.consume_pause_exit_pending();
                         self.clear_connection_backoff_state();
                     }
                     continue;
@@ -951,7 +972,7 @@ impl Client {
                 .protocol_terminal_reason
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            self.expected_disconnect.store(false, Ordering::Relaxed);
+            self.clear_expected_session_disconnect();
 
             match self.connect().await {
                 Err(connect_err) => {
@@ -974,7 +995,7 @@ impl Client {
                             // Retracted by a pause, so no backoff is owed even
                             // if a resume has already cleared the flag this
                             // branch cannot see any more.
-                            self.pause_teardown_pending.store(true, Ordering::Relaxed);
+                            self.mark_pause_exit_pending();
                         }
                         ConnectError::Handshake(e) if e.is_transient() => {
                             client_log!(
@@ -983,10 +1004,13 @@ impl Client {
                                 "Transient connect failure, will retry: {connect_err:#}"
                             );
                         }
+                        // `{:#}` on a thiserror enum prints only its own message and
+                        // drops `#[source]`, which is where the real cause lives.
                         _ => client_log!(
                             self,
                             error,
-                            "Failed to connect: {connect_err:#}. Will retry..."
+                            "Failed to connect: {}. Will retry...",
+                            connect_chain(&connect_err)
                         ),
                     }
                     last_connect_error = Some(connect_err);
@@ -1027,11 +1051,14 @@ impl Client {
             // `while` condition, and the shutdown the backoff races, both see
             // it — so the cost is one already-stale line, not a session that
             // fails to end.
-            if shutdown.is_fired()
-                || !self.is_running.load(Ordering::Relaxed)
-                || (self.expected_disconnect.load(Ordering::Acquire)
-                    && !self.is_running.load(Ordering::Relaxed))
-            {
+            let reconnect = wacore::protocol::reconnect::reconnect_action(
+                shutdown.is_fired()
+                    || !self.driver_running(Ordering::Relaxed)
+                    || (self.expected_session_disconnect(Ordering::Acquire)
+                        && !self.driver_running(Ordering::Relaxed)),
+                false,
+            );
+            if reconnect == wacore::protocol::reconnect::ReconnectAction::Stop {
                 self.clear_connection_backoff_state();
                 client_log!(
                     self,
@@ -1042,7 +1069,7 @@ impl Client {
                 break;
             }
 
-            if !self.enable_auto_reconnect.load(Ordering::Relaxed) {
+            if !self.session_state.load(Ordering::Relaxed) {
                 client_log!(self, info, "Auto-reconnect disabled, shutting down.");
                 self.stop_supervision_loop();
                 completion = RunCompletionReason::AutoReconnectDisabled {
@@ -1054,7 +1081,11 @@ impl Client {
             }
 
             // If this was an expected disconnect (e.g., 515 after pairing), reconnect immediately
-            if self.expected_disconnect.load(Ordering::Relaxed) {
+            if wacore::protocol::reconnect::reconnect_action(
+                false,
+                self.expected_session_disconnect(Ordering::Relaxed),
+            ) == wacore::protocol::reconnect::ReconnectAction::Immediate
+            {
                 self.clear_connection_backoff_state();
                 client_log!(
                     self,
@@ -1082,37 +1113,14 @@ impl Client {
             // in that window would otherwise leave this reading `paused` as
             // false and charging the ordinary backoff for a teardown the
             // application requested.
-            if self.pause_teardown_pending.swap(false, Ordering::Relaxed)
-                || self.paused.load(Ordering::Relaxed)
-            {
+            if self.consume_pause_exit_pending() || self.is_paused() {
                 self.clear_connection_backoff_state();
                 continue;
             }
 
-            // Reset the backoff only after a stable connection, unless an
-            // explicit penalty (429 / manual reconnect) must survive — WA Web
-            // `resetDelay` + `cancelReset`.
-            let connected_at = self.connected_at.take();
-            let penalty = self.backoff_reset_suppressed.load(Ordering::Relaxed);
-            if should_reset_backoff(connected_at, wacore::time::Instant::now(), penalty) {
-                self.auto_reconnect_errors.store(0, Ordering::Relaxed);
-            }
-
-            // Saturating, not a bare increment: this counter is only ever reset
-            // by a connection that stayed up 30 s, so a link that flaps for a
-            // month climbs it forever. See `MAX_BACKOFF_ATTEMPTS` — the delay
-            // stopped changing long before the ceiling, so nothing about the
-            // schedule moves.
-            let error_count = self
-                .auto_reconnect_errors
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |previous| {
-                    Some(next_backoff_attempt(previous))
-                })
-                .unwrap_or_else(|previous| previous);
-            // WA Web: Fibonacci backoff with 10% jitter, max 900s.
-            // algo: { type: "fibonacci", first: 1000, second: 1000 }
-            // jitter: 0.1, max: 9e5
-            let delay = fibonacci_backoff(error_count);
+            let Some((delay, error_count)) = self.next_reconnect_delay() else {
+                continue;
+            };
             client_log!(
                 self,
                 info,
@@ -1163,6 +1171,7 @@ impl Client {
         #[cfg(feature = "client-lifecycle")]
         self.shutdown_lifecycle().await;
         client_log!(self, info, "Client run loop has shut down.");
+        self.release_driver(scopeguard::ScopeGuard::into_inner(_driver));
         if matches!(completion, RunCompletionReason::Stopped) && shutdown.is_fired() {
             RunCompletionReason::ShutdownRequested
         } else {
@@ -1196,7 +1205,7 @@ impl Client {
     ) -> bool {
         let can_dial = || {
             !shutdown.is_fired()
-                && self.is_running.load(Ordering::Relaxed)
+                && self.driver_running(Ordering::Relaxed)
                 && !self.is_paused()
                 && self.pause_generation.load(Ordering::SeqCst) == pause_generation
         };
@@ -1273,7 +1282,7 @@ impl Client {
         // Same refusal `run` makes: a shutdown is published once and for good,
         // and a connection established after it would be one the application
         // has already been told does not exist. A new client is the way back.
-        if self.shutdown_signal().is_fired() || self.enable_auto_reconnect.is_terminal() {
+        if self.shutdown_signal().is_fired() || self.session_state.is_terminal() {
             return Err(ConnectError::Shutdown);
         }
         // A pause is a standing instruction that no connection exists, and it
@@ -1295,7 +1304,7 @@ impl Client {
     /// awaited — a window as wide as the 20s connect timeout. Checked once at
     /// the start, either one would be published straight over.
     fn connect_refusal(&self, attempt_pause_generation: u64) -> Option<ConnectError> {
-        if self.shutdown_signal().is_fired() || self.enable_auto_reconnect.is_terminal() {
+        if self.shutdown_signal().is_fired() || self.session_state.is_terminal() {
             return Some(ConnectError::Shutdown);
         }
         // The generation, not just the flag: a `pause()` and `resume()` that
@@ -1326,6 +1335,7 @@ impl Client {
     /// single-connection [`Connection::read_until_disconnected`], so the two
     /// cannot drift on what a connection ending means.
     async fn drive_connection_with_outcome(self: &Arc<Self>) -> ConnectionEnd {
+        let owner = self.connection_owner();
         // Started here rather than at the end of connect: its ping goes through
         // `can_reach_server`, so a tick taken before anything reads is refused
         // as NotConnected, which the loop classifies as fatal and exits on,
@@ -1342,7 +1352,7 @@ impl Client {
         // shutdown signal — the Expected path). Consuming it only on some paths
         // left it stale for the next connection, misclassifying the next genuine
         // disconnect as intentional and swallowing its Disconnected event.
-        let intentional = self.intentional_reconnect.swap(false, Ordering::Relaxed);
+        let intentional = self.consume_intentional_session_disconnect();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1353,7 +1363,7 @@ impl Client {
                 None
             }
             Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
-                if self.expected_disconnect.load(Ordering::Relaxed) || intentional {
+                if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
                     debug!("Message loop exited during expected disconnect.");
                     None
                 } else {
@@ -1363,7 +1373,7 @@ impl Client {
                 }
             }
             Err(e) => {
-                if self.expected_disconnect.load(Ordering::Relaxed) || intentional {
+                if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
                     debug!("Message loop exited during expected disconnect.");
                     None
                 } else {
@@ -1375,7 +1385,8 @@ impl Client {
             }
         };
 
-        self.cleanup_connection_state().await;
+        self.cleanup_connection_state_requested(CleanupRequest::Owner(owner))
+            .await;
 
         // Dispatch after cleanup so handlers see cleared connection state.
         if let Some(reason) = unexpected_disconnect.clone() {
@@ -1416,17 +1427,9 @@ impl Client {
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.conn.connect", module_path!());
 
-        if self.is_connecting.swap(true, Ordering::SeqCst) {
-            return Err(ConnectError::AlreadyConnected);
-        }
+        let attempt = self.begin_connection_attempt()?;
+        let _guard = scopeguard::guard(attempt, |ticket| self.finish_connection_attempt(ticket));
 
-        let _guard = scopeguard::guard((), |_| {
-            self.is_connecting.store(false, Ordering::Relaxed);
-        });
-
-        if self.is_socket_connected() {
-            return Err(ConnectError::AlreadyConnected);
-        }
         self.clear_protocol_terminal_reason();
         let _t = wacore::telemetry::timer(wacore::telemetry::CONNECT_DURATION);
         // Read once, compared at every checkpoint below: this is the attempt's
@@ -1436,14 +1439,13 @@ impl Client {
         // Reset login state for new connection attempt. This ensures that
         // handle_success will properly process the <success> stanza even if
         // a previous connection's post-login task bailed out early.
-        self.is_logged_in.store(false, Ordering::Relaxed);
-        self.is_ready.store(false, Ordering::Relaxed);
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.invalidate_session_authentication();
+        self.clear_session_readiness();
         // The retired connection's verdict, not this one's. Inherited, it makes
         // the read loop exit on the first frame it decodes and `handle_success`
         // refuse the login. `run` already clears it before each attempt; a
         // caller driving connections itself has nowhere else to learn of it.
-        self.expected_disconnect.store(false, Ordering::Relaxed);
+        self.clear_expected_session_disconnect();
         // Under the same lock as the teardown's resets: the previous
         // connection's finisher is detached and can still be publishing, and
         // its writes must not interleave with the state this attempt is
@@ -1485,10 +1487,11 @@ impl Client {
         let version_future = rt_timeout(
             &*self.runtime,
             TRANSPORT_CONNECT_TIMEOUT,
-            crate::version::resolve_and_update_version(
+            crate::version::resolve_and_update_version_on(
                 &self.persistence_manager,
                 &self.http_client,
                 self.override_version,
+                &self.runtime,
             ),
         );
         let transport_future = rt_timeout(
@@ -1532,7 +1535,7 @@ impl Client {
         // Re-read before each remaining step, and hand back the socket opened
         // for a client that is no longer there.
         if let Some(refusal) = self.connect_refusal(attempt_pause_generation) {
-            transport.disconnect().await;
+            self.close_transport_bounded(&transport).await;
             return Err(refusal);
         }
 
@@ -1550,13 +1553,13 @@ impl Client {
         {
             Ok(socket) => socket,
             Err(e) => {
-                transport.disconnect().await;
+                self.close_transport_bounded(&transport).await;
                 return Err(e.into());
             }
         };
 
         if let Some(refusal) = self.connect_refusal(attempt_pause_generation) {
-            transport.disconnect().await;
+            self.close_transport_bounded(&transport).await;
             return Err(refusal);
         }
 
@@ -1598,16 +1601,21 @@ impl Client {
                     *self.noise_socket.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     Some((orphan, refusal))
                 }
-                None => {
-                    self.is_connected.store(true, Ordering::Release);
-                    None
-                }
+                None => match self.publish_connection(attempt) {
+                    Ok(()) => None,
+                    Err(refusal) => {
+                        let orphan = self.transport.lock().await.take();
+                        *self.transport_events.lock().await = None;
+                        *self.noise_socket.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        Some((orphan, refusal))
+                    }
+                },
             }
         };
         // Closed outside the section: this one does write to the network.
         if let Some((orphan, refusal)) = orphan {
             if let Some(orphan) = orphan {
-                orphan.disconnect().await;
+                self.close_transport_bounded(&orphan).await;
             }
             return Err(refusal);
         }
@@ -1648,7 +1656,7 @@ impl Client {
         self.record_identity_on_current_span("wa.conn.logout", module_path!());
         use wacore::iq::devices::RemoveCompanionDeviceSpec;
 
-        self.enable_auto_reconnect.store(false, Ordering::Relaxed);
+        self.session_state.store(false, Ordering::Relaxed);
 
         // Preserve the existing socket/identity gate, not a new authentication
         // or reachability policy. An attempt can still fail before a frame is
@@ -1691,6 +1699,11 @@ impl Client {
 
     /// End this client's session for good: close the socket, stop the run
     /// loop, and flush what is still pending.
+    ///
+    /// The report covers SDK-owned inbound/outbound buffers and persistence.
+    /// Detached [`EncHandler`] tasks are
+    /// not joined or cancelled. Applications own their completion and can use
+    /// [`Self::shutdown_signal`] to coordinate it.
     ///
     /// Terminal, not a pause. The shutdown it fires is published once and for
     /// all, so afterwards [`run`](Self::run) returns immediately and
@@ -1780,10 +1793,6 @@ impl Client {
         }
     }
 
-    // A deliberate reconnect starts at five seconds to avoid a rapid reconnect
-    // loop on an unchanged network. Immediate reconnect explicitly skips it.
-    const RECONNECT_BACKOFF_STEP: u32 = 4;
-
     /// Drop the current connection and trigger the auto-reconnect loop.
     ///
     /// Unlike [`shutdown`](Self::shutdown), this does **not** stop the run loop. The client
@@ -1808,11 +1817,7 @@ impl Client {
             lifecycle.cancel_active_scope();
         }
         wacore::telemetry::reconnect();
-        self.intentional_reconnect.store(true, Ordering::Relaxed);
-        self.auto_reconnect_errors
-            .store(Self::RECONNECT_BACKOFF_STEP, Ordering::Relaxed);
-        // Deliberate step: the stability reset must not erase it.
-        self.backoff_reset_suppressed.store(true, Ordering::Relaxed);
+        self.request_manual_reconnect();
 
         self.teardown_for_reconnect().await;
     }
@@ -1835,7 +1840,7 @@ impl Client {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.cancel_active_scope();
         }
-        self.expected_disconnect.store(true, Ordering::Relaxed);
+        self.expect_session_disconnect();
 
         self.teardown_for_reconnect().await;
     }
@@ -1887,7 +1892,7 @@ impl Client {
     /// ended this connection, so the teardown is not news, the same reasoning
     /// `reconnect()` applies. It is not a protocol-level presence change: the
     /// account stays registered and other devices see nothing. And it does not
-    /// override `enable_auto_reconnect`: a client whose application has already
+    /// override `session_state`: a client whose application has already
     /// asked it not to come back still stops when its connection ends, pause or
     /// no pause, because that is the same preference the stream errors that end
     /// a session for good are read through.
@@ -1919,7 +1924,7 @@ impl Client {
         // "no connection" from an attempt that is a statement away from
         // publishing one. Everything in here is a flag or a slot read; the
         // flushes and the socket close are outside it.
-        let (had_connection, torn_down) = {
+        let (had_connection, torn_down, owner) = {
             let _publish = self.connection_publish.lock().await;
 
             // Before the teardown, so the run loop cannot reach its
@@ -1927,8 +1932,7 @@ impl Client {
             // is not coming back on its own. Bumped with it, so an attempt
             // already in flight is refused at its next checkpoint whether or not
             // a resume has landed by then.
-            self.paused.store(true, Ordering::SeqCst);
-            self.pause_generation.fetch_add(1, Ordering::SeqCst);
+            self.pause_session_state();
 
             let had_connection = self.is_socket_connected();
             // `intentional_reconnect` keeps a requested drop out of
@@ -1937,14 +1941,14 @@ impl Client {
             // connection *after* the resume, whose first genuine drop would then
             // go unreported.
             if had_connection {
-                self.intentional_reconnect.store(true, Ordering::Relaxed);
+                self.request_intentional_session_disconnect();
             }
             // Not conditional on that, though. It says "the end of this attempt
             // owes no backoff", and an attempt refused before it ever published
             // a connection owes one just as little — otherwise a pause and
             // resume that both land mid-connect leave the loop serving a delay
             // of up to the 900s cap for a retraction the application asked for.
-            self.pause_teardown_pending.store(true, Ordering::Relaxed);
+            self.mark_pause_exit_pending();
 
             // Bound to the connection this call is ending, before the first
             // await. The flushes below are bounded but not instant, and a
@@ -1952,7 +1956,7 @@ impl Client {
             // replacement into this slot — a lookup made afterwards would close
             // the connection the resume just asked for.
             let torn_down = self.transport.lock().await.clone();
-            (had_connection, torn_down)
+            (had_connection, torn_down, self.connection_owner())
         };
         // Two audiences: `session_state_notifier` for work parked in
         // `await_connection`, which must re-read a reachability that this call
@@ -2011,10 +2015,11 @@ impl Client {
         // cleanup after an overlapping resume, leaving a direct caller flagged
         // connected for good, and it would have run it for a replacement.
         if had_connection
-            && !self.is_running.load(Ordering::Relaxed)
+            && !self.driver_running(Ordering::Relaxed)
             && self.still_owns_connection(torn_down.as_ref()).await
         {
-            self.cleanup_connection_state().await;
+            self.cleanup_connection_state_requested(CleanupRequest::Owner(owner))
+                .await;
         }
     }
 
@@ -2051,7 +2056,7 @@ impl Client {
     /// does not depend on the two being ordered — the run loop reads that from
     /// the connection that ended, not from whichever call landed first.
     pub fn resume(&self) {
-        if !self.paused.swap(false, Ordering::SeqCst) {
+        if !self.resume_session_state() {
             return;
         }
         info!("Resuming the session.");
@@ -2062,7 +2067,7 @@ impl Client {
     /// Whether [`pause`](Self::pause) is in effect and no connection will be
     /// opened by [`run`](Self::run) until [`resume`](Self::resume).
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.session_state.status.load(Ordering::Relaxed) & SessionState::PAUSED != 0
     }
 
     /// Park the supervision loop for the length of a pause.
@@ -2080,79 +2085,92 @@ impl Client {
             // Registered before the re-check, so a resume landing in the gap
             // between the two is not missed and parked-for-good.
             let changed = self.session_state_notifier.listen();
-            if !self.paused.load(Ordering::Relaxed) || !self.is_running.load(Ordering::Relaxed) {
+            if !self.is_paused() || !self.driver_running(Ordering::Relaxed) {
                 return;
             }
             changed.await;
         }
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "wa.conn.cleanup", level = "debug", skip_all, fields(lid = tracing::field::Empty, pn = tracing::field::Empty))
-    )]
-    #[cfg(not(feature = "client-lifecycle"))]
     pub(crate) async fn cleanup_connection_state(self: &Arc<Self>) -> DrainOutcome {
-        #[cfg(feature = "tracing")]
-        self.record_identity_on_current_span("wa.conn.cleanup", module_path!());
-        // Keep cold teardown layout out of downstream operation futures.
-        let outcome = Box::pin(self.cleanup_connection_state_inner()).await;
-        self.clear_connection_scoped_pair_code().await;
-        outcome
+        self.cleanup_connection_state_requested(CleanupRequest::Owner(self.connection_owner()))
+            .await
     }
 
-    /// A pair-code flow belongs to the connection that carried it: the pairing
-    /// ref and any in-flight `companion_hello` die with the socket, and the
-    /// server routes no `primary_hello` to a session it has dropped. Left
-    /// standing, the outstanding-code guard would reject the very request that
-    /// reconnecting exists to make.
-    ///
-    /// Runs after the inner teardown, so the generation is already retired and
-    /// the transport already closed: a request that claims the slot from here
-    /// on is one the next connection will carry.
-    async fn clear_connection_scoped_pair_code(self: &Arc<Self>) {
+    #[cfg(not(feature = "client-lifecycle"))]
+    fn cleanup_connection_state_requested(
+        self: &Arc<Self>,
+        request: CleanupRequest,
+    ) -> wacore::runtime::BoxFuture<'_, DrainOutcome> {
+        Box::pin(self.run_connection_cleanup(request))
+    }
+
+    /// A pairing ref belongs to the connection that carried it.
+    async fn clear_connection_scoped_pair_code(&self) {
         *self.pair_code_state.lock().await = wacore::pair_code::PairCodeState::Idle;
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "wa.conn.cleanup", level = "debug", skip_all, fields(lid = tracing::field::Empty, pn = tracing::field::Empty))
-    )]
     #[cfg(feature = "client-lifecycle")]
-    pub(crate) async fn cleanup_connection_state(self: &Arc<Self>) -> DrainOutcome {
-        #[cfg(feature = "tracing")]
-        self.record_identity_on_current_span("wa.conn.cleanup", module_path!());
+    fn cleanup_connection_state_requested(
+        self: &Arc<Self>,
+        request: CleanupRequest,
+    ) -> impl Future<Output = DrainOutcome> + '_ {
+        use futures::future::Either;
         if self.lifecycle.is_none() {
-            // Keep cold teardown layout out of downstream operation futures.
-            let outcome = Box::pin(self.cleanup_connection_state_inner()).await;
-            self.clear_connection_scoped_pair_code().await;
-            return outcome;
+            return Either::Left(Box::pin(self.run_connection_cleanup(request))
+                as wacore::runtime::BoxFuture<'_, DrainOutcome>);
         }
-
-        // Scope closure must survive a caller dropping its cleanup waiter.
         let (completed, completion) = futures::channel::oneshot::channel();
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
-                let result = std::panic::AssertUnwindSafe(client.cleanup_connection_state_inner())
+                let result = std::panic::AssertUnwindSafe(client.run_connection_cleanup(request))
                     .catch_unwind()
                     .await;
                 let _ = completed.send(result);
             }))
             .detach();
-        let outcome = match completion.await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(panic)) => std::panic::resume_unwind(panic),
-            Err(_) => {
-                client_log!(
-                    self,
-                    error,
-                    "Detached connection cleanup stopped before completion"
-                );
-                DrainOutcome::Unobserved
+        Either::Right(async move {
+            match completion.await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(_) => {
+                    client_log!(
+                        self,
+                        error,
+                        "Detached connection cleanup stopped before completion"
+                    );
+                    DrainOutcome::Unobserved
+                }
+            }
+        })
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.conn.cleanup", level = "debug", skip_all, fields(lid = tracing::field::Empty, pn = tracing::field::Empty)))]
+    async fn run_connection_cleanup(&self, request: CleanupRequest) -> DrainOutcome {
+        #[cfg(feature = "tracing")]
+        self.record_identity_on_current_span("wa.conn.cleanup", module_path!());
+        let _serial = self.session_state.cleanup_serial.lock().await;
+        let owner = match request {
+            CleanupRequest::Owner(owner) => owner,
+            CleanupRequest::Orphaned => {
+                if !self.needs_orphan_cleanup() {
+                    return DrainOutcome::Completed;
+                }
+                self.connection_owner()
             }
         };
+        let ticket = match self.begin_connection_cleanup(owner) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                debug!("Connection cleanup no longer owns its target: {error}");
+                return DrainOutcome::Unobserved;
+            }
+        };
+        let _cancelled = scopeguard::guard(ticket, |ticket| self.cancel_connection_cleanup(ticket));
+        let outcome = self.cleanup_connection_state_inner().await;
         self.clear_connection_scoped_pair_code().await;
+        self.complete_connection_cleanup(scopeguard::ScopeGuard::into_inner(_cancelled));
         outcome
     }
 
@@ -2170,7 +2188,7 @@ impl Client {
         // process_classified_message — no decrypt can START after the
         // permit-held cache settle below, so no rowless ratchet advances can
         // dirty the cache behind teardown's back.
-        let closed_generation = self.connection_generation.fetch_add(1, Ordering::SeqCst);
+        let closed_generation = self.advance_session_generation();
         self.pending_group_device_resync.clear();
         #[cfg(feature = "client-lifecycle")]
         let scope_close = self.lifecycle.as_ref().map(|lifecycle| {
@@ -2199,15 +2217,15 @@ impl Client {
         // sent_node_waiters ARE cleared because they match pre-encryption
         // outgoing stanzas, which are transport-scoped.
         self.clear_sent_node_waiters();
-        self.is_logged_in.store(false, Ordering::Relaxed);
+        self.invalidate_session_authentication();
         #[cfg(feature = "client-lifecycle")]
         drop(login_transition);
-        self.is_ready.store(false, Ordering::Relaxed);
+        self.clear_session_readiness();
         // Publish the disconnected state BEFORE draining VoIP calls (it used to be cleared only after
         // the socket teardown below): a concurrent accept()/call() setup that finishes its async work
         // in this window must see `!is_socket_connected()` and bail instead of registering/connecting a call
         // after this sweep.
-        self.is_connected.store(false, Ordering::Release);
+        self.retire_connection();
         // Let each attached subsystem release what this connection owned.
         subsystem::on_connection_cleanup(self).await;
         // Close the socket as part of cleanup so this path is authoritative
@@ -2350,7 +2368,11 @@ impl Client {
             Err(poison) => *poison.into_inner() = None,
         }
         drop(terminal_gate);
-        self.history_sync_activity.reset();
+        // Durable hooks and blocking leases can outlive this socket. Their
+        // trackers must remain in the accounting generation until they drop.
+        if self.history_sync_durability_hook.get().is_none() {
+            self.history_sync_activity.reset();
+        }
         // Drain all pending IQ waiters so they fail fast with InternalChannelClosed
         // instead of hanging until the 75s timeout.
         // Scoped so the sync guard is dropped before the awaits below (a
@@ -2453,7 +2475,7 @@ impl Client {
     /// Whether the Noise socket is connected. This does not imply login or
     /// critical sync readiness; use [`Self::is_session_ready`] for that.
     pub fn is_socket_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_state.status.load(Ordering::Acquire) & SessionState::CONNECTED != 0
     }
 
     /// Force the connected flag for tests that exercise connected-only
@@ -2461,11 +2483,21 @@ impl Client {
     /// the same connected-only send path with no socket behind it.
     #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) fn set_connected_for_test(&self, connected: bool) {
-        self.is_connected.store(connected, Ordering::Release);
+        if connected {
+            if !self.is_socket_connected() {
+                let attempt = self
+                    .begin_connection_attempt()
+                    .expect("fixture connection attempt");
+                self.publish_connection(attempt).expect("fixture handshake");
+                self.finish_connection_attempt(attempt);
+            }
+        } else {
+            self.retire_connection();
+        }
     }
 
     pub fn is_logged_in(&self) -> bool {
-        self.is_logged_in.load(Ordering::Relaxed)
+        self.session_state.status.load(Ordering::Relaxed) & SessionState::LOGGED_IN != 0
     }
 
     /// Whether an IQ sent right now could actually be answered.
@@ -2483,24 +2515,10 @@ impl Client {
     /// one step before the increment, and a caller that binds a scope in between
     /// binds a generation the next instruction retires.
     pub(crate) fn can_reach_server(&self) -> bool {
-        self.is_socket_connected()
-            && self.is_logged_in()
+        self.session_state.reachable()
             && self.authenticated_generation.load(Ordering::SeqCst)
                 == self.connection_generation.load(Ordering::SeqCst)
-            && self.is_running.load(Ordering::Relaxed)
-            // A socket already marked for retirement will answer, and then the
-            // answer will be thrown away. `reconnect_immediately` sets this
-            // before its bounded flushes and closes the transport only after,
-            // so the window is wide enough to admit a whole sync that the
-            // replacement generation then retires — attempt charged, work lost.
-            && !self.expected_disconnect.load(Ordering::Relaxed)
-            // Same reasoning as the line above, for the other requested
-            // teardown: `pause()` publishes the flag and only then flushes and
-            // closes, so the socket answers for the whole of that window and
-            // the answer is thrown away with the connection. Asked here rather
-            // than at each waiter, so a send, an IQ and a retry all get the
-            // same verdict.
-            && !self.is_paused()
+            && self.session_state.reachable()
     }
 
     /// What the client's connection state means for work handed to it now.
@@ -2527,7 +2545,7 @@ impl Client {
         // answer an IQ and no `<success>` will ever arrive. Not terminal — the
         // connection is fine and the application may still use it — but nothing
         // is going to change it either.
-        if !self.is_running.load(Ordering::Relaxed) {
+        if !self.driver_running(Ordering::Relaxed) {
             return Reachability::Unsupervised;
         }
         if self.is_paused() {
@@ -2733,12 +2751,11 @@ impl Connection<'_> {
     /// expects another connection. No reconnect happens here either way, so a
     /// caller that wants one connects again.
     ///
-    /// Dropping this future stops the read without tearing the connection
-    /// down, exactly as dropping [`Client::run`] does: the socket stays open
-    /// and the client keeps reporting itself connected, so the next
-    /// [`Client::connect`] is refused until [`Client::shutdown`] releases
-    /// it. Only the reader flag is given back, so a later `run` is not refused
-    /// as already running.
+    /// Dropping this future releases the reader claim and leaves the socket
+    /// for cleanup. [`Client::run`] retires that unread connection before
+    /// dialing again, since the cancelled reader lost its partial frame buffer.
+    /// Direct callers can use [`Client::pause`] or [`Client::shutdown`] to
+    /// release it before another [`Client::connect`].
     pub async fn read_until_disconnected(self) -> Option<DisconnectReason> {
         self.read_until_disconnected_with_outcome().await.unexpected
     }
@@ -2755,21 +2772,28 @@ impl Connection<'_> {
         // Guarded, not a store after the await: a caller that drops this future
         // (a wrapping timeout, an aborted task) stops reading too, and a flag
         // left standing would advertise a reader that no longer exists.
-        let owns_reader = !this.client.is_running.swap(true, Ordering::SeqCst);
-        let _release_reader = owns_reader.then(|| {
-            scopeguard::guard((), |_| {
-                // Only the run loop consumes the pause marker, and this path is
-                // not it. Left standing, a later `resume(); run()` would carry
-                // it into the new session and let its first genuine failure pass
-                // as a planned pause — clearing the counter and retrying at once
-                // instead of honouring the backoff, rate-limit penalty included.
-                this.client
-                    .pause_teardown_pending
-                    .store(false, Ordering::Relaxed);
-                this.client.stop_supervision_loop();
-            })
-        });
-        this.client.drive_connection_with_outcome().await
+        let release_reader = match this
+            .client
+            .claim_driver(wacore::session_engine::lifecycle::DriveKind::DirectReader)
+        {
+            Ok(lease) => Some(scopeguard::guard(lease, |lease| {
+                this.client.cancel_driver(lease)
+            })),
+            Err(wacore::session_engine::lifecycle::LifecycleError::AlreadyDriving) => None,
+            Err(error) => {
+                log::warn!("Direct reader claim failed: {error}");
+                return ConnectionEnd {
+                    unexpected: None,
+                    terminal_reason: None,
+                };
+            }
+        };
+        let end = this.client.drive_connection_with_outcome().await;
+        if let Some(guard) = release_reader {
+            this.client
+                .release_driver(scopeguard::ScopeGuard::into_inner(guard));
+        }
+        end
     }
 }
 
@@ -2790,10 +2814,60 @@ impl Drop for Connection<'_> {
 #[cfg(test)]
 mod admission_tests;
 
+/// Every message in the error's source chain, nearest first. A message already
+/// contained in the previous one is a repeat and is skipped; one that extends it
+/// carries extra detail and replaces it.
+fn connect_chain(e: &ConnectError) -> String {
+    use crate::error::ErrorChainExt;
+    let mut out: Vec<String> = Vec::new();
+    for m in e.sources().map(|c| c.to_string()) {
+        match out.last_mut() {
+            Some(l) if l.contains(m.as_str()) => {}
+            Some(l) if m.contains(l.as_str()) => *l = m,
+            _ => out.push(m),
+        }
+    }
+    out.join(": ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn connect_chain_includes_the_source_behind_the_top_message() {
+        let e = ConnectError::Version(anyhow::anyhow!("dns failure").context("fetching sw.js"));
+        assert_eq!(
+            connect_chain(&e),
+            "failed to resolve app version: fetching sw.js: dns failure"
+        );
+        assert_eq!(connect_chain(&ConnectError::Paused), "client is paused");
+    }
+
+    #[test]
+    fn connect_chain_keeps_a_cause_that_extends_its_wrapper() {
+        // The cause adds text to the wrapper's message: it must survive.
+        let e = ConnectError::Version(
+            anyhow::anyhow!("proxy connect failed: connection refused")
+                .context("proxy connect failed"),
+        );
+        assert_eq!(
+            connect_chain(&e),
+            "failed to resolve app version: proxy connect failed: connection refused"
+        );
+    }
+
+    #[test]
+    fn connect_chain_skips_a_cause_the_wrapper_already_prints() {
+        let e = ConnectError::Version(
+            anyhow::anyhow!("dns failure").context("lookup failed: dns failure"),
+        );
+        assert_eq!(
+            connect_chain(&e),
+            "failed to resolve app version: lookup failed: dns failure"
+        );
+    }
 
     /// Install a socket over `transport` on `client` as a published connection,
     /// the way `connect_internal` would.
@@ -2849,7 +2923,7 @@ mod tests {
         .await;
 
         let started = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(600), client.shutdown())
+        let _ = tokio::time::timeout(Duration::from_secs(600), client.shutdown())
             .await
             .expect("shutdown() must not wait on a socket that never closes");
         assert!(
@@ -2893,7 +2967,17 @@ mod tests {
         // the looser of the two on purpose: the minimum this window observes
         // moved by 20 between one machine and CI (112 against 132), so the
         // bound leaves room for that without letting the replaced shape back in.
-        const MAX_BYTES_PER_CLIENT: i64 = 17_000;
+        #[cfg(feature = "generated-group-notifications")]
+        const GROUP_FACTS_PROVIDER_BYTES: i64 = size_of::<
+            std::sync::OnceLock<
+                Arc<dyn crate::types::group_notification_facts::GroupNotificationFactsProvider>,
+            >,
+        >() as i64;
+        #[cfg(not(feature = "generated-group-notifications"))]
+        const GROUP_FACTS_PROVIDER_BYTES: i64 = 0;
+        // Retain the fixed base; charge the opt-in cell by its representation,
+        // consistently with client_size_pins_runtime_cache_config_saving.
+        const MAX_BYTES_PER_CLIENT: i64 = 17_000 + GROUP_FACTS_PROVIDER_BYTES;
         const MAX_ALLOCS_PER_CLIENT: u64 = 160;
         const CLIENTS: usize = 16;
 
@@ -2925,6 +3009,7 @@ mod tests {
                     noise_cert_policy: wacore::handshake::NoiseCertPolicy::default(),
                     history_sync_admission: None,
                     connect_admission: None,
+                    ..Default::default()
                 },
             )
         };
@@ -3106,7 +3191,7 @@ mod tests {
                 .event_bus
                 .subscribe_handler(collector.clone())
                 .detach();
-            client.is_logged_in.store(true, Ordering::Relaxed);
+            client.set_logged_in_for_test(true, Ordering::Relaxed);
             client
                 .send_node(
                     NodeBuilder::new("stream:error")
@@ -3143,9 +3228,9 @@ mod tests {
             );
             assert!(end.unexpected.is_none());
             assert!(!client.is_socket_connected());
-            assert!(!client.is_logged_in.load(Ordering::Relaxed));
-            assert!(!client.enable_auto_reconnect.load(Ordering::Relaxed));
-            assert!(client.expected_disconnect.load(Ordering::Relaxed));
+            assert!(!client.is_logged_in());
+            assert!(!client.session_state.load(Ordering::Relaxed));
+            assert!(client.expected_session_disconnect(Ordering::Relaxed));
             let events = collector.events();
             let terminal_events: Vec<_> = events
                 .iter()
@@ -3203,7 +3288,7 @@ mod tests {
     #[tokio::test]
     async fn connecting_is_refused_after_the_client_is_shut_down() {
         let client = crate::test_utils::create_test_client().await;
-        client.shutdown().await;
+        let _ = client.shutdown().await;
 
         let error = tokio::time::timeout(Duration::from_millis(500), client.connect())
             .await
@@ -3219,13 +3304,13 @@ mod tests {
     #[tokio::test]
     async fn connecting_clears_the_retired_connection_expected_disconnect() {
         let client = crate::test_utils::create_test_client().await;
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
 
         // The reset runs before any I/O, so the attempt itself need not finish.
         let _ = tokio::time::timeout(Duration::from_millis(500), client.connect()).await;
 
         assert!(
-            !client.expected_disconnect.load(Ordering::Relaxed),
+            !client.expected_session_disconnect(Ordering::Relaxed),
             "a new connection must not inherit the previous one's disconnect verdict"
         );
     }
@@ -3237,7 +3322,9 @@ mod tests {
     async fn a_cancelled_read_gives_the_reader_flag_back() {
         let fixture = PendingFrame::new().await;
         // The fixture client is pre-marked as driven; this one does the driving.
-        fixture.client.is_running.store(false, Ordering::SeqCst);
+        fixture
+            .client
+            .set_driver_running_for_test(false, Ordering::SeqCst);
 
         let cancelled = tokio::time::timeout(
             Duration::from_millis(200),
@@ -3253,7 +3340,7 @@ mod tests {
             "the read must still be waiting for frames when the timeout cancels it"
         );
         assert!(
-            !fixture.client.is_running.load(Ordering::SeqCst),
+            !fixture.client.driver_running(Ordering::SeqCst),
             "a cancelled read must not leave the client advertising a reader"
         );
     }
@@ -3303,8 +3390,8 @@ mod tests {
     async fn wait_for_session_ready_resolves_immediately_once_fully_ready() {
         let client = crate::test_utils::create_test_client().await;
         client.set_connected_for_test(true);
-        client.is_logged_in.store(true, Ordering::Relaxed);
-        client.is_ready.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        client.set_ready_for_test(true, Ordering::Relaxed);
 
         client
             .wait_for_session_ready(Duration::from_millis(50))
@@ -3333,7 +3420,7 @@ mod tests {
     }
 
     fn assert_logout_shutdown(client: &Client, report: &LogoutReport) {
-        assert!(!client.enable_auto_reconnect.load(Ordering::Relaxed));
+        assert!(!client.session_state.load(Ordering::Relaxed));
         assert!(!client.is_socket_connected());
         assert!(client.shutdown_signal().is_fired());
         assert_eq!(report.shutdown.inbound, DrainOutcome::Completed);
@@ -3585,6 +3672,484 @@ mod tests {
         (client, entered_rx, release_tx)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_live_reader_can_start_a_new_supervisor() {
+        let (client, entered, _release) = client_parked_in_connect().await;
+        let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
+        let _socket = publish_transport_for_test(&client, transport).await;
+        let (_events, receiver) = async_channel::bounded(1);
+        *client.transport_events.lock().await = Some(receiver);
+        let reader = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.connection_for_test().read_until_disconnected().await }
+        });
+        loop {
+            if client.driver_running(Ordering::Acquire)
+                && client.transport_events.lock().await.is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert!(!client.driver_running(Ordering::Acquire));
+        assert!(client.is_socket_connected());
+
+        let run = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.run().await }
+        });
+        let redial = tokio::time::timeout(Duration::from_secs(5), entered.recv()).await;
+        run.abort();
+        let _ = run.await;
+        assert!(
+            redial.is_ok(),
+            "a restarted supervisor must retire the unread connection and reach the next dial"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_run_releases_its_driver_claim() {
+        let (client, entered, _release) = client_parked_in_connect().await;
+        let run = tokio::spawn({
+            let client = client.clone();
+            async move { client.run().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert!(
+            !client.driver_running(Ordering::SeqCst),
+            "cancelled supervision retained the driver claim"
+        );
+    }
+
+    /// A successful dial held behind a barrier, with a close that never
+    /// acknowledges cancellation. No connection is opened outside the mock.
+    struct AbandonedDial {
+        entered: async_channel::Sender<()>,
+        release: async_channel::Receiver<()>,
+        transport: Arc<dyn crate::transport::Transport>,
+        invalid_handshake: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::transport::TransportFactory for AbandonedDial {
+        async fn create_transport(
+            &self,
+        ) -> Result<(
+            Arc<dyn crate::transport::Transport>,
+            async_channel::Receiver<crate::transport::TransportEvent>,
+        )> {
+            self.entered.send(()).await.expect("observe dial");
+            self.release.recv().await.expect("release dial");
+            let (events, receiver) = async_channel::bounded(1);
+            if self.invalid_handshake {
+                // Empty protobuf ServerHello is invalid, independently of
+                // certificates, identities and the generated ephemeral key.
+                events
+                    .send(crate::transport::TransportEvent::DataReceived(
+                        bytes::Bytes::from_static(&[0, 0, 0]),
+                    ))
+                    .await
+                    .expect("enqueue malformed handshake");
+            }
+            Ok((self.transport.clone(), receiver))
+        }
+    }
+
+    fn abandoned_dial(
+        transport: Arc<dyn crate::transport::Transport>,
+        invalid_handshake: bool,
+    ) -> (
+        Arc<AbandonedDial>,
+        async_channel::Receiver<()>,
+        async_channel::Sender<()>,
+    ) {
+        let (entered, observer) = async_channel::bounded(4);
+        let (release, barrier) = async_channel::bounded(4);
+        (
+            Arc::new(AbandonedDial {
+                entered,
+                release: barrier,
+                transport,
+                invalid_handshake,
+            }),
+            observer,
+            release,
+        )
+    }
+
+    async fn client_with_abandoned_dial(factory: Arc<AbandonedDial>) -> Arc<Client> {
+        client_with_mock_dial(factory, handshake::NoiseCertPolicy::Strict).await
+    }
+
+    async fn client_with_mock_dial(
+        factory: Arc<dyn crate::transport::TransportFactory>,
+        cert_policy: handshake::NoiseCertPolicy,
+    ) -> Arc<Client> {
+        let persistence = Arc::new(
+            PersistenceManager::new(crate::test_utils::create_test_backend().await)
+                .await
+                .expect("test persistence"),
+        );
+        let (client, _) = Client::builder()
+            .with_runtime(crate::runtime_impl::TokioRuntime)
+            .with_persistence_manager(persistence)
+            .with_transport_factory_arc(factory)
+            .with_noise_cert_policy(cert_policy)
+            .with_http_client(crate::test_utils::MockHttpClient)
+            .with_version_override((2, 3000, 123456789))
+            .build()
+            .await
+            .expect("test client")
+            .into_parts();
+        client.enter_live_mode_for_tests();
+        client
+    }
+
+    async fn assert_abandoned_attempt_cleared(client: &Client) {
+        assert!(!client.connection_attempt_active(Ordering::SeqCst));
+        assert!(!client.is_socket_connected());
+        assert!(client.transport.lock().await.is_none());
+        assert!(client.transport_events.lock().await.is_none());
+        assert!(
+            client
+                .noise_socket
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_dial_stalled_close_preserves_pause_and_resume_generation() {
+        for resume_before_dial_returns in [false, true] {
+            let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
+            let (factory, entered, release) = abandoned_dial(transport.clone(), false);
+            let client = client_with_abandoned_dial(factory).await;
+            let attempt = tokio::spawn({
+                let client = client.clone();
+                async move { client.connect().await.map(|_| ()) }
+            });
+            next_connect_attempt(&entered).await;
+            client.pause().await;
+            if resume_before_dial_returns {
+                client.resume();
+            }
+            release.send(()).await.expect("release dial");
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(3), attempt)
+                .await
+                .expect("stalled close must respect the two-second deadline")
+                .expect("connect task");
+            assert!(matches!(result, Err(ConnectError::Paused)));
+            assert_eq!(started.elapsed(), Client::TRANSPORT_CLOSE_TIMEOUT);
+            assert_eq!(transport.disconnects_started(), 1);
+            assert_abandoned_attempt_cleared(&client).await;
+
+            // The RAII connecting guard must admit the next generation after
+            // resume. Shut it down while dial is parked to avoid a handshake.
+            client.resume();
+            let next = tokio::spawn({
+                let client = client.clone();
+                async move { client.connect().await.map(|_| ()) }
+            });
+            next_connect_attempt(&entered).await;
+            let _ = client.shutdown().await;
+            release.send(()).await.expect("release next dial");
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), next)
+                    .await
+                    .expect("next generation bounded close")
+                    .expect("next connect task"),
+                Err(ConnectError::Shutdown)
+            ));
+            assert_abandoned_attempt_cleared(&client).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_dial_stalled_close_preserves_shutdown() {
+        let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
+        let (factory, entered, release) = abandoned_dial(transport.clone(), false);
+        let client = client_with_abandoned_dial(factory).await;
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect().await.map(|_| ()) }
+        });
+        next_connect_attempt(&entered).await;
+        let _ = client.shutdown().await;
+        release.send(()).await.expect("release dial");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), attempt)
+                .await
+                .expect("shutdown refusal must outlive only the close budget")
+                .expect("connect task"),
+            Err(ConnectError::Shutdown)
+        ));
+        assert_eq!(transport.disconnects_started(), 1);
+        assert_abandoned_attempt_cleared(&client).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_dial_stalled_close_allows_bot_shutdown_to_join_owner() {
+        let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
+        let (factory, entered, release) = abandoned_dial(transport.clone(), false);
+        let bot = crate::bot::Bot::builder()
+            .with_backend_arc(crate::test_utils::create_test_backend().await)
+            .with_transport_factory_arc(factory)
+            .with_http_client(crate::test_utils::MockHttpClient)
+            .with_runtime(crate::runtime_impl::TokioRuntime)
+            .with_version((2, 3000, 123456789))
+            .build()
+            .await
+            .expect("test bot");
+        let client = bot.client();
+        let handle = bot.spawn();
+        next_connect_attempt(&entered).await;
+        let shutdown = tokio::spawn(handle.shutdown());
+        crate::test_utils::poll_until("terminal shutdown requested", || client.is_terminal()).await;
+        release.send(()).await.expect("release dial");
+        let report = tokio::time::timeout(Duration::from_secs(3), shutdown)
+            .await
+            .expect("BotHandle must join the abandoned attempt after bounded close")
+            .expect("shutdown task");
+        assert!(matches!(
+            report.run,
+            crate::bot::BotRunOutcome::Completed(RunCompletionReason::ShutdownRequested)
+        ));
+        assert_eq!(transport.disconnects_started(), 1);
+        assert_abandoned_attempt_cleared(&client).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_dial_stalled_close_preserves_invalid_handshake_error() {
+        let (transport, _close_entered, _close_release, closes) = parked_transport();
+        let (factory, entered, release) = abandoned_dial(transport, true);
+        let client = client_with_abandoned_dial(factory).await;
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect().await.map(|_| ()) }
+        });
+        next_connect_attempt(&entered).await;
+        release.send(()).await.expect("release dial");
+        let result = tokio::time::timeout(Duration::from_secs(3), attempt)
+            .await
+            .expect("handshake failure cleanup must respect the close deadline")
+            .expect("connect task");
+        assert!(
+            matches!(
+                &result,
+                Err(ConnectError::Handshake(handshake::HandshakeError::Core(
+                    handshake::CoreHandshakeError::CertVerification(message)
+                ))) if message == "Error parsing server hello: Handshake response is missing required parts"
+            ),
+            "the original malformed handshake error must survive cleanup: {result:?}"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_abandoned_attempt_cleared(&client).await;
+    }
+
+    /// Synthetic XX peer using the same transcript and unsigned certificate
+    /// fixture as the handshake integration tests. ClientFinish is decrypted
+    /// before the test barrier, so releasing it completes a real handshake.
+    struct SuccessfulHandshakeTransport {
+        state: std::sync::Mutex<
+            Option<(
+                wacore_noise::NoiseHandshake,
+                wacore::libsignal::protocol::KeyPair,
+            )>,
+        >,
+        events: async_channel::Sender<crate::transport::TransportEvent>,
+        finish_validated: async_channel::Sender<()>,
+        release_finish: async_channel::Receiver<()>,
+        closes: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::transport::Transport for SuccessfulHandshakeTransport {
+        async fn send(&self, data: bytes::Bytes) -> Result<()> {
+            use wacore::libsignal::protocol::KeyPair;
+            use wacore_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
+            use waproto::whatsapp as wa;
+
+            let framed = data.strip_prefix(&WA_CONN_HEADER).unwrap_or(&data);
+            assert!(framed.len() >= 3, "one length-prefixed handshake frame");
+            let length = (usize::from(framed[0]) << 16)
+                | (usize::from(framed[1]) << 8)
+                | usize::from(framed[2]);
+            assert_eq!(framed.len(), length + 3, "complete single handshake frame");
+            let message = waproto::codec::handshake_message_decode(&framed[3..])?;
+            let response = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(hello) = message.client_hello.into_option() {
+                    assert!(state.is_none(), "exactly one ClientHello");
+                    let peer: [u8; 32] = hello
+                        .ephemeral
+                        .expect("client ephemeral")
+                        .try_into()
+                        .unwrap();
+                    let identity = KeyPair::generate(&mut rand::rng());
+                    let ephemeral = KeyPair::generate(&mut rand::rng());
+                    let identity_pub: [u8; 32] =
+                        identity.public_key.public_key_bytes().try_into().unwrap();
+                    let mut noise =
+                        wacore_noise::NoiseHandshake::new(NOISE_PATTERN_XX, &WA_CONN_HEADER)?;
+                    noise.authenticate(&peer);
+                    noise.authenticate(ephemeral.public_key.public_key_bytes());
+                    noise.mix_shared_secret(ephemeral.private_key.serialize(), &peer)?;
+                    let encrypted_static = noise.encrypt(&identity_pub)?;
+                    noise.mix_shared_secret(identity.private_key.serialize(), &peer)?;
+                    let payload = noise.encrypt(
+                        &wacore_noise::test_util::build_cert_chain_bytes(&identity_pub),
+                    )?;
+                    let mut response = wa::HandshakeMessage::default();
+                    let mut hello = wa::handshake_message::ServerHello::default();
+                    hello.ephemeral = Some(ephemeral.public_key.public_key_bytes().to_vec());
+                    hello.r#static = Some(encrypted_static);
+                    hello.payload = Some(payload);
+                    response.server_hello = buffa::MessageField::some(hello);
+                    *state = Some((noise, ephemeral));
+                    Some(waproto::codec::handshake_message_to_vec(&response))
+                } else {
+                    let finish = message.client_finish.into_option().expect("ClientFinish");
+                    let (mut noise, ephemeral) = state.take().expect("ServerHello sent");
+                    let peer: [u8; 32] = noise
+                        .decrypt(&finish.r#static.expect("encrypted client static"))?
+                        .try_into()
+                        .unwrap();
+                    noise.mix_shared_secret(ephemeral.private_key.serialize(), &peer)?;
+                    let payload =
+                        noise.decrypt(&finish.payload.expect("encrypted client payload"))?;
+                    #[allow(clippy::disallowed_methods)]
+                    let _payload =
+                        <wa::ClientPayload as buffa::Message>::decode_from_slice(&payload)?;
+                    let _ciphers = noise.finish()?;
+                    None
+                }
+            };
+            if let Some(response) = response {
+                self.events
+                    .send(crate::transport::TransportEvent::DataReceived(
+                        wacore::framing::encode_frame(&response, None)?.into(),
+                    ))
+                    .await?;
+            } else {
+                self.finish_validated.send(()).await?;
+                self.release_finish.recv().await?;
+            }
+            Ok(())
+        }
+
+        async fn disconnect(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+    }
+
+    struct SuccessfulHandshakeDial {
+        transport: Arc<SuccessfulHandshakeTransport>,
+        events: async_channel::Receiver<crate::transport::TransportEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::transport::TransportFactory for SuccessfulHandshakeDial {
+        async fn create_transport(
+            &self,
+        ) -> Result<(
+            Arc<dyn crate::transport::Transport>,
+            async_channel::Receiver<crate::transport::TransportEvent>,
+        )> {
+            Ok((self.transport.clone(), self.events.clone()))
+        }
+    }
+
+    async fn successful_handshake_client() -> (
+        Arc<Client>,
+        Arc<SuccessfulHandshakeTransport>,
+        async_channel::Receiver<()>,
+        async_channel::Sender<()>,
+    ) {
+        let (events, receiver) = async_channel::bounded(1);
+        let (finish_validated, validated) = async_channel::bounded(1);
+        let (release, release_finish) = async_channel::bounded(1);
+        let transport = Arc::new(SuccessfulHandshakeTransport {
+            state: std::sync::Mutex::new(None),
+            events,
+            finish_validated,
+            release_finish,
+            closes: AtomicUsize::new(0),
+        });
+        let factory = Arc::new(SuccessfulHandshakeDial {
+            transport: transport.clone(),
+            events: receiver,
+        });
+        let client = client_with_mock_dial(
+            factory,
+            handshake::NoiseCertPolicy::DangerSkipCertChainVerify,
+        )
+        .await;
+        (client, transport, validated, release)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_successful_handshake_stalled_close_preserves_pause() {
+        let (client, transport, validated, release) = successful_handshake_client().await;
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect().await.map(|_| ()) }
+        });
+        next_connect_attempt(&validated).await;
+        client.pause().await;
+        release.send(()).await.expect("complete ClientFinish send");
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), attempt)
+            .await
+            .expect("post-handshake refusal close must respect its deadline")
+            .expect("connect task");
+        assert!(matches!(result, Err(ConnectError::Paused)), "{result:?}");
+        assert_eq!(started.elapsed(), Client::TRANSPORT_CLOSE_TIMEOUT);
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+        assert_abandoned_attempt_cleared(&client).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_publication_stalled_close_preserves_shutdown() {
+        let (client, transport, validated, release) = successful_handshake_client().await;
+        let publication = client.connection_publish.lock().await;
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect().await.map(|_| ()) }
+        });
+        next_connect_attempt(&validated).await;
+        // This sentinel is overwritten only after successful handshake and
+        // the preceding refusal check. Holding publication keeps all slots
+        // unpublished while we observe that exact checkpoint.
+        client.authenticated_generation.store(17, Ordering::SeqCst);
+        release.send(()).await.expect("complete ClientFinish send");
+        crate::test_utils::poll_until("post-handshake refusal check passed", || {
+            client.authenticated_generation.load(Ordering::SeqCst) == NO_AUTHENTICATED_GENERATION
+        })
+        .await;
+        assert!(client.transport.lock().await.is_none());
+        client.signal_shutdown_sync();
+        drop(publication);
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), attempt)
+            .await
+            .expect("publication retraction close must respect its deadline")
+            .expect("connect task");
+        assert!(matches!(result, Err(ConnectError::Shutdown)), "{result:?}");
+        assert_eq!(started.elapsed(), Client::TRANSPORT_CLOSE_TIMEOUT);
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+        assert_abandoned_attempt_cleared(&client).await;
+    }
+
     /// Blocks until the run loop has reached its next connect attempt.
     async fn next_connect_attempt(entered: &async_channel::Receiver<()>) {
         tokio::time::timeout(Duration::from_secs(5), entered.recv())
@@ -3664,7 +4229,7 @@ mod tests {
         let fresh =
             crate::test_utils::create_test_client_with_backend(Arc::new(database.store(1))).await;
         assert!(!fresh.shutdown_signal().is_fired());
-        fresh.shutdown().await;
+        let _ = fresh.shutdown().await;
     }
 
     #[tokio::test]
@@ -3686,8 +4251,8 @@ mod tests {
     async fn socket_pairing_and_session_ready_are_distinct() {
         let client = crate::test_utils::create_test_client().await;
         client.set_connected_for_test(true);
-        client.is_logged_in.store(false, Ordering::Relaxed);
-        client.is_ready.store(false, Ordering::Relaxed);
+        client.set_logged_in_for_test(false, Ordering::Relaxed);
+        client.set_ready_for_test(false, Ordering::Relaxed);
         client
             .wait_for_socket_ready(Duration::from_secs(1))
             .await
@@ -3699,7 +4264,7 @@ mod tests {
             async move { client.wait_for_session_ready(Duration::from_secs(5)).await }
         });
         crate::test_utils::wait_for_notifier_listeners(&client.connected_notifier, 1).await;
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         // Authentication and even a spurious notification are not critical-sync completion.
         client.connected_notifier.notify(usize::MAX);
         tokio::task::yield_now().await;
@@ -3710,7 +4275,7 @@ mod tests {
         assert!(client.is_session_ready());
         client.wait_for_socket_ready(Duration::ZERO).await.unwrap();
         client.wait_for_session_ready(Duration::ZERO).await.unwrap();
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -3732,7 +4297,7 @@ mod tests {
         client.resume();
         assert!(!client.is_paused());
         assert!(!client.shutdown_signal().is_fired());
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -3748,7 +4313,7 @@ mod tests {
         ));
         assert!(!first.is_finished());
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(release);
         assert!(matches!(
             first.await.unwrap(),
@@ -3759,7 +4324,7 @@ mod tests {
     #[tokio::test]
     async fn disabling_reconnect_after_a_connect_failure_preserves_the_error() {
         let (client, entered, release) = client_parked_in_connect().await;
-        client.enable_auto_reconnect.store(false, Ordering::Relaxed);
+        client.session_state.store(false, Ordering::Relaxed);
         client.record_protocol_terminal_reason(ProtocolTerminalReason::StreamErrorCode(401));
         let runner = Arc::clone(&client);
         let run = tokio::spawn(async move { runner.run().await });
@@ -3850,7 +4415,7 @@ mod tests {
             Some(NodeBuilder::new("conflict").attr("type", "").build()),
         ] {
             let client = crate::test_utils::create_test_client().await;
-            client.is_logged_in.store(true, Ordering::Relaxed);
+            client.set_logged_in_for_test(true, Ordering::Relaxed);
             let collector = Arc::new(crate::test_utils::TestEventCollector::default());
             client
                 .core
@@ -3860,9 +4425,9 @@ mod tests {
             let node = NodeBuilder::new("stream:error").children(conflict).build();
             client.handle_stream_error(&node.as_node_ref()).await;
             assert_eq!(client.take_protocol_terminal_reason(), None);
-            assert!(client.enable_auto_reconnect.load(Ordering::Relaxed));
-            assert!(client.is_logged_in.load(Ordering::Relaxed));
-            assert!(!client.expected_disconnect.load(Ordering::Relaxed));
+            assert!(client.session_state.load(Ordering::Relaxed));
+            assert!(client.is_logged_in());
+            assert!(!client.expected_session_disconnect(Ordering::Relaxed));
             assert!(
                 !collector
                     .events()
@@ -3875,11 +4440,11 @@ mod tests {
     #[tokio::test]
     async fn expected_disconnect_during_failed_connect_has_no_connection_cause() {
         let (client, entered, release) = client_parked_in_connect().await;
-        client.enable_auto_reconnect.store(false, Ordering::Relaxed);
+        client.session_state.store(false, Ordering::Relaxed);
         let runner = Arc::clone(&client);
         let run = tokio::spawn(async move { runner.run().await });
         next_connect_attempt(&entered).await;
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         release.send(()).await.unwrap();
 
         let reason = run.await.unwrap();
@@ -3918,7 +4483,7 @@ mod tests {
 
         // Parked, so this is guaranteed to land before the loop reaches the
         // branch that reports what happens next.
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(release);
 
         let reason = tokio::time::timeout(Duration::from_secs(10), run)
@@ -3962,7 +4527,7 @@ mod tests {
         // What a 515 leaves behind: the end was planned, and nobody asked the
         // client to stop. Set from inside the attempt, so it survives the reset
         // `connect` performs on entry.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         release
             .send(())
             .await
@@ -3976,7 +4541,7 @@ mod tests {
             "an expected disconnect that leaves the loop running still reconnects: {said:?}",
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(release);
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -4007,8 +4572,8 @@ mod tests {
         let run = tokio::spawn(async move { runner.run().await });
         next_connect_attempt(&entered).await;
 
-        client.shutdown().await;
-        client.expected_disconnect.store(false, Ordering::Relaxed);
+        let _ = client.shutdown().await;
+        client.clear_expected_session_disconnect();
         drop(release);
 
         let reason = tokio::time::timeout(Duration::from_secs(10), run)
@@ -4039,14 +4604,14 @@ mod tests {
     async fn a_requested_disconnect_still_clears_the_connection_counters() {
         let (client, entered, release) = client_parked_in_connect().await;
         // What a session that struggled and then settled leaves behind.
-        client.auto_reconnect_errors.store(7, Ordering::Relaxed);
-        client.connected_at.store(wacore::time::Instant::now());
+        client.set_reconnect_errors_for_test(7, Ordering::Relaxed);
+        client.set_authenticated_at_for_test(wacore::time::Instant::now());
 
         let runner = Arc::clone(&client);
         let run = tokio::spawn(async move { runner.run().await });
         next_connect_attempt(&entered).await;
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(release);
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -4059,7 +4624,7 @@ mod tests {
             "a planned end owes no backoff, so its counter is cleared on both exits"
         );
         assert!(
-            client.connected_at.load().is_none(),
+            client.authenticated_at_for_test().is_none(),
             "and the auth timestamp is consumed, so no later connect reads it as stable"
         );
     }
@@ -4103,7 +4668,7 @@ mod tests {
         assert!(!client.is_paused());
         next_connect_attempt(&entered).await;
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(release);
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -4126,7 +4691,7 @@ mod tests {
         let (client, entered, release) = client_parked_in_connect().await;
         // A session that already struggled: without the skip, this is the
         // counter the post-connection branch would build a delay from.
-        client.auto_reconnect_errors.store(6, Ordering::Relaxed);
+        client.set_reconnect_errors_for_test(6, Ordering::Relaxed);
 
         let runner = Arc::clone(&client);
         let run = tokio::spawn(async move { runner.run().await });
@@ -4153,7 +4718,7 @@ mod tests {
         );
 
         client.resume();
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(release);
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -4177,7 +4742,7 @@ mod tests {
         drop(release);
         crate::test_utils::wait_for_notifier_listeners(&client.session_state_notifier, 1).await;
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         let reason = tokio::time::timeout(Duration::from_secs(10), run)
             .await
             .expect("a paused run loop must still return when the client is disconnected")
@@ -4264,7 +4829,7 @@ mod tests {
         *client.transport.lock().await = Some(transport);
         // What `connect()` leaves behind for a `Connection` nobody drives.
         client.set_connected_for_test(true);
-        assert!(!client.is_running.load(Ordering::Relaxed), "and no reader");
+        assert!(!client.driver_running(Ordering::Relaxed), "and no reader");
 
         tokio::time::timeout(Duration::from_secs(10), client.pause())
             .await
@@ -4304,7 +4869,7 @@ mod tests {
         *client.transport.lock().await = Some(transport);
         // What `connect()` leaves for a `Connection` nobody drives.
         client.set_connected_for_test(true);
-        assert!(!client.is_running.load(Ordering::Relaxed), "and no reader");
+        assert!(!client.driver_running(Ordering::Relaxed), "and no reader");
 
         let in_flight = client
             .outbound_flush
@@ -4477,7 +5042,7 @@ mod tests {
             "resuming must take effect while the socket close is still hanging"
         );
         assert!(
-            client.pause_teardown_pending.load(Ordering::Relaxed),
+            client.pause_exit_pending(Ordering::Relaxed),
             "and the teardown still owes the run loop its no-backoff answer, \
              which is what makes waiting unnecessary"
         );
@@ -4497,7 +5062,7 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
 
         client.pause().await;
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         client.resume();
 
         assert!(!client.is_paused(), "the pause itself is cleared");
@@ -4519,7 +5084,7 @@ mod tests {
     #[tokio::test]
     async fn a_disconnected_client_cannot_be_run_again() {
         let client = crate::test_utils::create_test_client().await;
-        client.shutdown().await;
+        let _ = client.shutdown().await;
 
         assert!(
             client.is_terminal(),
@@ -4529,7 +5094,7 @@ mod tests {
             .await
             .expect("run() must refuse at once after a disconnect, not start a session");
         assert!(
-            !client.is_running.load(Ordering::SeqCst),
+            !client.driver_running(Ordering::SeqCst),
             "a refused run() must not leave the client advertising a reader"
         );
     }
@@ -4547,15 +5112,13 @@ mod tests {
     async fn run_until_parked_in_backoff(
         client: &Arc<Client>,
     ) -> tokio::task::JoinHandle<RunCompletionReason> {
-        client
-            .auto_reconnect_errors
-            .store(CAPPED_BACKOFF_ATTEMPTS, Ordering::Relaxed);
+        client.set_reconnect_errors_for_test(CAPPED_BACKOFF_ATTEMPTS, Ordering::Relaxed);
 
         let runner = client.clone();
         let run = tokio::spawn(async move { runner.run().await });
 
         crate::test_utils::poll_until("the run loop to reach its reconnect backoff", || {
-            client.auto_reconnect_errors.load(Ordering::Relaxed) > CAPPED_BACKOFF_ATTEMPTS
+            client.reconnect_errors(Ordering::Relaxed) > CAPPED_BACKOFF_ATTEMPTS
         })
         .await;
 
@@ -4573,7 +5136,7 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         let run = run_until_parked_in_backoff(&client).await;
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
 
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -4590,7 +5153,7 @@ mod tests {
                 .build();
             client.handle_connect_failure(&failure.as_node_ref()).await;
             assert!(client.auto_reconnect_enabled());
-            assert!(!client.enable_auto_reconnect.is_terminal());
+            assert!(!client.session_state.is_terminal());
             client.set_auto_reconnect(false);
             client.set_auto_reconnect(true);
             assert!(client.auto_reconnect_enabled());
@@ -4666,7 +5229,7 @@ mod tests {
     #[test]
     fn terminal_verdict_wins_concurrent_host_reenable() {
         for _ in 0..32 {
-            let policy = Arc::new(AutoReconnect::new(true));
+            let policy = Arc::new(SessionState::new(true));
             let host = Arc::clone(&policy);
             std::thread::scope(|scope| {
                 scope.spawn(move || {
@@ -4725,12 +5288,12 @@ mod tests {
         // counter for another attempt.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
-            client.auto_reconnect_errors.load(Ordering::Relaxed),
+            client.reconnect_errors(Ordering::Relaxed),
             CAPPED_BACKOFF_ATTEMPTS + 1,
             "a per-connection shutdown must not release the reconnect backoff"
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
             .expect("run() must still return on a terminal shutdown")
@@ -4879,7 +5442,7 @@ mod tests {
         drop(release_tx);
         *client.transport.lock().await = Some(transport);
 
-        tokio::time::timeout(Duration::from_secs(10), client.shutdown())
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.shutdown())
             .await
             .expect("disconnect must not block");
 

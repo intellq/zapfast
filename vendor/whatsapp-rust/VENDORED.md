@@ -2,12 +2,13 @@
 
 Cópia do crate principal de
 [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) no commit
-`5e72baf` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
+`66a6aa479b79cde35be6d05da0fa987a4b574d46` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
 `Cargo.toml` do ZapFast. O manifesto foi gerado sem o workspace: os campos
 herdados viraram os valores desse commit e os crates irmãos (`wacore`,
 `wacore-binary`, `wacore-noise`, `waproto` e os de armazenamento, transporte e
-HTTP) apontam para a fonte git do mesmo commit. Sem `benches`, `examples` nem
-`tests`. `README.md` veio junto porque o código o inclui com `include_str!`.
+HTTP) apontam para a fonte git do mesmo commit. Sem `benches`, `examples` ou testes de integração. Os testes unitários
+e a fixture sintética de retry usada por eles são mantidos; as dependências
+de desenvolvimento necessárias estão no manifesto. `README.md` veio junto porque o código o inclui com `include_str!`.
 
 Mudança de comportamento (recibos retidos, opcional):
 
@@ -30,3 +31,11 @@ Quando o `Cargo.toml` mudar o commit do whatsapp-rust, copiar de novo o crate
 do novo commit, trocar o `rev` dos crates irmãos no manifesto e reaplicar a
 mudança. Se o upstream ganhar uma opção pública equivalente, apagar esta cópia
 e o `[patch]`.
+
+Validação dos patches: os testes `anonymous_` em `src/message/tests.rs` usam
+um cliente real com transporte sintético para conferir recibos live/offline,
+troca de modo, isolamento entre contas, recibos próprios e falha de decriptação.
+Execute com `cargo test --manifest-path vendor/whatsapp-rust/Cargo.toml
+--no-default-features --features sqlite-storage-bundled,tokio-transport,tokio-runtime,ureq-client,tokio-native,voip
+--lib anonymous_` (na mesma linha). Nenhum dado pessoal ou servidor é usado.
+A recuperação de mídia expirada continua bloqueada no Worker do ZapFast.

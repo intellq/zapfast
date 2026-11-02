@@ -37,23 +37,14 @@ fn get_bytes_content_ref<'a>(node: &'a NodeRef<'_>) -> Option<&'a [u8]> {
     }
 }
 
-/// Throttle for the "no-keys + retry≥2" forced-recreate fallback. Mirrors
-/// whatsmeow's `recreateSessionTimeout` (`retry.go:156`).
-const RECREATE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+#[cfg(test)]
+use wacore::protocol::retry::RECREATE_SESSION_TIMEOUT;
+use wacore::protocol::retry::{
+    BaseKeyAction, base_key_action, registration_mismatch, session_recreation,
+};
 
-#[derive(Clone, Copy)]
-pub(crate) enum RetransmissionRoute {
-    Direct,
-    Group,
-    Status,
-    BroadcastList,
-}
-
-impl RetransmissionRoute {
-    const fn uses_sender_key(self) -> bool {
-        matches!(self, Self::Group | Self::Status)
-    }
-}
+pub(crate) use wacore::session_engine::retry::RetransmissionRoute;
+use wacore::session_engine::retry::RetryKeyOrder;
 
 #[inline]
 fn is_own_account_jid(jid: &Jid, own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
@@ -318,6 +309,15 @@ fn validate_retransmission(
 pub(crate) enum RetryReceiptSendOutcome {
     Sent { included_keys: bool },
     Suppressed,
+}
+
+/// Whether `send_retry_receipt` drops the receipt regardless of state. WA Web's
+/// sendRetryReceipt aborts only when `!to.isBot() && participant.isBot()`, with
+/// participant null for DMs: a bot DM (chat == sender == bot) still retries,
+/// only a bot reply in a non-bot group is dropped. Admission checks it first
+/// so a receipt that never reaches the wire spends no policy budget.
+pub(crate) fn retry_receipt_always_suppressed(info: &crate::types::message::MessageInfo) -> bool {
+    info.source.is_bot_authored_non_bot_chat()
 }
 
 /// Separated chat and requester JIDs for retry receipt handling.
@@ -645,8 +645,6 @@ impl Client {
                 return Ok(());
             }
         };
-        let uses_sender_key = route.uses_sender_key();
-
         // WA Web doesn't dedupe receipts (Message/Queue.js just serializes per-chat);
         // MAX_RETRY_COUNT covers loop prevention. This lock only guards against
         // two concurrent receipts racing on session state.
@@ -692,16 +690,13 @@ impl Client {
         }
 
         let keys_node_present = nr.get_optional_child("keys").is_some();
-        if wacore::protocol::retry::should_drop_unknown_device_retry(
-            keys_node_present,
-            device_known,
-        ) {
+        let Some(admission) = route.device_checked(device_known, keys_node_present) else {
             warn!(
                 "handle_retry_receipt: device not found for device={}, user={}",
                 sender_device_id, info.requester.user
             );
             return Ok(());
-        }
+        };
 
         // Check if this is a retry from our own device (peer).
         let is_peer = is_own_account_jid(
@@ -714,10 +709,13 @@ impl Client {
         // processes every receipt), so it is an operator opt-in, gated here
         // before the expensive repair stages below. Own devices (`is_peer`) and
         // DMs are never gated: dropping their retries has no safe SKDM fallback.
-        if uses_sender_key
-            && !is_peer
-            && let Some(policy) = self.retry_admission.get()
-            && !policy.admit(&info.chat, &info.requester, retry_count)
+        if admission.operator_policy_applies(is_peer)
+            && let Some(policy) = self.retry_admission.as_ref()
+            && policy.decide(&crate::RetryContext {
+                chat: &info.chat,
+                requester: &info.requester,
+                retry_count,
+            }) == crate::RetryDecision::Drop
         {
             debug!(
                 "Retry receipt from {} in {} dropped by RetryAdmission policy",
@@ -730,19 +728,20 @@ impl Client {
         // Direct is the only route the lookup can still re-address. Install
         // the retry keys here, but defer sender-key repair until after reading
         // the cached message: history bundles were sent pairwise.
-        let settled_jid = if matches!(route, RetransmissionRoute::Direct) {
-            None
-        } else {
-            let jid = self
-                .resolve_retransmission_encryption_jid(route, &info.requester)
-                .await?;
-            if !self
-                .install_retry_key_bundle(&info, &jid, nr, is_peer)
-                .await
-            {
-                return Ok(());
+        let (lookup, settled_jid) = match admission.admitted() {
+            RetryKeyOrder::AfterLookup(lookup) => (lookup, None),
+            RetryKeyOrder::BeforeLookup(keys) => {
+                let jid = self
+                    .resolve_retransmission_encryption_jid(route, &info.requester)
+                    .await?;
+                if !self
+                    .install_retry_key_bundle(&info, &jid, nr, is_peer)
+                    .await
+                {
+                    return Ok(());
+                }
+                (keys.installed(), Some(jid))
             }
-            Some(jid)
         };
 
         // Peek keeps the message in the cache, so we avoid the decode + re-encode
@@ -766,8 +765,7 @@ impl Client {
                     // IDs fail closed toward the ordinary repair path.
                     let is_history_bundle =
                         self.history_payload_kind(&message_id) == Some(HistoryPayloadKind::Bundle);
-                    if !is_history_bundle
-                        && uses_sender_key
+                    if lookup.repair_missing_sender_key(is_history_bundle)
                         && let Some(jid) = settled_jid.as_ref()
                     {
                         self.mark_requester_for_fresh_skdm(&info, jid).await;
@@ -806,7 +804,8 @@ impl Client {
         };
 
         let is_history_bundle = !original_msg.message_history_bundle.is_unset();
-        if uses_sender_key && !is_history_bundle {
+        let repair = lookup.found(is_history_bundle);
+        if repair.refresh_sender_key() {
             self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
                 .await;
         }
@@ -833,10 +832,7 @@ impl Client {
         // force full sender key rotation by clearing all sender key device tracking.
         // This is separate from updateLocalSignalSession and specific to group retries.
         let mut rotated_sender_key = false;
-        if matches!(route, RetransmissionRoute::Group)
-            && !is_history_bundle
-            && !info.requester.is_lid()
-        {
+        if repair.rotate_sender_key(info.requester.is_lid(), false) {
             let group_jid = info.chat.to_string();
             let is_known_participant = cached_group_info
                 .as_ref()
@@ -895,13 +891,14 @@ impl Client {
         }
 
         // Direct only: every other route installed before the lookup.
-        if matches!(route, RetransmissionRoute::Direct)
+        if repair.install_keys_after_lookup()
             && !self
                 .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
                 .await
         {
             return Ok(());
         }
+        let reconciliation = repair.keys_ready();
         // Every route reconciles here, behind the lookup: these steps delete
         // sessions and write message-keyed rows that only the resend undoes.
         self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr)
@@ -947,7 +944,13 @@ impl Client {
         // re-requests this one on its own timer once the bucket refills. DMs have
         // no SKDM fallback, so they keep the unconditional resend (bounded by
         // MAX_RETRY_COUNT) rather than risk dropping a delivery.
-        if info.chat.is_group() && !self.resend_rate_limiter.try_acquire(&info.chat).await {
+        let rate_admission = reconciliation.reconciled();
+        if rate_admission.rate_limit_applies()
+            && !self
+                .resend_rate_limiter
+                .try_acquire_with_clock(&info.chat, || self.runtime.monotonic_time())
+                .await
+        {
             debug!(
                 "Throttling resend of {} to {}: per-chat resend rate cap reached",
                 message_id,
@@ -963,6 +966,7 @@ impl Client {
             retry_count
         );
 
+        let route = rate_admission.admitted().route();
         let wire_requester = if matches!(route, RetransmissionRoute::Direct) {
             info.original_from
         } else {
@@ -985,9 +989,13 @@ impl Client {
         Ok(())
     }
 
-    async fn send_retry_stanza(&self, stanza: Node) -> Result<(), anyhow::Error> {
-        self.persist_signal_state_pre_wire().await?;
-        self.send_node(stanza).await?;
+    async fn send_retry_stanza(
+        &self,
+        stanza: wacore::session_engine::publication::CommittingSignal<Node>,
+    ) -> Result<(), anyhow::Error> {
+        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        self.send_node(stanza.confirm(confirmation).into_payload())
+            .await?;
         Ok(())
     }
 
@@ -1032,7 +1040,7 @@ impl Client {
                 && !crate::features::group_history_bundle_fits_current_limits(
                     &message,
                     current_limits,
-                    wacore::time::now_secs().max(0) as u64,
+                    self.runtime.wall_time_secs_u64(),
                 )
             {
                 anyhow::bail!(
@@ -1136,27 +1144,30 @@ impl Client {
             }
             RetransmissionRoute::Status => unreachable!("status handled above"),
         };
-        let stanza = wacore::send::prepare_pairwise_retry_stanza(
-            &mut store_adapter.session_store,
-            &mut store_adapter.identity_store,
-            wacore::send::PairwiseRetryRequest {
-                destination,
-                encryption_jid,
-                message: &message,
-                message_id,
-                retry_count,
-                account: device_snapshot.account.as_deref(),
-                edit,
-                pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
-            },
+        let stanza = wacore::session_engine::publication::PreparedSignal::new(
+            wacore::send::prepare_pairwise_retry_stanza(
+                &mut store_adapter.session_store,
+                &mut store_adapter.identity_store,
+                wacore::send::PairwiseRetryRequest {
+                    destination,
+                    encryption_jid,
+                    message: &message,
+                    message_id,
+                    retry_count,
+                    account: device_snapshot.account.as_deref(),
+                    edit,
+                    pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
+                },
+            )
+            .await?,
         )
-        .await?;
+        .begin_commit();
 
         // Persistence may need the processing permit, whose holder may in turn
         // need this session lock. Release it before the durability gate.
         drop(session_guard);
         if history {
-            self.persist_signal_state_pre_wire().await?;
+            let confirmation = self.confirm_signal_state_pre_wire().await?;
             let groups = self.groups();
             let (metadata, current_limits) =
                 groups
@@ -1180,7 +1191,7 @@ impl Client {
                 && !crate::features::group_history_bundle_fits_current_limits(
                     &message,
                     current_limits,
-                    wacore::time::now_secs_u64(),
+                    self.runtime.wall_time_secs_u64(),
                 )
             {
                 anyhow::bail!("history bundle expired before retransmission");
@@ -1192,7 +1203,10 @@ impl Client {
             {
                 anyhow::bail!("connection changed while preparing history retransmission");
             }
-            return self.send_node(stanza).await.map_err(Into::into);
+            return self
+                .send_node(stanza.confirm(confirmation).into_payload())
+                .await
+                .map_err(Into::into);
         }
         self.send_retry_stanza(stanza).await
     }
@@ -1281,7 +1295,10 @@ impl Client {
                 return Err(error);
             }
         };
-        self.send_retry_stanza(prepared.node).await?;
+        self.send_retry_stanza(
+            wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit(),
+        )
+        .await?;
         self.update_sender_key_devices(
             &chat_key,
             &prepared.skdm_devices,
@@ -1456,8 +1473,7 @@ impl Client {
 
             if let Some(session) = session
                 && let Ok(stored_reg_id) = session.remote_registration_id()
-                && stored_reg_id != 0
-                && stored_reg_id != received_reg_id
+                && registration_mismatch(stored_reg_id, received_reg_id)
             {
                 info!(
                     "Registration ID mismatch for {} (stored: {}, received: {}). \
@@ -1486,7 +1502,7 @@ impl Client {
         };
 
         let addr_str = signal_address.as_str();
-        if retry_count == MIN_RETRY_FOR_BASE_KEY_CHECK {
+        if base_key_action(retry_count) == BaseKeyAction::Save {
             // retry == 2: save base key, do NOT delete (WA Web L66-67).
             match device_snapshot
                 .backend
@@ -1507,7 +1523,7 @@ impl Client {
             return None;
         }
 
-        if retry_count > MIN_RETRY_FOR_BASE_KEY_CHECK {
+        if base_key_action(retry_count) == BaseKeyAction::Check {
             match device_snapshot
                 .backend
                 .has_same_base_key(addr_str, message_id, current_base_key)
@@ -1567,7 +1583,7 @@ impl Client {
     /// Callers pair this with `signal_cache.delete_session` so the next
     /// `ensure_e2e_sessions_resolved` does the prekey fetch + rebuild.
     async fn should_recreate_session(&self, retry_count: u8, jid: &Jid) -> Option<&'static str> {
-        self.should_recreate_session_at(retry_count, jid, wacore::time::Instant::now())
+        self.should_recreate_session_at(retry_count, jid, self.runtime.monotonic_time())
             .await
     }
 
@@ -1602,30 +1618,14 @@ impl Client {
         };
 
         let history = &self.session_recreate_history;
-
-        if !has_session {
-            history.insert(jid.clone(), now).await;
-            return Some("we don't have a Signal session with them");
-        }
-
-        if retry_count < MIN_RETRY_FOR_BASE_KEY_CHECK {
-            return None;
-        }
-
-        // Throttle: skip if this peer was recreated within the timeout. This
-        // explicit age check against the injectable `now` is the authoritative,
-        // deterministic gate. The cache's 1h TTL on `session_recreate_history`
-        // is only a memory backstop (lazy eviction independent of the stored
-        // `now`, so it can't drive the throttle decision).
-        // Do NOT drop this check as "redundant with the TTL".
-        if let Some(prev) = history.get(jid).await
-            && now.saturating_duration_since(prev) < RECREATE_SESSION_TIMEOUT
-        {
-            return None;
-        }
-
+        let previous = if has_session && retry_count >= MIN_RETRY_FOR_BASE_KEY_CHECK {
+            history.get(jid).await
+        } else {
+            None
+        };
+        let decision = session_recreation(retry_count, has_session, previous, now)?;
         history.insert(jid.clone(), now).await;
-        Some("retry count > 1 and over an hour since last recreation")
+        Some(decision.reason())
     }
 
     /// Extracts and processes the key bundle from a retry receipt.
@@ -1814,11 +1814,7 @@ impl Client {
     ) -> Result<RetryReceiptSendOutcome, RetryRequestError> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
 
-        // WA Web's sendRetryReceipt aborts only when `!to.isBot() && participant.isBot()`,
-        // with participant null for DMs. A bot DM is chat == sender == bot, so it is NOT
-        // suppressed and the retry is sent; only a bot reply in a non-bot group is dropped.
-        // Same helper the ack and self-fanout paths already use.
-        if info.source.is_bot_authored_non_bot_chat() {
+        if retry_receipt_always_suppressed(info) {
             log::debug!(
                 "Skipping retry receipt for message {} from bot {} in non-bot chat {}",
                 info.id,
@@ -1986,58 +1982,6 @@ impl Client {
             included_keys: include_keys,
         })
     }
-
-    /// Sends an `enc_rekey_retry` receipt for VoIP call encryption re-keying.
-    ///
-    /// WA Web: When a peer fails to decrypt VoIP call encryption data (e.g.,
-    /// `<enc>` within a `<call>` stanza), the receiver sends this receipt asking
-    /// the sender to re-key.  The receipt uses `<enc_rekey>` child instead of
-    /// `<retry>`, carrying VoIP call context (`call-id`, `call-creator`).
-    ///
-    /// WA Web reference: `ENC_RETRY_RECEIPT_ATTRS.GROUP_CALL = "enc_rekey_retry"`,
-    /// constructed in `WAWebVoipSignalingEnums` module.
-    #[allow(dead_code)] // Will be used when call handling is implemented (#345)
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.send_enc_rekey_receipt", level = "debug", skip_all, fields(peer = %peer_jid.observe(), retry = retry_count), err(Debug)))]
-    pub(crate) async fn send_enc_rekey_retry_receipt(
-        &self,
-        stanza_id: &str,
-        peer_jid: &Jid,
-        call_id: &str,
-        call_creator: &Jid,
-        retry_count: u8,
-    ) -> Result<(), anyhow::Error> {
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-
-        let registration_id_bytes = device_snapshot.registration_id.to_be_bytes().to_vec();
-
-        // WA Web: <enc_rekey call-creator="JID" call-id="..." count="N"/>
-        let enc_rekey_node = NodeBuilder::new("enc_rekey")
-            .attr("call-creator", call_creator)
-            .attr("call-id", call_id)
-            .attr("count", retry_count)
-            .build();
-
-        let registration_node = NodeBuilder::new("registration")
-            .bytes(registration_id_bytes)
-            .build();
-
-        let receipt_node = NodeBuilder::new("receipt")
-            .attr("to", peer_jid)
-            .attr("id", stanza_id)
-            .attr("type", "enc_rekey_retry")
-            .children([enc_rekey_node, registration_node])
-            .build();
-
-        info!(
-            "Sending enc_rekey_retry receipt for call-id={} to {} (count={})",
-            call_id,
-            peer_jid.observe(),
-            retry_count
-        );
-
-        self.send_node(receipt_node).await?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -2133,7 +2077,12 @@ mod tests {
         let mut waiter =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
         let result = client
-            .send_retry_stanza(NodeBuilder::new("message").attr("id", id).build())
+            .send_retry_stanza(
+                wacore::session_engine::publication::PreparedSignal::new(
+                    NodeBuilder::new("message").attr("id", id).build(),
+                )
+                .begin_commit(),
+            )
             .await;
 
         client
@@ -2172,7 +2121,12 @@ mod tests {
         let waiter =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
         let result = client
-            .send_retry_stanza(NodeBuilder::new("message").attr("id", id).build())
+            .send_retry_stanza(
+                wacore::session_engine::publication::PreparedSignal::new(
+                    NodeBuilder::new("message").attr("id", id).build(),
+                )
+                .begin_commit(),
+            )
             .await;
 
         client
@@ -2808,97 +2762,6 @@ mod tests {
         assert!(
             node.attrs.get("recipient").is_none(),
             "DM from other should NOT have recipient"
-        );
-    }
-
-    /// Verify enc_rekey_retry receipt node structure matches WhatsApp Web:
-    /// <receipt to="peer" id="stanza_id" type="enc_rekey_retry">
-    ///   <enc_rekey call-creator="creator_jid" call-id="..." count="N"/>
-    ///   <registration>{4-byte big-endian reg id}</registration>
-    /// </receipt>
-    #[test]
-    fn enc_rekey_retry_receipt_node_structure() {
-        use wacore_binary::builder::NodeBuilder;
-
-        let peer_jid: Jid = "5511999999999@s.whatsapp.net".parse().expect("peer JID");
-        let call_creator: Jid = "5511888888888@s.whatsapp.net".parse().expect("creator JID");
-        let call_id = "CALL-ABC-123";
-        let stanza_id = "3EB0AABBCCDD";
-        let retry_count: u8 = 2;
-        let registration_id: u32 = 12345;
-
-        // Build the receipt exactly as send_enc_rekey_retry_receipt does
-        let enc_rekey_node = NodeBuilder::new("enc_rekey")
-            .attr("call-creator", call_creator)
-            .attr("call-id", call_id)
-            .attr("count", retry_count)
-            .build();
-
-        let registration_node = NodeBuilder::new("registration")
-            .bytes(registration_id.to_be_bytes().to_vec())
-            .build();
-
-        let receipt_node = NodeBuilder::new("receipt")
-            .attr("to", peer_jid)
-            .attr("id", stanza_id)
-            .attr("type", "enc_rekey_retry")
-            .children([enc_rekey_node, registration_node])
-            .build();
-
-        // Verify top-level receipt attributes
-        assert_eq!(
-            receipt_node.attrs().optional_string("type").as_deref(),
-            Some("enc_rekey_retry"),
-            "receipt type must be enc_rekey_retry"
-        );
-        assert!(
-            receipt_node
-                .attrs
-                .get("to")
-                .is_some_and(|v| *v == "5511999999999@s.whatsapp.net"),
-            "receipt 'to' must be peer JID"
-        );
-        assert_eq!(
-            receipt_node.attrs().optional_string("id").as_deref(),
-            Some("3EB0AABBCCDD")
-        );
-
-        // Verify <enc_rekey> child (NOT <retry>)
-        assert!(
-            receipt_node.get_optional_child("retry").is_none(),
-            "enc_rekey_retry must NOT contain <retry> child"
-        );
-        let enc_rekey = receipt_node
-            .get_optional_child("enc_rekey")
-            .expect("<enc_rekey> child must exist");
-        assert_eq!(
-            enc_rekey.attrs().optional_string("call-id").as_deref(),
-            Some("CALL-ABC-123")
-        );
-        assert!(
-            enc_rekey
-                .attrs
-                .get("call-creator")
-                .is_some_and(|v| *v == "5511888888888@s.whatsapp.net"),
-            "enc_rekey 'call-creator' must be creator JID"
-        );
-        assert_eq!(
-            enc_rekey.attrs().optional_string("count").as_deref(),
-            Some("2")
-        );
-
-        // Verify <registration> child
-        let registration = receipt_node
-            .get_optional_child("registration")
-            .expect("<registration> child must exist");
-        let reg_bytes = match &registration.content {
-            Some(NodeContent::Bytes(b)) => b.clone(),
-            _ => panic!("registration must contain bytes"),
-        };
-        assert_eq!(
-            u32::from_be_bytes(reg_bytes.try_into().unwrap()),
-            12345,
-            "registration ID must be 4-byte big-endian"
         );
     }
 
@@ -6174,4 +6037,5 @@ mod tests {
         assert_eq!(info.chat.device(), 0);
         assert_eq!(info.requester.device(), 5);
     }
+    include!("retry_conformance_tests.rs");
 }

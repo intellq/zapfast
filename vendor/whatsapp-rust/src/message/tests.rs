@@ -5140,7 +5140,12 @@ async fn test_undecryptable_fires_before_retry_task() {
     );
 
     let _ = client
-        .handle_decrypt_failure(&info, RetryReason::InvalidKeyId, DecryptFailMode::Show)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::InvalidKeyId,
+            DecryptFailMode::Show,
+            None,
+        )
         .await;
 
     assert_eq!(
@@ -5190,7 +5195,7 @@ async fn test_undecryptable_dedup_is_atomic() {
         let c = Arc::clone(&client);
         let i = Arc::clone(&info);
         handles.push(tokio::spawn(async move {
-            c.handle_decrypt_failure(&i, RetryReason::InvalidKeyId, DecryptFailMode::Show)
+            c.handle_decrypt_failure(&i, RetryReason::InvalidKeyId, DecryptFailMode::Show, None)
                 .await;
         }));
     }
@@ -5220,10 +5225,20 @@ async fn test_undecryptable_deduped_across_resends() {
     ));
 
     let _ = client
-        .handle_decrypt_failure(&info, RetryReason::InvalidKeyId, DecryptFailMode::Show)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::InvalidKeyId,
+            DecryptFailMode::Show,
+            None,
+        )
         .await;
     let _ = client
-        .handle_decrypt_failure(&info, RetryReason::InvalidKeyId, DecryptFailMode::Show)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::InvalidKeyId,
+            DecryptFailMode::Show,
+            None,
+        )
         .await;
 
     let events = recorder.undecryptable();
@@ -5323,6 +5338,7 @@ async fn undecryptable_receive_branch_stays_silent_when_batch_dispatched() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -5398,6 +5414,7 @@ async fn undecryptable_receive_branch_announces_the_dispatch_it_performs() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -5840,6 +5857,16 @@ async fn capturing_client_with_cache_config(
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
+    capturing_client_configured(test_id, |builder| builder.with_cache_config(cache_config)).await
+}
+
+async fn capturing_client_configured(
+    test_id: &str,
+    configure: impl FnOnce(crate::client::ClientBuilder) -> crate::client::ClientBuilder,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
     use crate::socket::NoiseSocket;
     use crate::store::SqliteStore;
     use crate::store::persistence_manager::PersistenceManager;
@@ -5869,16 +5896,17 @@ async fn capturing_client_with_cache_config(
     );
     let factory = CapturingMockTransportFactory::new();
     let transport = factory.transport();
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(Arc::new(factory))
-        .with_http_client_arc(Arc::new(MockHttpClient))
-        .with_cache_config(cache_config)
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+    let (client, _sync_rx) = configure(
+        Client::builder()
+            .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
+            .with_persistence_manager(pm)
+            .with_transport_factory_arc(Arc::new(factory))
+            .with_http_client_arc(Arc::new(MockHttpClient)),
+    )
+    .build()
+    .await
+    .expect("test client should build")
+    .into_parts();
 
     let key = [0u8; 32];
     let write_key = NoiseCipher::new(&key).expect("32-byte key");
@@ -6020,7 +6048,7 @@ async fn explicit_and_automatic_receipt_acks_use_distinct_participant_policies()
         .attr("type", "read")
         .build();
     client
-        .send_ack_for(&automatic.as_node_ref())
+        .send_ack_for(&automatic.as_node_ref(), None)
         .await
         .expect("specialized receipt ack should send");
 
@@ -7377,7 +7405,7 @@ async fn decrypt_failure_emits_transport_ack() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide)
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide, None)
         .await;
 
     // retry + ack are detached spawns; poll the wire until the ack appears.
@@ -7426,7 +7454,7 @@ async fn self_fanout_decrypt_failure_acked_via_sender_receipt() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide)
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide, None)
         .await;
 
     let mut found = None;
@@ -7488,7 +7516,7 @@ async fn bot_author_self_fanout_decrypt_failure_not_sender_receipt() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide)
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide, None)
         .await;
 
     // Positive: the message IS cleared, via the bot-invoke-response bare
@@ -7536,7 +7564,7 @@ async fn decrypt_failure_does_not_ack_when_retry_send_fails() {
     });
     transport.fail_next_sends(1);
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show)
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
         .await;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while transport.failed_sends() == 0 {
@@ -7570,7 +7598,7 @@ async fn decrypt_failure_sends_retry_before_ack() {
     // BadMac (not NoSession) so the retry receipt carries no keys and needs
     // no device account in this harness.
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show)
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
         .await;
 
     let find = |tag: &str, retry: bool| -> Option<usize> {
@@ -7627,7 +7655,7 @@ async fn status_broadcast_decrypt_failure_acks_to_chat() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show)
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
         .await;
 
     // status failures are acked from the flushed task (not just the detached
@@ -7686,6 +7714,7 @@ async fn process_session_ct(
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -7789,6 +7818,7 @@ async fn process_group_classified_with_payloads(
                 bot_payloads,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -9620,70 +9650,126 @@ async fn mixed_recognized_and_unknown_enc_still_classifies() {
     assert!(classified.group_payloads.is_empty());
 }
 
-/// A custom handler owns its ack; the fallback must not double-ack.
+struct ControlledEncHandler {
+    entered: async_channel::Sender<()>,
+    release: async_channel::Receiver<()>,
+    finished: async_channel::Sender<()>,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::types::enc_handler::EncHandler for ControlledEncHandler {
+    async fn handle(
+        &self,
+        _: Arc<Client>,
+        _: &wacore_binary::Node,
+        _: &MessageInfo,
+    ) -> anyhow::Result<()> {
+        let _finished = scopeguard::guard((), |()| {
+            let _ = self.finished.try_send(());
+        });
+        self.entered.send(()).await?;
+        self.release.recv().await?;
+        anyhow::ensure!(!self.fail, "synthetic custom handler failure");
+        Ok(())
+    }
+}
+
+fn custom_handler_stanza() -> Arc<OwnedNodeRef> {
+    node_to_arc(
+        NodeBuilder::new("message")
+            .attr("from", "5511777776666@s.whatsapp.net")
+            .attr("id", "CUSTOM1")
+            .attr("type", "text")
+            .children([NodeBuilder::new("enc")
+                .attr("type", "frskmsg")
+                .bytes(vec![0u8; 8])
+                .build()])
+            .build(),
+    )
+}
+
+/// Success and error both leave the custom-only envelope's response to its owner.
 #[tokio::test]
 async fn custom_handler_only_skips_fallback_ack() {
-    use crate::types::enc_handler::EncHandler;
-    use async_lock::Mutex as AsyncMutex;
-
-    #[derive(Default)]
-    struct NoopHandler {
-        calls: Arc<AsyncMutex<usize>>,
+    for fail in [false, true] {
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (release, release_rx) = async_channel::bounded(1);
+        let (finished_tx, finished) = async_channel::bounded(1);
+        let (client, transport) = capturing_client_configured("msmsg_custom", |builder| {
+            builder.with_enc_handler(
+                "frskmsg",
+                ControlledEncHandler {
+                    entered: entered_tx,
+                    release: release_rx,
+                    finished: finished_tx,
+                    fail,
+                },
+            )
+        })
+        .await;
+        client
+            .clone()
+            .handle_incoming_message(custom_handler_stanza())
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        release.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            transport.sent().is_empty(),
+            "custom handler completion must not synthesize ACK, NACK or retry, fail={fail}"
+        );
     }
-    #[async_trait::async_trait]
-    impl EncHandler for NoopHandler {
-        async fn handle(
-            &self,
-            _client: Arc<Client>,
-            _enc_node: &wacore_binary::Node,
-            _info: &MessageInfo,
-        ) -> anyhow::Result<()> {
-            *self.calls.lock().await += 1;
-            Ok(())
-        }
-    }
+}
 
-    let (client, transport) = capturing_client("msmsg_custom").await;
-    let calls = Arc::new(AsyncMutex::new(0usize));
-    let handler = Arc::new(NoopHandler {
-        calls: Arc::clone(&calls),
-    });
-    // custom_enc_handlers is set-once (immutable after build); capturing_client
-    // builds via Client::builder and leaves it unset, so set it here.
-    let mut handlers = HashMap::new();
-    handlers.insert("frskmsg".to_string(), handler as Arc<dyn EncHandler>);
-    // set() returns Err(map) on the already-set path; the map isn't Debug, so
-    // assert via is_ok() rather than expect().
+#[tokio::test]
+async fn custom_handler_best_effort_is_not_joined_or_cancelled_by_shutdown() {
+    let (entered_tx, entered) = async_channel::bounded(1);
+    let (release, release_rx) = async_channel::bounded(1);
+    let (finished_tx, finished) = async_channel::bounded(1);
+    let (client, transport) = capturing_client_configured("custom_shutdown", |builder| {
+        builder.with_enc_handler(
+            "frskmsg",
+            ControlledEncHandler {
+                entered: entered_tx,
+                release: release_rx,
+                finished: finished_tx,
+                fail: false,
+            },
+        )
+    })
+    .await;
+    client
+        .clone()
+        .handle_incoming_message(custom_handler_stanza())
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), client.shutdown())
+        .await
+        .expect("SDK-owned drains do not join the custom handler");
+    assert!(matches!(
+        report.outbound,
+        crate::client::DrainOutcome::Completed
+    ));
     assert!(
-        client.custom_enc_handlers.set(handlers).is_ok(),
-        "custom_enc_handlers not yet set"
+        finished.try_recv().is_err(),
+        "the paused handler is neither completed nor cancelled"
     );
-
-    let node = NodeBuilder::new("message")
-        .attr("from", "5511777776666@s.whatsapp.net")
-        .attr("id", "CUSTOM1")
-        .attr("type", "text")
-        .children([NodeBuilder::new("enc")
-            .attr("type", "frskmsg")
-            .bytes(vec![0u8; 8])
-            .build()])
-        .build();
-    let owned = node_to_arc(node);
-    let classified = client.classify_incoming_message(&owned).await;
-    assert!(
-        classified.is_some(),
-        "custom-handled enc must not be short-circuited by the fallback guard"
-    );
-
-    // Let the detached handler + any rogue spawned task run.
-    for _ in 0..16 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(
-        find_message_ack(&transport.sent()).is_none(),
-        "custom-handled enc must not get a fallback transport ack from classify"
-    );
-    assert_eq!(*calls.lock().await, 1, "custom handler must be invoked");
+    release.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), finished.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(transport.sent().is_empty());
 }
 
 /// Security regression: a self-only `app_state_sync_key_share` protocol
@@ -10133,7 +10219,7 @@ async fn app_state_key_share_transport_retry_waits_for_reconnect() {
     // A new connection generation is a new Noise session: production reruns the
     // handshake and installs fresh keys and counters. Swap the socket to match,
     // since the one the failed frame poisoned dies with the old connection.
-    client.connection_generation.fetch_add(1, Ordering::AcqRel);
+    client.advance_generation_for_test(1, Ordering::AcqRel);
     *client.noise_socket.lock().unwrap() = Some(Arc::new(crate::socket::NoiseSocket::new(
         Arc::new(crate::runtime_impl::TokioRuntime),
         transport.clone() as Arc<dyn crate::transport::Transport>,
@@ -10247,7 +10333,7 @@ async fn app_state_key_share_survives_a_closed_flush_scope() {
     .expect("key-share job should observe the closed scope");
     assert_eq!(transport.sent_count(), sent_before);
 
-    client.connection_generation.fetch_add(1, Ordering::AcqRel);
+    client.advance_generation_for_test(1, Ordering::AcqRel);
     client.outbound_flush.reopen();
     client.offline_sync_notifier.notify(usize::MAX);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -15110,6 +15196,7 @@ async fn a_group_enc_without_a_sender_key_reports_no_sender_key() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -15158,6 +15245,7 @@ async fn a_skmsg_skipped_after_a_session_failure_reports_not_attempted() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -15214,6 +15302,7 @@ async fn session_encs_from_a_group_sender_report_not_attempted() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -15499,6 +15588,7 @@ async fn a_group_envelope_that_does_not_parse_reports_malformed_ciphertext() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -15638,7 +15728,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
 
     // The generation this stanza was classified under, before teardown bumps it.
     let stale_generation = client.connection_generation.load(Ordering::Acquire);
-    client.connection_generation.fetch_add(1, Ordering::AcqRel);
+    client.advance_generation_for_test(1, Ordering::AcqRel);
 
     client
         .clone()
@@ -15651,6 +15741,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             stale_generation,
         )
@@ -15754,6 +15845,7 @@ async fn a_skmsg_skipped_beside_a_duplicate_is_still_reported() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -16135,6 +16227,29 @@ mod pdo_alias_tests {
     const PN: &str = "15550001001@s.whatsapp.net";
     const LID: &str = "777000000000101@lid";
     const OWN: &str = "15550001002@s.whatsapp.net";
+
+    #[test]
+    fn pdo_alias_fingerprint_avoids_geometric_growth_for_quoted_replies() {
+        let mut message = wa::Message::default();
+        let mut quoted = wa::Message::default();
+        quoted.conversation = Some("q".repeat(2500));
+        let mut context = wa::ContextInfo::default();
+        context.quoted_message = buffa::MessageField::some(quoted);
+        let mut text = wa::message::ExtendedTextMessage::default();
+        text.text = Some("r".repeat(2000));
+        text.context_info = buffa::MessageField::some(context);
+        message.extended_text_message = buffa::MessageField::some(text);
+        let encoded = waproto::codec::message_to_vec(&message);
+        let expected = MessageDispatch::fingerprint_encoded(&encoded, false);
+        let max = crate::test_alloc::min_max_block(6000, || {
+            let mut scratch = Vec::new();
+            assert_eq!(
+                MessageDispatch::fingerprint_into(&message, &mut scratch),
+                expected
+            );
+        });
+        assert!(max <= 6000, "fingerprinting requested a {max}-byte block");
+    }
 
     #[test]
     fn pdo_alias_fingerprint_reuses_scratch_without_message_sized_blocks() {
@@ -17248,11 +17363,18 @@ impl PdoRetryFixture {
     const ID: &'static str = "SYNTHETIC_SELF_PING";
 
     async fn new() -> Self {
+        Self::configured(|builder| builder).await
+    }
+
+    async fn configured(
+        configure: impl FnOnce(crate::ClientBuilder) -> crate::ClientBuilder,
+    ) -> Self {
         use buffa::Message as _;
         use wacore::messages::{MessageUtils, wrap_device_sent};
         use wacore::types::events::ChannelEventHandler;
 
-        let (client, transport) = capturing_client("pdo_pairwise_retry").await;
+        let (client, transport) =
+            capturing_client_configured("pdo_pairwise_retry", configure).await;
         client
             .persistence_manager
             .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
@@ -20444,6 +20566,7 @@ async fn raw_pending_real_stanza_failure_cannot_ack_successful_predecessor() {
                 bot_payloads: vec![],
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
             },
             client.connection_generation.load(Ordering::Acquire),
         )
@@ -22769,4 +22892,669 @@ fn live_admission_refusal_metrics_regression() {
                 );
             }
         });
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn session_store_encoding_does_not_rebuild_skipped_key_arrays() {
+    use buffa::{Message as _, MessageField};
+    let mut chain = wa::session_structure::Chain::default();
+    for index in 0..40 {
+        let mut key = wa::session_structure::chain::MessageKey::default();
+        key.index = Some(index);
+        key.seed = Some(bytes::Bytes::from(vec![7; 32]));
+        chain.message_keys.push(key);
+    }
+    let mut session = wa::SessionStructure::default();
+    session.session_version = Some(3);
+    session.receiver_chains.push(chain);
+    let mut record = wa::RecordStructure::default();
+    record.current_session = MessageField::some(session);
+    let encoded = record.encode_to_vec();
+    let record = SessionRecord::deserialize(&encoded).expect("synthetic stored session");
+    let mut output = Vec::with_capacity(encoded.len());
+    let max = crate::test_alloc::min_max_block(1024, || {
+        record.serialize_into_for_store(&mut output, &[9; 16]);
+    });
+    assert_eq!(output, encoded);
+    assert!(
+        max <= 1024,
+        "store encoding allocated a {max}-byte temporary"
+    );
+}
+
+struct FixedDecryptFailureAdmission {
+    verdict: bool,
+    calls: std::sync::Mutex<Vec<(Jid, Jid)>>,
+}
+
+impl crate::DecryptFailureAdmission for FixedDecryptFailureAdmission {
+    fn decide(&self, context: &crate::DecryptFailureContext<'_>) -> crate::DecryptFailureDecision {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push((context.chat.clone(), context.sender.clone()));
+        if self.verdict {
+            crate::DecryptFailureDecision::RequestRetry
+        } else {
+            crate::DecryptFailureDecision::AcknowledgeWithoutRetry
+        }
+    }
+}
+
+struct DecryptFailureOutcome {
+    retry_sent: bool,
+    ack_sent: bool,
+    undecryptable_events: usize,
+    policy_calls: Vec<(Jid, Jid)>,
+}
+
+/// Runs one decrypt failure with an optional fixed-verdict policy and reports
+/// what reached the wire once the transport ack (always sent here) is out.
+async fn run_decrypt_failure_with_policy(
+    test_id: &str,
+    verdict: Option<bool>,
+    is_from_me: bool,
+) -> DecryptFailureOutcome {
+    let recorder = Arc::new(EventRecorder::default());
+    let policy = verdict.map(|verdict| {
+        Arc::new(FixedDecryptFailureAdmission {
+            verdict,
+            calls: std::sync::Mutex::new(Vec::new()),
+        })
+    });
+
+    let (client, transport) = capturing_client_configured(test_id, |builder| {
+        if let Some(policy) = &policy {
+            builder.with_decrypt_failure_admission_arc(policy.clone())
+        } else {
+            builder
+        }
+    })
+    .await;
+    client.subscribe_handler(recorder.clone()).detach();
+
+    let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
+    let info = Arc::new(MessageInfo {
+        id: format!("DFA{test_id}").into(),
+        source: crate::types::message::MessageSource {
+            sender: sender.clone(),
+            chat: sender.clone(),
+            is_from_me,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    // BadMac so the retry receipt carries no keys (no device account needed).
+    client
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .await;
+
+    let retry_sent = |frames: &[bytes::Bytes]| {
+        frames.iter().enumerate().any(|(i, frame)| {
+            decode_frame(i, frame).is_some_and(|buf| {
+                wacore_binary::marshal::unmarshal_packed_ref(&buf).is_ok_and(|node| {
+                    node.tag.as_ref() == "receipt"
+                        && node.get_attr("type").is_some_and(|v| v.as_str() == "retry")
+                })
+            })
+        })
+    };
+    let mut ack_sent = false;
+    for _ in 0..80 {
+        if find_message_ack(&transport.sent()).is_some() {
+            ack_sent = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    DecryptFailureOutcome {
+        retry_sent: retry_sent(&transport.sent()),
+        ack_sent,
+        undecryptable_events: recorder.undecryptable().len(),
+        policy_calls: policy
+            .map(|p| p.calls.lock().expect("calls lock").clone())
+            .unwrap_or_default(),
+    }
+}
+
+#[tokio::test]
+async fn decrypt_failure_without_admission_policy_sends_retry_and_ack() {
+    let out = run_decrypt_failure_with_policy("dfa_none", None, false).await;
+    assert!(out.retry_sent, "default path must request a retry");
+    assert!(out.ack_sent);
+    assert_eq!(out.undecryptable_events, 1);
+}
+
+#[tokio::test]
+async fn decrypt_failure_admission_refusal_acks_without_retry() {
+    let out = run_decrypt_failure_with_policy("dfa_refuse", Some(false), false).await;
+    assert!(
+        out.ack_sent,
+        "a refused retry must still ack so the server stops redelivering"
+    );
+    assert!(!out.retry_sent, "a refused retry must not reach the wire");
+    assert_eq!(out.undecryptable_events, 1, "the event still dispatches");
+    let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
+    assert_eq!(out.policy_calls, vec![(sender.clone(), sender)]);
+}
+
+#[tokio::test]
+async fn decrypt_failure_admission_accept_keeps_default_path() {
+    let out = run_decrypt_failure_with_policy("dfa_accept", Some(true), false).await;
+    assert!(out.retry_sent);
+    assert!(out.ack_sent);
+    assert_eq!(out.undecryptable_events, 1);
+    assert_eq!(out.policy_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn decrypt_failure_admission_skips_own_messages() {
+    let out = run_decrypt_failure_with_policy("dfa_own", Some(false), true).await;
+    assert!(
+        out.policy_calls.is_empty(),
+        "own messages never reach the policy"
+    );
+    assert!(out.retry_sent);
+}
+
+/// The policy is consulted only while the per-message cap still allows a
+/// retry: capped redeliveries go straight to the PDO fallback without
+/// spending admission budget.
+#[tokio::test]
+async fn decrypt_failure_admission_not_consulted_past_cap() {
+    let policy = Arc::new(FixedDecryptFailureAdmission {
+        verdict: false,
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let (client, _transport) = capturing_client_configured("dfa_cap", |b| {
+        b.with_decrypt_failure_admission_arc(policy.clone())
+    })
+    .await;
+    let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
+    let info = Arc::new(MessageInfo {
+        id: "DFACAP".into(),
+        source: crate::types::message::MessageSource {
+            sender: sender.clone(),
+            chat: sender,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    for _ in 0..(MAX_DECRYPT_RETRIES + 2) {
+        client
+            .run_retry_receipt(&info, RetryReason::BadMac, DecryptFailMode::Show)
+            .await;
+    }
+    assert_eq!(
+        policy.calls.lock().expect("calls lock").len(),
+        usize::from(MAX_DECRYPT_RETRIES)
+    );
+}
+
+/// Another account's LID-routed stanza: the parser keeps `recipient` off
+/// `info`, so the decrypt-failure ack must take it from the stanza or the
+/// server answers `<stream:error><ack/>`. Covers the default and the refused
+/// retry paths.
+async fn decrypt_failure_ack_recipient(test_id: &str, verdict: Option<bool>) -> Option<String> {
+    use crate::types::events::DecryptFailMode;
+    let (client, transport) = capturing_client_configured(test_id, |builder| {
+        if let Some(verdict) = verdict {
+            builder.with_decrypt_failure_admission(FixedDecryptFailureAdmission {
+                verdict,
+                calls: std::sync::Mutex::new(Vec::new()),
+            })
+        } else {
+            builder
+        }
+    })
+    .await;
+    let sender_ratchet = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()).public_key;
+    let sender_identity = IdentityKeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let receiver_identity = IdentityKeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let signal_message = SignalMessage::new(
+        4,
+        &[0u8; 32],
+        sender_ratchet,
+        0,
+        0,
+        b"test",
+        sender_identity.identity_key(),
+        receiver_identity.identity_key(),
+    )
+    .expect("SignalMessage::new should succeed with valid inputs");
+    let node = NodeBuilder::new("message")
+        .attr("from", "236395184570386@lid")
+        .attr("recipient", "156535032389744@lid")
+        .attr("id", format!("DFAREC{test_id}"))
+        .attr("type", "text")
+        .children([NodeBuilder::new("enc")
+            .attr("type", "msg")
+            .bytes(signal_message.serialized().to_vec())
+            .build()])
+        .build();
+    let classified = client
+        .classify_incoming_message(&node_to_arc(node))
+        .await
+        .expect("a session payload reaches the process phase");
+    assert!(classified.info.source.recipient.is_none());
+    assert_eq!(classified.decrypt_fail_mode, DecryptFailMode::Show);
+    client
+        .clone()
+        .process_classified_message(
+            classified,
+            client.connection_generation.load(Ordering::Acquire),
+        )
+        .await;
+
+    for _ in 0..80 {
+        if let Some((to, recipient)) = find_message_ack(&transport.sent()) {
+            assert_eq!(to, "236395184570386@lid");
+            return recipient;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the decrypt failure must emit a transport ack");
+}
+
+#[tokio::test]
+async fn decrypt_failure_ack_preserves_stanza_recipient() {
+    assert_eq!(
+        decrypt_failure_ack_recipient("dfa_rec_none", None)
+            .await
+            .as_deref(),
+        Some("156535032389744@lid")
+    );
+}
+
+#[tokio::test]
+async fn decrypt_failure_refused_ack_preserves_stanza_recipient() {
+    assert_eq!(
+        decrypt_failure_ack_recipient("dfa_rec_refuse", Some(false))
+            .await
+            .as_deref(),
+        Some("156535032389744@lid")
+    );
+}
+
+/// A bot reply in a non-bot group never gets a retry receipt, so it must not
+/// spend admission budget; a bot DM still retries and is still consulted.
+#[tokio::test]
+async fn decrypt_failure_admission_skips_suppressed_bot_retries() {
+    use crate::types::events::DecryptFailMode;
+    let policy = Arc::new(FixedDecryptFailureAdmission {
+        verdict: true,
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let (client, _transport) = capturing_client_configured("dfa_bot", |b| {
+        b.with_decrypt_failure_admission_arc(policy.clone())
+    })
+    .await;
+    let bot: Jid = "200000000000002@bot".parse().expect("bot");
+    let group_bot = Arc::new(MessageInfo {
+        id: "DFABOTGRP".into(),
+        source: crate::types::message::MessageSource {
+            chat: "120363021033254949@g.us".parse().expect("group"),
+            sender: bot.clone(),
+            is_group: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    client
+        .run_retry_receipt(&group_bot, RetryReason::BadMac, DecryptFailMode::Show)
+        .await;
+    assert!(
+        policy.calls.lock().expect("calls lock").is_empty(),
+        "a suppressed bot retry must not reach the policy"
+    );
+
+    let bot_dm = Arc::new(MessageInfo {
+        id: "DFABOTDM".into(),
+        source: crate::types::message::MessageSource {
+            chat: bot.clone(),
+            sender: bot.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    client
+        .run_retry_receipt(&bot_dm, RetryReason::BadMac, DecryptFailMode::Show)
+        .await;
+    assert_eq!(
+        *policy.calls.lock().expect("calls lock"),
+        vec![(bot.clone(), bot)]
+    );
+}
+
+#[tokio::test]
+async fn decrypt_failure_admission_explicit_requests_bypass_policy() {
+    let policy = Arc::new(FixedDecryptFailureAdmission {
+        verdict: false,
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let (client, _) = capturing_client_configured("dfa_explicit", |b| {
+        b.with_decrypt_failure_admission_arc(policy.clone())
+    })
+    .await;
+    let node = NodeBuilder::new("message")
+        .attr("id", "EXPLICIT-POLICY-BYPASS")
+        .attr("from", "12025550111:7@s.whatsapp.net")
+        .attr("type", "text")
+        .build();
+    let result = client
+        .request_message_retry(
+            &node.as_node_ref(),
+            crate::features::RetryRequestOptions::new().with_reason(RetryReason::BadMac),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        crate::features::RetryRequestOutcome::Sent { retry_count: 1, .. }
+    ));
+    assert!(policy.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn decrypt_failure_admission_first_refusal_keeps_one_phone_recovery() {
+    let policy = Arc::new(FixedDecryptFailureAdmission {
+        verdict: false,
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let fixture =
+        PdoRetryFixture::configured(|b| b.with_decrypt_failure_admission_arc(policy.clone())).await;
+    let mut info = fixture
+        .client
+        .parse_message_info(fixture.failed_group.get())
+        .await
+        .unwrap();
+    // Exercise an incoming failure with the fixture's established phone session.
+    info.source.is_from_me = false;
+    let info = Arc::new(info);
+    let key = wacore::types::message::ChatMessageId::new(info.source.chat.clone(), info.id.clone());
+    fixture.client.pdo_pending_requests.remove(&key).await;
+    assert!(
+        fixture
+            .client
+            .run_retry_receipt(&info, RetryReason::BadMac, DecryptFailMode::Show)
+            .await
+    );
+    let request = fixture
+        .client
+        .pdo_pending_requests
+        .get(&key)
+        .await
+        .expect("first refusal still requests phone recovery")
+        .1
+        .request_id
+        .clone();
+    assert!(
+        fixture
+            .client
+            .run_retry_receipt(&info, RetryReason::BadMac, DecryptFailMode::Show)
+            .await
+    );
+    assert_eq!(
+        fixture
+            .client
+            .pdo_pending_requests
+            .get(&key)
+            .await
+            .unwrap()
+            .1
+            .request_id,
+        request
+    );
+    assert!(
+        retry_receipt_key_bundles_for(&fixture.transport.sent(), PdoRetryFixture::ID).is_empty()
+    );
+    assert_eq!(policy.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retry_admission_only_consults_eligible_remote_sender_key_receipts() {
+    struct Policy(std::sync::Mutex<Vec<(Jid, Jid, u8)>>);
+    impl crate::RetryAdmission for Policy {
+        fn decide(&self, context: &crate::RetryContext<'_>) -> crate::RetryDecision {
+            self.0.lock().unwrap().push((
+                context.chat.clone(),
+                context.requester.clone(),
+                context.retry_count,
+            ));
+            crate::RetryDecision::Drop
+        }
+    }
+    let policy = Arc::new(Policy(std::sync::Mutex::new(Vec::new())));
+    let (client, transport) = capturing_client_configured("retry_admission", |b| {
+        b.with_retry_admission_arc(policy.clone())
+    })
+    .await;
+    let group: Jid = "120363000000000071@g.us".parse().unwrap();
+    let remote: Jid = "777000000000103@lid".parse().unwrap();
+    let own = client
+        .persistence_manager
+        .get_device_snapshot()
+        .pn
+        .as_ref()
+        .unwrap()
+        .clone();
+    for (chat, participant, count) in [
+        (group.clone(), Some(remote.clone()), 1u8),
+        ("status@broadcast".parse().unwrap(), Some(remote.clone()), 2),
+        (
+            "1234567890@broadcast".parse().unwrap(),
+            Some(remote.clone()),
+            1,
+        ),
+        (remote.clone(), None, 1),
+        (group.clone(), Some(own), 1),
+        (group.clone(), Some(remote.clone()), 255),
+    ] {
+        let mut builder = NodeBuilder::new("receipt").children([NodeBuilder::new("retry")
+            .attr("id", "POLICY-ROUTE")
+            .attr("count", count)
+            .build()]);
+        if let Some(participant) = &participant {
+            builder = builder.attr("participant", participant);
+        }
+        let node = node_to_arc(builder.build());
+        let receipt = wacore::types::events::Receipt::builder()
+            .source(crate::types::message::MessageSource {
+                chat: chat.clone(),
+                sender: participant.unwrap_or(chat.clone()),
+                is_group: chat.is_group(),
+                ..Default::default()
+            })
+            .message_ids(vec!["POLICY-ROUTE".into()])
+            .timestamp(wacore::time::now_utc())
+            .r#type(crate::types::presence::ReceiptType::Retry)
+            .offline(false)
+            .build();
+        client.handle_retry_receipt(&receipt, &node).await.unwrap();
+    }
+    assert_eq!(
+        *policy.0.lock().unwrap(),
+        vec![
+            (group, remote.clone(), 1),
+            ("status@broadcast".parse().unwrap(), remote, 2)
+        ]
+    );
+    assert!(
+        transport.sent().is_empty(),
+        "refusal and missing-cache bypasses do not resend"
+    );
+}
+
+struct PanickingAdmission;
+impl crate::DecryptFailureAdmission for PanickingAdmission {
+    fn decide(&self, _: &crate::DecryptFailureContext<'_>) -> crate::DecryptFailureDecision {
+        panic!("synthetic decrypt admission panic")
+    }
+}
+impl crate::RetryAdmission for PanickingAdmission {
+    fn decide(&self, _: &crate::RetryContext<'_>) -> crate::RetryDecision {
+        panic!("synthetic retry admission panic")
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "synthetic decrypt admission panic")]
+async fn decrypt_failure_admission_panic_is_not_a_fallback_verdict() {
+    let (client, _) = capturing_client_configured("decrypt_policy_panic", |b| {
+        b.with_decrypt_failure_admission(PanickingAdmission)
+    })
+    .await;
+    let sender: Jid = "777000000000103@lid".parse().unwrap();
+    let info = Arc::new(MessageInfo {
+        id: "PANIC-POLICY".into(),
+        source: crate::types::message::MessageSource {
+            chat: sender.clone(),
+            sender,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    client
+        .run_retry_receipt(&info, RetryReason::BadMac, DecryptFailMode::Show)
+        .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "synthetic retry admission panic")]
+async fn retry_admission_panic_is_not_a_fallback_verdict() {
+    let (client, _) = capturing_client_configured("retry_policy_panic", |b| {
+        b.with_retry_admission(PanickingAdmission)
+    })
+    .await;
+    let sender: Jid = "777000000000103@lid".parse().unwrap();
+    let node = node_to_arc(
+        NodeBuilder::new("receipt")
+            .attr("participant", &sender)
+            .children([NodeBuilder::new("retry")
+                .attr("id", "PANIC-POLICY")
+                .attr("count", 1)
+                .build()])
+            .build(),
+    );
+    let receipt = wacore::types::events::Receipt::builder()
+        .source(crate::types::message::MessageSource {
+            chat: "120363000000000071@g.us".parse().unwrap(),
+            sender,
+            is_group: true,
+            ..Default::default()
+        })
+        .message_ids(vec!["PANIC-POLICY".into()])
+        .timestamp(wacore::time::now_utc())
+        .r#type(crate::types::presence::ReceiptType::Retry)
+        .offline(false)
+        .build();
+    client.handle_retry_receipt(&receipt, &node).await.unwrap();
+}
+
+// Fork regression tests: use the real acknowledgement/retry paths and a synthetic wire.
+#[tokio::test]
+async fn anonymous_receipts_live_offline_toggle_and_accounts() {
+    let (client, wire) = capturing_client("anonymous_receipts").await;
+    let (other, other_wire) = capturing_client("anonymous_other_account").await;
+    client.set_withhold_receipts(true);
+    for (id, offline) in [("ANON-LIVE", false), ("ANON-OFFLINE", true)] {
+        let info = Arc::new(MessageInfo {
+            id: id.into(),
+            is_offline: offline,
+            source: crate::types::message::MessageSource {
+                sender: "300000000000003@lid".parse().unwrap(),
+                chat: "300000000000003@lid".parse().unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        client.ack_received_message(&info);
+        client
+            .outbound_flush
+            .flush(&*client.runtime, std::time::Duration::from_secs(5))
+            .await;
+        assert_eq!(message_acks_for(&wire.sent(), id), 1);
+        assert!(find_receipt(&wire.sent(), id).is_none());
+    }
+    let info = Arc::new(MessageInfo {
+        id: "NORMAL-ACCOUNT".into(),
+        source: crate::types::message::MessageSource {
+            sender: "300000000000003@lid".parse().unwrap(),
+            chat: "300000000000003@lid".parse().unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    other.ack_received_message(&info);
+    other
+        .outbound_flush
+        .flush(&*other.runtime, std::time::Duration::from_secs(5))
+        .await;
+    assert!(find_receipt(&other_wire.sent(), &info.id).is_some());
+    client.set_withhold_receipts(false);
+    client.ack_received_message(&info);
+    client
+        .outbound_flush
+        .flush(&*client.runtime, std::time::Duration::from_secs(5))
+        .await;
+    assert!(find_receipt(&wire.sent(), &info.id).is_some());
+}
+
+#[tokio::test]
+async fn anonymous_receipts_preserve_own_peer_and_sender() {
+    let (client, wire) = capturing_client("anonymous_own").await;
+    client.set_withhold_receipts(true);
+    for peer in [true, false] {
+        let info = Arc::new(MessageInfo {
+            id: if peer { "ANON-PEER" } else { "ANON-SELF" }.into(),
+            category: if peer {
+                wacore::types::message::MessageCategory::Peer
+            } else {
+                Default::default()
+            },
+            source: crate::types::message::MessageSource {
+                sender: "100000000000001@lid".parse().unwrap(),
+                chat: "300000000000003@lid".parse().unwrap(),
+                recipient: Some("300000000000003@lid".parse().unwrap()),
+                is_from_me: !peer,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        client.ack_received_message(&info);
+        client
+            .outbound_flush
+            .flush(&*client.runtime, std::time::Duration::from_secs(5))
+            .await;
+        let (_, kind, _) = find_receipt(&wire.sent(), &info.id).expect("own receipts stay enabled");
+        assert_eq!(
+            kind.as_deref(),
+            Some(if peer { "peer_msg" } else { "sender" })
+        );
+    }
+}
+
+#[tokio::test]
+async fn anonymous_decrypt_failure_acks_without_a_retry_receipt() {
+    let (client, wire) = capturing_client("anonymous_retry").await;
+    client.set_withhold_receipts(true);
+    let info = Arc::new(MessageInfo {
+        id: "ANON-NO-RETRY".into(),
+        source: crate::types::message::MessageSource {
+            sender: "300000000000003:2@lid".parse().unwrap(),
+            chat: "300000000000003@lid".parse().unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    client
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .await;
+    client
+        .outbound_flush
+        .flush(&*client.runtime, std::time::Duration::from_secs(5))
+        .await;
+    assert_eq!(message_acks_for(&wire.sent(), &info.id), 1);
+    assert!(find_receipt(&wire.sent(), &info.id).is_none());
 }

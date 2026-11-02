@@ -1,10 +1,90 @@
 //! App-state collection sync and mutation dispatch.
 
+#[cfg(feature = "bench-harness")]
+pub(crate) mod prefetch_bench;
+
 use super::*;
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
-use wacore::appstate_sync::AppStateMutationPersistence;
+use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
+
+pub(crate) struct AppStateDownloads {
+    config: crate::AppStateDownloadConfig,
+    budget: std::sync::OnceLock<crate::download::memory::MemoryBudget>,
+}
+
+impl AppStateDownloads {
+    pub(crate) fn new(config: crate::AppStateDownloadConfig) -> Self {
+        Self {
+            config,
+            budget: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn budget(&self) -> &crate::download::memory::MemoryBudget {
+        self.budget
+            .get_or_init(|| crate::download::memory::MemoryBudget::new(self.config.max_bytes()))
+    }
+}
+
+enum BlobKind {
+    Snapshot(WAPatchName),
+    Mutation(u64),
+}
+
+// Release builds can admit download metadata only through the owned validation
+// token. Resource tests have a separate view for their intentionally raw fixtures.
+enum PrefetchMetadata<'a> {
+    Checked(&'a MetadataValidatedPatchList),
+    #[cfg(test)]
+    ResourceTest(&'a wacore::appstate::patch_decode::PatchList),
+}
+impl<'a> PrefetchMetadata<'a> {
+    fn list(self) -> Option<&'a wacore::appstate::patch_decode::PatchList> {
+        match self {
+            Self::Checked(checked) => checked.can_download().then_some(checked.list()),
+            #[cfg(test)]
+            Self::ResourceTest(list) => Some(list),
+        }
+    }
+}
+
+type PrefetchedBlobs =
+    HashMap<String, std::result::Result<bytes::Bytes, Arc<crate::download::ClientDownloadError>>>;
+
+#[derive(Debug)]
+struct BlobDownloadFailure(Arc<crate::download::ClientDownloadError>);
+
+impl std::fmt::Display for BlobDownloadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.0.as_ref(), formatter)
+    }
+}
+
+impl std::error::Error for BlobDownloadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // Arc delegates source() past the concrete error. Preserve its type so
+        // the collection caller can recover the download classification too.
+        Some(self.0.as_ref())
+    }
+}
+
+fn external_blob_resolver(
+    blobs: &PrefetchedBlobs,
+) -> impl Fn(&wa::ExternalBlobReference) -> Result<bytes::Bytes> + '_ {
+    move |ext| {
+        let path = ext
+            .direct_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("external blob has no directPath"))?;
+        match blobs.get(path) {
+            Some(Ok(blob)) => Ok(blob.clone()),
+            Some(Err(error)) => Err(BlobDownloadFailure(error.clone()).into()),
+            None => Err(anyhow::anyhow!("external blob not pre-downloaded: {path}")),
+        }
+    }
+}
 
 struct AppStateClientPersistence {
     client: std::sync::Weak<Client>,
@@ -40,11 +120,6 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
     }
 }
 
-/// Concurrency cap for pre-downloading app-state external blobs (independent CDN
-/// GETs, keyed by directPath — LTHash ordering is in patch application, not blob
-/// fetching). WA Web fans these out under `Promise.all` (`Syncd/CollectionHandler`);
-/// bounded here because a snapshot can be multi-MB and a batch carries several.
-const APPSTATE_BLOB_DOWNLOAD_CONCURRENCY: usize = 4;
 const APP_STATE_KEY_REQUEST_DEDUP: Duration = Duration::from_secs(24 * 3600);
 const APP_STATE_KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const APP_STATE_KEY_PARTIAL_RETRY: Duration = Duration::from_secs(10);
@@ -169,9 +244,11 @@ impl SyncScope {
     }
 
     /// How long the work has left, or `None` when it is not on a clock.
-    pub(crate) fn remaining(self) -> Option<Duration> {
-        self.deadline
-            .map(|d| d.saturating_duration_since(wacore::time::Instant::now()))
+    pub(crate) fn remaining_with(
+        self,
+        now: impl FnOnce() -> wacore::time::Instant,
+    ) -> Option<Duration> {
+        self.deadline.map(|d| d.saturating_duration_since(now()))
     }
 
     /// Whether this scope is bound to a deadline at all, which is what
@@ -303,6 +380,10 @@ pub(crate) enum SyncHolder {
     /// A patch send: writes the same rows, but never fetches.
     PatchSend,
 }
+
+/// What a snapshot recovery from the primary holds its collection as; why is
+/// where `write_recovered_collection` takes the reservation.
+const RECOVERY_HOLDER: SyncHolder = SyncHolder::PatchSend;
 
 /// Why a sync did not get the collection reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,90 +944,164 @@ impl Client {
         })
     }
 
+    fn external_blob_job<'a>(
+        &'a self,
+        ext: &'a wa::ExternalBlobReference,
+        kind: BlobKind,
+    ) -> impl Future<
+        Output = (
+            Option<String>,
+            BlobKind,
+            std::result::Result<bytes::Bytes, crate::download::ClientDownloadError>,
+        ),
+    > + 'a {
+        let prepared = self
+            .prepare_memory_download(ext, self.cache_config.app_state_downloads.budget().clone());
+        async move {
+            let result = match prepared {
+                Ok(writer) => Box::pin(self.download_prepared_memory(ext, writer)).await,
+                Err(error) => Err(error),
+            };
+            (ext.direct_path.clone(), kind, result)
+        }
+    }
+
     /// Pre-download every external blob (snapshots + patch external mutations)
     /// referenced by `patch_lists`, keyed by directPath, fetching concurrently
-    /// (bounded by [`APPSTATE_BLOB_DOWNLOAD_CONCURRENCY`]). A failed download is
-    /// logged and omitted; the later inline step surfaces the missing blob as
-    /// before. Mirrors WA Web's parallel syncd blob fetch.
-    async fn pre_download_external_blobs(
+    /// under the configured concurrency and shared capacity budget. Failures
+    /// retain their source for the collection processor.
+    fn pre_download_external_blobs(
+        &self,
+        patch_lists: impl Into<Vec<wacore::appstate::patch_decode::PatchList>>,
+    ) -> impl Future<Output = (Vec<MetadataValidatedPatchList>, PrefetchedBlobs)> + '_ {
+        self.pre_download_owned_external_blobs(patch_lists.into())
+    }
+
+    async fn pre_download_owned_external_blobs(
+        &self,
+        patch_lists: Vec<wacore::appstate::patch_decode::PatchList>,
+    ) -> (Vec<MetadataValidatedPatchList>, PrefetchedBlobs) {
+        let patch_lists = wacore::runtime::blocking(&*self.runtime, move || {
+            patch_lists
+                .into_iter()
+                .map(MetadataValidatedPatchList::validate)
+                .collect::<Vec<_>>()
+        })
+        .await;
+        let blobs = self
+            .pre_download_metadata_lists(patch_lists.iter().map(PrefetchMetadata::Checked))
+            .await;
+        (patch_lists, blobs)
+    }
+
+    fn pre_download_one_external_blobs(
+        &self,
+        patch_list: wacore::appstate::patch_decode::PatchList,
+    ) -> impl Future<Output = (MetadataValidatedPatchList, PrefetchedBlobs)> + '_ {
+        // Convert the owned input before constructing a future, so its large
+        // protobuf header does not overlap the prefetch future's async storage.
+        FutureExt::map(
+            self.pre_download_external_blobs([patch_list]),
+            |(mut lists, blobs)| {
+                let Some(list) = lists.pop() else {
+                    unreachable!("metadata validation preserves the single input collection");
+                };
+                (list, blobs)
+            },
+        )
+    }
+
+    // Resource tests isolate admission after metadata preflight; production only
+    // reaches the iterator below through immutable owned validation tokens.
+    #[cfg(test)]
+    async fn pre_download_validated_metadata(
         &self,
         patch_lists: &[wacore::appstate::patch_decode::PatchList],
-    ) -> HashMap<String, bytes::Bytes> {
+        eligible: &[bool],
+    ) -> PrefetchedBlobs {
+        self.pre_download_metadata_lists(patch_lists.iter().zip(eligible).filter_map(
+            |(list, eligible)| eligible.then_some(PrefetchMetadata::ResourceTest(list)),
+        ))
+        .await
+    }
+
+    async fn pre_download_metadata_lists<'a>(
+        &self,
+        patch_lists: impl Iterator<Item = PrefetchMetadata<'a>>,
+    ) -> PrefetchedBlobs {
         use futures::StreamExt;
 
-        // Kept only so a failed download logs the right message (snapshot vs patch).
-        enum BlobKind {
-            Snapshot(WAPatchName),
-            Mutation(u64),
-        }
-
-        // Clone the (small) blob ref into each job so the task owns its input and
-        // captures only `&self` (keeps the future Send); the directPath is
-        // recovered from the moved `ext` after the fetch. Dedup by directPath so
-        // patches sharing a blob don't fetch it twice into the same map key.
-        let mut jobs: Vec<(wa::ExternalBlobReference, BlobKind)> = Vec::new();
-        let mut seen_paths: HashSet<&str> = HashSet::new();
-        for pl in patch_lists {
-            if let Some(ext) = &pl.snapshot_ref
-                && let Some(path) = ext.direct_path.as_deref()
-                && seen_paths.insert(path)
-            {
-                jobs.push((ext.clone(), BlobKind::Snapshot(pl.name)));
-            }
-            for patch in &pl.patches {
-                if let Some(ext) = patch.external_mutations.as_option()
+        // Patch lists outlive all jobs, so metadata need not be cloned before
+        // admission. Shared paths still produce a single retained allocation.
+        let jobs = {
+            let mut jobs = Vec::new();
+            let mut seen_paths: HashSet<&str> = HashSet::new();
+            for metadata in patch_lists {
+                let Some(pl) = metadata.list() else {
+                    continue;
+                };
+                if pl.snapshot.is_none()
+                    && let Some(ext) = &pl.snapshot_ref
                     && let Some(path) = ext.direct_path.as_deref()
                     && seen_paths.insert(path)
                 {
-                    let v = patch
-                        .version
-                        .as_option()
-                        .and_then(|v| v.version)
-                        .unwrap_or(0);
-                    jobs.push((ext.clone(), BlobKind::Mutation(v)));
+                    jobs.push((ext, BlobKind::Snapshot(pl.name)));
+                }
+                for patch in &pl.patches {
+                    if let Some(ext) = patch.external_mutations.as_option()
+                        && let Some(path) = ext.direct_path.as_deref()
+                        && seen_paths.insert(path)
+                    {
+                        let v = patch
+                            .version
+                            .as_option()
+                            .and_then(|v| v.version)
+                            .unwrap_or(0);
+                        jobs.push((ext, BlobKind::Mutation(v)));
+                    }
                 }
             }
-        }
+            jobs
+        };
 
         if jobs.is_empty() {
             return HashMap::new();
         }
 
+        let policy = &self.cache_config.app_state_downloads;
         let mut pre_downloaded = HashMap::with_capacity(jobs.len());
-        let results = futures::stream::iter(jobs.into_iter().map(|(ext, kind)| async move {
-            let bytes = self.download(&ext, Default::default()).await;
-            // directPath presence was checked when the job was built.
-            (ext.direct_path, kind, bytes)
-        }))
-        .buffer_unordered(APPSTATE_BLOB_DOWNLOAD_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-
-        for (path, kind, res) in results {
-            match res {
-                Ok(bytes) => {
-                    if let BlobKind::Mutation(v) = kind {
-                        debug!(target: "Client/AppState", "Downloaded external mutations for patch v{} ({} bytes)", v, bytes.len());
-                    } else {
-                        debug!(target: "Client/AppState", "Downloaded external snapshot ({} bytes)", bytes.len());
+        let mut jobs = jobs.into_iter();
+        let mut in_flight = futures::stream::FuturesUnordered::new();
+        loop {
+            while in_flight.len() < policy.config.concurrency().get() {
+                let Some((ext, kind)) = jobs.next() else {
+                    break;
+                };
+                in_flight.push(self.external_blob_job(ext, kind));
+            }
+            let Some((path, kind, result)) = in_flight.next().await else {
+                break;
+            };
+            match &result {
+                Ok(bytes) => match kind {
+                    BlobKind::Mutation(version) => {
+                        debug!(target: "Client/AppState", "Downloaded external mutations for patch v{} ({} bytes)", version, bytes.len())
                     }
-                    if let Some(path) = path {
-                        // `Bytes::from(Vec)` moves; the resolvers below then
-                        // hand out refcounts instead of copying the blob.
-                        pre_downloaded.insert(path, bytes::Bytes::from(bytes));
-                    }
-                }
-                Err(e) => match kind {
-                    BlobKind::Snapshot(name) => {
-                        warn!("Failed to download external snapshot for {:?}: {e}", name)
-                    }
-                    BlobKind::Mutation(v) => {
-                        warn!(
-                            "Failed to download external mutations for patch v{}: {e}",
-                            v
-                        )
+                    BlobKind::Snapshot(_) => {
+                        debug!(target: "Client/AppState", "Downloaded external snapshot ({} bytes)", bytes.len())
                     }
                 },
+                Err(error) => match kind {
+                    BlobKind::Snapshot(name) => {
+                        warn!("Failed to download external snapshot for {name:?}: {error}")
+                    }
+                    BlobKind::Mutation(version) => {
+                        warn!("Failed to download external mutations for patch v{version}: {error}")
+                    }
+                },
+            }
+            if let Some(path) = path {
+                pre_downloaded.insert(path, result.map_err(Arc::new));
             }
         }
 
@@ -957,10 +1112,7 @@ impl Client {
         self: &Arc<Self>,
         receiver: async_channel::Receiver<MajorSyncTask>,
     ) {
-        const HISTORY_SYNC_CONCURRENCY: usize = 2;
-
         let worker_client = Arc::downgrade(self);
-        let history_permits = Arc::new(async_lock::Semaphore::new(HISTORY_SYNC_CONCURRENCY));
         self.runtime
             .spawn(Box::pin(async move {
                 while let Ok(task) = receiver.recv().await {
@@ -968,14 +1120,21 @@ impl Client {
                         break;
                     };
 
-                    if matches!(task, MajorSyncTask::HistorySync { .. }) {
-                        let permit = history_permits.acquire_arc().await;
+                    if let MajorSyncTask::HistorySync {
+                        message_id,
+                        notification,
+                        mut tracker,
+                    } = task {
+                        let Some(permit) = worker_client.acquire_history_sync_permit().await else {
+                            continue;
+                        };
                         let task_client = worker_client.clone();
                         worker_client
                             .runtime
                             .spawn(Box::pin(async move {
-                                let _permit = permit;
-                                task_client.process_sync_task(task).await;
+                                task_client.process_history_sync_task_with_permit(
+                                    message_id, *notification, &mut tracker, permit,
+                                ).await;
                             }))
                             .detach();
                     } else {
@@ -1205,7 +1364,7 @@ impl Client {
                 );
                 self.dispatch_app_state_sync_failed(
                     &outcome,
-                    self.is_ready.load(Ordering::Relaxed),
+                    self.session_ready_reached(Ordering::Relaxed),
                 );
                 // Seeded with what this outcome already stranded. A fatal or
                 // skipped collection here is not in the retryable list the
@@ -1274,7 +1433,7 @@ impl Client {
             return Err(ScopeLost::Retired);
         }
         if let Some(deadline) = scope.deadline
-            && wacore::time::Instant::now() >= deadline
+            && self.runtime.monotonic_time() >= deadline
         {
             return Err(ScopeLost::Expired);
         }
@@ -1346,7 +1505,7 @@ impl Client {
     /// answer to decide whether to hand the leftovers to the background sync, and
     /// a pause is precisely when that work must survive: the sync parks until the
     /// client resumes rather than being dropped. The report stays honest either
-    /// way, since its `connected` flag is read from `is_ready`, which only the
+    /// way, since its `connected` flag is read from `session_ready_reached`, which only the
     /// publication sets.
     pub(crate) async fn finish_critical_bootstrap(
         self: &Arc<Self>,
@@ -1392,7 +1551,10 @@ impl Client {
             return false;
         }
         if plan.outstanding() {
-            self.dispatch_app_state_sync_failed(outcome, self.is_ready.load(Ordering::Relaxed));
+            self.dispatch_app_state_sync_failed(
+                outcome,
+                self.session_ready_reached(Ordering::Relaxed),
+            );
         }
         true
     }
@@ -1416,6 +1578,41 @@ impl Client {
                 .connected(connected)
                 .build(),
         ));
+    }
+
+    /// Syncs `collections` again after a recovery for them was dropped
+    /// unapplied, so that dropping it does not strand them.
+    ///
+    /// Through the task retry scheduler rather than one batched sync, because
+    /// a batched sync is bound to the connection current now, does nothing
+    /// without one, and only logs what it could not do -- and an ordinary
+    /// reconnect runs no app-state sync of its own to make up for it. The
+    /// scheduler waits for a usable connection, rebinds to it, waits for any
+    /// writer holding the collection rather than skipping behind it, and keeps
+    /// what is still owed across reconnects with backoff, bounded by its
+    /// rounds. A collection that is fine syncs incrementally; one with no
+    /// baseline is fetched as a snapshot; one whose snapshot still will not
+    /// validate fails as before and asks the primary again.
+    pub(crate) fn converge_after_dropped_recovery(self: &Arc<Self>, collections: &[WAPatchName]) {
+        for &name in collections {
+            info!(
+                target: "Client/AppState",
+                "Scheduling a sync of {name:?}: a recovery for it may have been dropped unapplied"
+            );
+            self.schedule_app_state_task_retry(name, false);
+        }
+    }
+
+    /// [`Self::converge_after_dropped_recovery`] for one collection, from a
+    /// caller holding `&self`.
+    fn converge_after_dropped_recovery_weak(&self, name: WAPatchName) {
+        match self.self_weak.get().and_then(|w| w.upgrade()) {
+            Some(client) => client.converge_after_dropped_recovery(&[name]),
+            None => debug!(
+                target: "Client/AppState",
+                "Not scheduling a sync of {name:?}: the client is going away"
+            ),
+        }
     }
 
     /// Retry one consumer-issued sync task, preserving the mode it asked for.
@@ -1649,7 +1846,7 @@ impl Client {
                         if !outcome.all_synced() {
                             client.dispatch_app_state_sync_failed(
                                 &outcome,
-                                client.is_ready.load(Ordering::Relaxed),
+                                client.session_ready_reached(Ordering::Relaxed),
                             );
                         }
                         if !outcome.fatal.is_empty() || !outcome.skipped.is_empty() {
@@ -1689,7 +1886,7 @@ impl Client {
                 };
                 client.dispatch_app_state_sync_failed(
                     &exhausted,
-                    client.is_ready.load(Ordering::Relaxed),
+                    client.session_ready_reached(Ordering::Relaxed),
                 );
             }
         }));
@@ -1727,7 +1924,7 @@ impl Client {
                 debug!(target: "Client/AppState", "Waiting for the {holder:?} holding {name:?}");
             }
         }
-        let bound = match scope.remaining() {
+        let bound = match scope.remaining_with(|| self.runtime.monotonic_time()) {
             Some(remaining) => APP_STATE_RESERVATION_WAIT.min(remaining),
             None => APP_STATE_RESERVATION_WAIT,
         };
@@ -1971,7 +2168,7 @@ impl Client {
             return Ok(outcome);
         }
 
-        self.sync_collections_batched_inner(pending, scope, request, &mut outcome)
+        Box::pin(self.sync_collections_batched_inner(pending, scope, request, &mut outcome))
             .await?;
 
         // A run that crossed its deadline is not a clean one, even if every
@@ -2119,7 +2316,7 @@ impl Client {
             // and an IQ that errors or times out spent one just as much as one
             // that answered.
             outcome.note_reached_server();
-            let resp = match self.send_iq(iq).await {
+            let resp = match Box::pin(self.send_iq(iq)).await {
                 Ok(resp) => resp,
                 // Losing the transport is what the buckets are for, not what an
                 // error is for: the collections this round was carrying are not
@@ -2200,22 +2397,9 @@ impl Client {
             let proc = self.get_app_state_processor();
             // Pre-download all external blobs for all collections in the response,
             // concurrently (independent CDN GETs, keyed by directPath).
-            let pre_downloaded = self.pre_download_external_blobs(&patch_lists).await;
+            let (patch_lists, pre_downloaded) = self.pre_download_external_blobs(patch_lists).await;
 
-            let download = |ext: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
-                if let Some(path) = &ext.direct_path {
-                    if let Some(bytes) = pre_downloaded.get(path) {
-                        Ok(bytes.clone())
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "external blob not pre-downloaded: {}",
-                            path
-                        ))
-                    }
-                } else {
-                    Err(anyhow::anyhow!("external blob has no directPath"))
-                }
-            };
+            let download = external_blob_resolver(&pre_downloaded);
 
             // Request any missing decode keys and wait for them BEFORE processing. Inline
             // each list's external blobs first so the SNAPSHOT's key_id (inside the blob,
@@ -2224,16 +2408,35 @@ impl Client {
             // this batch instead of aborting; it re-syncs on a later cycle once the key
             // arrives (process_patch_lists is all-or-nothing on a missing key anyway).
             let mut missing_all: Vec<Vec<u8>> = Vec::new();
-            for pl in &mut patch_lists {
-                if let Ok(m) = proc.missing_key_ids_after_inline(pl, &download).await {
+            let mut prepared_lists = Vec::with_capacity(patch_lists.len());
+            // End owning-list temporaries before suspending on boxed operations.
+            let mut patch_lists = patch_lists.into_iter();
+            loop {
+                let preparing = {
+                    let Some(pl) = patch_lists.next() else {
+                        break;
+                    };
+                    Box::pin(proc.prepare_metadata_validated_patch_list(pl, &download))
+                };
+                prepared_lists.push(preparing.await);
+                if let Some(prepared) = prepared_lists.last()
+                    && prepared.is_ready()
+                    && let Ok(m) = proc.get_missing_key_ids(prepared.list()).await
+                {
                     missing_all.extend(m);
                 }
             }
+            drop(patch_lists);
+            let patch_lists = prepared_lists;
             // Bound the key wait by the critical-sync deadline when one was given
             // (initial bootstrap), so a late/never-auto-shared key still recovers via
             // the explicit request on this connection; otherwise a fixed short wait.
-            let key_wait = scope.remaining().unwrap_or(APP_STATE_KEY_REQUEST_TIMEOUT);
-            if !missing_all.is_empty() && !self.request_keys_and_wait(missing_all, key_wait).await {
+            let key_wait = scope
+                .remaining_with(|| self.runtime.monotonic_time())
+                .unwrap_or(APP_STATE_KEY_REQUEST_TIMEOUT);
+            if !missing_all.is_empty()
+                && !Box::pin(self.request_keys_and_wait(missing_all, key_wait)).await
+            {
                 // The re-shared key didn't land in time. Nothing in this round can
                 // be decoded, so report every collection still pending as
                 // retryable rather than as synced: they re-sync on a later cycle
@@ -2278,17 +2481,28 @@ impl Client {
             // consumes it: a collection that came back and failed to apply is a
             // different fact from one the server never mentioned, and the two
             // used to reach the log as the same sentence.
-            let responded: HashSet<WAPatchName> = patch_lists.iter().map(|pl| pl.name).collect();
-            for pl in patch_lists {
-                if let Err(lost) = self.admits(scope) {
-                    warn!(
-                        target: "Client/AppState",
-                        "Batched sync: stopping before {:?} ({lost:?})", pl.name
-                    );
-                    break;
-                }
-                let name = pl.name;
-                match proc.process_one_patch_list(pl, &download, true).await {
+            let responded: HashSet<WAPatchName> =
+                patch_lists.iter().map(|pl| pl.list().name).collect();
+            let mut patch_lists = patch_lists.into_iter();
+            loop {
+                let (name, processing) = {
+                    let Some(pl) = patch_lists.next() else {
+                        break;
+                    };
+                    if let Err(lost) = self.admits(scope) {
+                        warn!(
+                            target: "Client/AppState",
+                            "Batched sync: stopping before {:?} ({lost:?})", pl.list().name
+                        );
+                        break;
+                    }
+                    let name = pl.list().name;
+                    (
+                        name,
+                        Box::pin(proc.process_one_prepared_patch_list(pl, true)),
+                    )
+                };
+                match processing.await {
                     Ok(applied) => results.push(applied),
                     Err(e) => {
                         // Named here or nowhere: the loop stops on the first
@@ -2305,6 +2519,7 @@ impl Client {
                     }
                 }
             }
+            drop(patch_lists);
 
             let mut needs_refetch = Vec::new();
             // A `<sync>` that simply omits a requested `<collection>` parses
@@ -2315,7 +2530,7 @@ impl Client {
             // them.
             let mut answered: HashSet<WAPatchName> = HashSet::new();
 
-            for (mutations, new_state, list) in results {
+            for (ref mut mutations, ref new_state, ref list) in results {
                 let name = list.name;
                 answered.insert(name);
 
@@ -2382,15 +2597,17 @@ impl Client {
                 }
 
                 // Handle missing keys
-                let missing = match proc.get_missing_key_ids(&list).await {
+                let missing = match proc.get_missing_key_ids(list).await {
                     Ok(v) => v,
                     Err(e) => {
                         warn!("Failed to get missing key IDs for {:?}: {}", name, e);
                         Vec::new()
                     }
                 };
-                self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP)
-                    .await;
+                Box::pin(
+                    self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP),
+                )
+                .await;
 
                 // full_sync marks a rebuild rather than a live change, so it is
                 // true for every page of a replay a snapshot started — not only
@@ -2398,27 +2615,14 @@ impl Client {
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
                 let full_sync = replaying_snapshot.contains(&name);
-                wacore::telemetry::appstate_mutations(mutations.len() as u64);
-                // `new_state.version` is the version *after* this page: a page
-                // can carry a snapshot plus several patches, so mutations
-                // from the earlier pieces did not arrive at this version.
-                // They still share one per-mutation version rather than one
-                // each, because `process_patch_list` concatenates them and
-                // returns only the final state — tracking the originating
-                // version per mutation would thread a parallel `Vec<u64>`
-                // through the processor, the telemetry and every dispatch
-                // caller for a distinction the per-patch `Decoded … vN`
-                // lines already draw. The version below is therefore the
-                // page's end cursor, not each mutation's birth version.
-                let total = mutations.len();
-                for (position, mut m) in mutations.into_iter().enumerate() {
-                    self.dispatch_app_state_mutation(
-                        &mut m,
-                        full_sync,
-                        (name, new_state.version, position + 1, total),
-                    )
-                    .await;
-                }
+                Box::pin(self.dispatch_collection_mutations(
+                    std::mem::take(mutations),
+                    name,
+                    new_state.version,
+                    full_sync,
+                    full_sync,
+                ))
+                .await;
 
                 // No version write here. `process_one_patch_list` already
                 // persisted this exact state — alongside the mutation MACs it
@@ -2477,7 +2681,7 @@ impl Client {
                 let error = self
                     .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                     .await;
-                self.escalate_to_snapshot_recovery(name, &error).await;
+                Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
                 return Err(error);
             }
 
@@ -2594,11 +2798,11 @@ impl Client {
             }
             debug!(target: "Client/AppState", "Received IQ response for {:?}; decoding patches", name);
 
-            let _decode_start = wacore::time::Instant::now();
+            let _decode_start = self.runtime.monotonic_time();
 
             // Parse the response once here; the same parsed list is handed to the
             // processor below (no second parse).
-            let mut pl = wacore::appstate::patch_decode::parse_patch_list_ref(resp.get())?;
+            let pl = wacore::appstate::patch_decode::parse_patch_list_ref(resp.get())?;
             debug!(target: "Client/AppState", "Parsed patch list for {:?}: has_snapshot_ref={} has_more_patches={} patches_count={}",
                 name, pl.snapshot_ref.is_some(), pl.has_more_patches, pl.patches.len());
 
@@ -2606,34 +2810,24 @@ impl Client {
 
             // Pre-download all external blobs (snapshot and patch mutations),
             // concurrently, keyed by directPath.
-            let pre_downloaded = self
-                .pre_download_external_blobs(std::slice::from_ref(&pl))
-                .await;
+            let (pl, pre_downloaded) = self.pre_download_one_external_blobs(pl).await;
 
-            let download = |ext: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
-                if let Some(path) = &ext.direct_path {
-                    if let Some(bytes) = pre_downloaded.get(path) {
-                        Ok(bytes.clone())
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "external blob not pre-downloaded: {}",
-                            path
-                        ))
-                    }
-                } else {
-                    Err(anyhow::anyhow!("external blob has no directPath"))
-                }
-            };
+            let download = external_blob_resolver(&pre_downloaded);
 
             // Request any missing decode keys and wait for them BEFORE processing. Inline
             // the blobs first so the SNAPSHOT's key_id (inside its external blob, not the
             // patch metadata) is visible -- else process aborts with KeyNotFound on the
             // snapshot key. If the share doesn't land in time, skip this collection
             // instead of aborting; it re-syncs on a later cycle once the key arrives.
-            let missing = proc
-                .missing_key_ids_after_inline(&mut pl, &download)
-                .await
-                .unwrap_or_default();
+            let prepared =
+                Box::pin(proc.prepare_metadata_validated_patch_list(pl, &download)).await;
+            let missing = if prepared.is_ready() {
+                proc.get_missing_key_ids(prepared.list())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if !missing.is_empty()
                 && !self
                     .request_keys_and_wait(missing, APP_STATE_KEY_REQUEST_TIMEOUT)
@@ -2648,7 +2842,7 @@ impl Client {
             }
 
             let (mutations, new_state, list) =
-                match proc.process_parsed_patch_list(pl, &download, true).await {
+                match proc.process_prepared_patch_list(prepared, true).await {
                     Ok(applied) => applied,
                     Err(error) => {
                         // The single-collection path fails the same way the batched
@@ -2662,7 +2856,10 @@ impl Client {
                         return Err(error);
                     }
                 };
-            let decode_elapsed = _decode_start.elapsed();
+            let decode_elapsed = self
+                .runtime
+                .monotonic_time()
+                .saturating_duration_since(_decode_start);
             if decode_elapsed.as_millis() > 500 {
                 debug!(target: "Client/AppState", "Patch decode for {:?} took {:?}", name, decode_elapsed);
             }
@@ -2769,7 +2966,7 @@ impl Client {
         if missing.is_empty() {
             return true;
         }
-        let deadline = wacore::time::Instant::now() + timeout;
+        let deadline = self.runtime.monotonic_time() + timeout;
         let backend = self.persistence_manager.backend();
         let mut retry_after = initial_app_state_key_retry(timeout);
         loop {
@@ -2779,14 +2976,23 @@ impl Client {
                 return true;
             }
 
-            let request = self.request_missing_keys_with_dedup(&missing, retry_after);
-            let schedule = match self
-                .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
-                .await
-            {
-                AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
-                AppStateKeyRequestProgress::KeysReady => return true,
-                AppStateKeyRequestProgress::TimedOut => return false,
+            let schedule = {
+                let mut request =
+                    Box::pin(self.request_missing_keys_with_dedup(&missing, retry_after));
+                match self
+                    .await_app_state_key_request(
+                        &*backend,
+                        &missing,
+                        deadline,
+                        listener,
+                        request.as_mut(),
+                    )
+                    .await
+                {
+                    AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
+                    AppStateKeyRequestProgress::KeysReady => return true,
+                    AppStateKeyRequestProgress::TimedOut => return false,
+                }
             };
             if schedule.sent {
                 debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
@@ -2799,14 +3005,14 @@ impl Client {
                 return true;
             }
 
-            let remaining = deadline.saturating_duration_since(wacore::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             if remaining.is_zero() {
                 return false;
             }
 
             let retry_wait = schedule
                 .retry_at
-                .saturating_duration_since(wacore::time::Instant::now());
+                .saturating_duration_since(self.runtime.monotonic_time());
             let wait = remaining.min(retry_wait);
             if !wait.is_zero() {
                 let _ = rt_timeout(&*self.runtime, wait, listener).await;
@@ -2827,7 +3033,7 @@ impl Client {
     {
         futures::pin_mut!(request);
         loop {
-            let remaining = deadline.saturating_duration_since(wacore::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             if remaining.is_zero() {
                 return if app_state_keys_available(backend, missing).await {
                     AppStateKeyRequestProgress::KeysReady
@@ -2865,12 +3071,12 @@ impl Client {
     ) -> AppStateKeyRequestSchedule {
         if missing.is_empty() {
             return AppStateKeyRequestSchedule {
-                retry_at: wacore::time::Instant::now() + retry_after,
+                retry_at: self.runtime.monotonic_time() + retry_after,
                 sent: false,
             };
         }
         let mut guard = self.app_state_key_requests.lock().await;
-        let now = wacore::time::Instant::now();
+        let now = self.runtime.monotonic_time();
         let requested_retry_at = now + retry_after;
         guard.retain(|_, retry_at| now < *retry_at);
 
@@ -2907,7 +3113,7 @@ impl Client {
                 sent: true,
             },
             Ok(AppStateKeyRequestDelivery::SomePeers) => {
-                let retry_at = wacore::time::Instant::now() + APP_STATE_KEY_PARTIAL_RETRY;
+                let retry_at = self.runtime.monotonic_time() + APP_STATE_KEY_PARTIAL_RETRY;
                 let mut guard = self.app_state_key_requests.lock().await;
                 for key_id in &to_request {
                     if let Some(deadline) = guard.get_mut(*key_id) {
@@ -2969,7 +3175,7 @@ impl Client {
         if raw_key_ids.is_empty() {
             return Ok(AppStateKeyRequestDelivery::AllPeers);
         }
-        let peers = self.app_state_key_request_peers().await?;
+        let peers = Box::pin(self.app_state_key_request_peers()).await?;
         let key_ids: Vec<wa::message::AppStateSyncKeyId> = raw_key_ids
             .iter()
             .map(|k| {
@@ -3001,7 +3207,7 @@ impl Client {
                 let result = async {
                     self.ensure_e2e_sessions(std::slice::from_ref(&peer))
                         .await?;
-                    let request_id = self.generate_message_id_at(wacore::time::now_secs_u64());
+                    let request_id = self.generate_message_id_at(self.runtime.wall_time_secs_u64());
                     self.send_message_impl(
                         peer,
                         msg,
@@ -3256,22 +3462,14 @@ impl Client {
         let applied = if list.patches.is_empty() && list.snapshot_ref.is_none() {
             false
         } else {
-            let pre_downloaded = self
-                .pre_download_external_blobs(std::slice::from_ref(&list))
-                .await;
-            let download = |ext: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
-                let path = ext
-                    .direct_path
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("external blob has no directPath"))?;
-                pre_downloaded
-                    .get(path)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("external blob not pre-downloaded: {path}"))
-            };
-            let replaying_snapshot = list.snapshot.is_some() || list.snapshot_ref.is_some();
+            let (list, pre_downloaded) = self.pre_download_one_external_blobs(list).await;
+            let download = external_blob_resolver(&pre_downloaded);
+            let replaying_snapshot =
+                list.list().snapshot.is_some() || list.list().snapshot_ref.is_some();
             let proc = self.get_app_state_processor();
-            match proc.process_parsed_patch_list(list, &download, true).await {
+            let prepared =
+                Box::pin(proc.prepare_metadata_validated_patch_list(list, &download)).await;
+            match proc.process_prepared_patch_list(prepared, true).await {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
                 // non-genesis first patch is refused here, with `Retry` set and
@@ -3395,19 +3593,32 @@ impl Client {
     ///
     /// The caller is already detached from the inbound path, so this waits for
     /// the reservation on its own time.
+    ///
+    /// `request_id` is the ask the reply was matched to, or `None` for a reply
+    /// nothing here is waiting for any more, which is applied all the same when
+    /// it moves the collection forward.
     pub(crate) async fn apply_recovered_collection(
         &self,
         name: &str,
-        request_id: &str,
-        generation: u64,
+        request_id: Option<&str>,
         recovery: waproto::whatsapp::SyncdSnapshotRecovery,
     ) {
-        if self.connection_generation.load(Ordering::Acquire) != generation {
-            self.get_app_state_processor()
-                .take_recovery_request_by_id(request_id)
-                .await;
-            return;
-        }
+        self.write_recovered_collection(name, recovery).await;
+        // Released at every ending, applied or not, and whichever id the ask
+        // was made under. The question it raised has been answered -- with this
+        // collection, or with one this side refused or already holds past --
+        // and a marker left standing would suppress the next escalation for the
+        // rest of the window over a collection no less stuck than before.
+        self.get_app_state_processor()
+            .end_recovery_answer(name, request_id)
+            .await;
+    }
+
+    async fn write_recovered_collection(
+        &self,
+        name: &str,
+        recovery: waproto::whatsapp::SyncdSnapshotRecovery,
+    ) {
         // `WAPatchName::from_str` is infallible: every unrecognised name maps to
         // `Unknown`, which is one shared reservation slot and one collection
         // this side has no rules for. Rejecting it explicitly is the difference
@@ -3415,15 +3626,20 @@ impl Client {
         // reservation that means nothing.
         let patch_name = name.parse::<WAPatchName>().unwrap_or(WAPatchName::Unknown);
         if patch_name == WAPatchName::Unknown {
-            // Released for the same reason as every other ending that is not an
-            // apply: the ask has been answered, badly, and keeping it would
-            // refuse the next one for nothing.
-            self.get_app_state_processor()
-                .take_recovery_request_by_id(request_id)
-                .await;
             warn!(
                 target: "Client/AppState",
                 "Snapshot recovery names an unknown collection {name}; ignoring"
+            );
+            return;
+        }
+        // Never asked for, so never applied either. Refusing it at the ask used
+        // to be enough, because a reply had to match an ask; now that one need
+        // not, the block list needs its own refusal here, for the reason the
+        // ask gives.
+        if patch_name == WAPatchName::CriticalBlock {
+            warn!(
+                target: "Client/AppState",
+                "Discarding a snapshot recovery for {name}: the block list is not recovered from the primary"
             );
             return;
         }
@@ -3439,9 +3655,6 @@ impl Client {
             .get_int(wacore::iq::abprops::web::SNAPSHOT_RECOVERY_MAX_MUTATIONS_COUNT_ALLOWED)
             .await;
         if allowed > 0 && recovery.mutation_records.len() as i64 > allowed {
-            self.get_app_state_processor()
-                .take_recovery_request_by_id(request_id)
-                .await;
             warn!(
                 target: "Client/AppState",
                 "Snapshot recovery for {name} carries {} records, over the {allowed} allowed; refusing it",
@@ -3450,15 +3663,25 @@ impl Client {
             return;
         }
 
-        // Refused before anything is reserved on its behalf: an unsolicited
-        // reply should cost a map lookup, not a wait. The marker is only *taken*
-        // once the reservation is held, so a wait that times out does not
-        // consume a request that was really made.
         let proc = self.get_app_state_processor();
-        if !proc.has_recovery_request(name).await {
-            warn!(
+
+        // A first look at the version, before the key repair and the
+        // reservation. In a burst most replies are behind the one applied just
+        // before them, and each would otherwise wait out a key share and hold
+        // the collection away from its sync for nothing. The check inside the
+        // apply, under the reservation, is still the one that decides.
+        let offered = recovery
+            .version
+            .as_option()
+            .and_then(|v| v.version)
+            .unwrap_or(0);
+        if let Ok(Some(state)) = proc.backend.get_version(name).await
+            && wacore::appstate_sync::snapshot_is_stale(state.version, offered)
+        {
+            info!(
                 target: "Client/AppState",
-                "Ignoring an unsolicited snapshot recovery for {name}: nothing here asked for one"
+                "Discarding the primary's {name} at v{offered}: this side already holds v{}",
+                state.version
             );
             return;
         }
@@ -3505,54 +3728,42 @@ impl Client {
             }
         }
 
-        let Ok(_reservation) = rt_timeout(
-            &*self.runtime,
-            APP_STATE_RESERVATION_WAIT,
-            self.app_state_syncing.begin(patch_name, SyncHolder::Sync),
-        )
-        .await
-        else {
-            // Released, not left claimed. The reply is being dropped, and one
-            // ask has one reply -- so holding the request would refuse a repeat
-            // of this one and suppress the next escalation for the rest of the
-            // window, over a collection still exactly as stuck as it was.
-            proc.take_recovery_request_by_id(request_id).await;
-            warn!(
-                target: "Client/AppState",
-                "Gave up waiting to reserve {name} for a snapshot recovery"
-            );
-            return;
-        };
-
-        // Taken by the id, never by the name. The reservation above may wait
-        // longer than a request lives -- 450 seconds against a 300-second TTL --
-        // so by the time this runs the ask that produced this reply can have
-        // expired and been replaced. Taking by name would consume the
-        // replacement's marker, apply the older reply, and have the newer one
-        // refused as unsolicited.
-        let Some((_, asked_on)) = proc
-            .take_recovery_request_with_generation_by_id(request_id)
+        // The reservation is a connection's, and a disconnect clears the
+        // registry wholesale, so a guard taken before one stops excluding the
+        // new connection's own sync from the rows about to be written. What
+        // this write stands behind is therefore the generation current while
+        // the reservation is held -- read before the wait and confirmed after
+        // it, and reserved again under the new one if a reconnect landed in
+        // between -- not the one the ask was made on: the reply is the
+        // account's, and the connection that asked for it may be long gone.
+        //
+        // Held as a patch send, not a sync: it writes the same rows a sync
+        // writes but fetches nothing. A background sync finding a `Sync` holder
+        // stands down as covered and files the collection as skipped, never to
+        // retry it; finding a writer, it waits and then fetches what this did
+        // not.
+        let Ok((_reservation, generation)) =
+            rt_timeout(&*self.runtime, APP_STATE_RESERVATION_WAIT, async {
+                loop {
+                    let generation = self.connection_generation.load(Ordering::Acquire);
+                    let reservation = self
+                        .app_state_syncing
+                        .begin(patch_name, RECOVERY_HOLDER)
+                        .await;
+                    if self.connection_generation.load(Ordering::Acquire) == generation {
+                        return (reservation, generation);
+                    }
+                }
+            })
             .await
         else {
-            debug!(target: "Client/AppState", "The recovery request for {name} is no longer outstanding; dropping this reply");
+            warn!(
+                target: "Client/AppState",
+                "Gave up waiting to reserve {name} for a snapshot recovery; syncing it instead"
+            );
+            self.converge_after_dropped_recovery_weak(patch_name);
             return;
         };
-        if asked_on != generation {
-            debug!(target: "Client/AppState", "Dropping the {name} recovery from a retired request generation");
-            return;
-        }
-
-        // Rechecked after the waits above, not only before them. A disconnect
-        // during the key share or the reservation clears the registry, so the
-        // guard this holds would no longer exclude the new connection's own
-        // sync from the rows about to be written.
-        if self.connection_generation.load(Ordering::Acquire) != generation {
-            debug!(
-                target: "Client/AppState",
-                "Dropping the {name} recovery: the connection it belongs to went while it waited"
-            );
-            return;
-        }
 
         // The generation check above is true only until the next await. Beneath
         // this call are a store lookup per key, a whole collection's worth of
@@ -3565,17 +3776,14 @@ impl Client {
         // held across the awaits inside the apply, and `Client` carries trait
         // objects that are neither on wasm.
         let live = Arc::clone(&self.connection_generation);
-        let still_current = move || live.load(Ordering::Acquire) == asked_on;
-        // The recovery's own version, read before `apply_snapshot_recovery`
-        // moves `recovery`: it is the post-apply cursor for the semantic
-        // context below. `apply_snapshot_recovery` refuses a version-less
-        // recovery, so a missing version here means the apply below fails —
-        // defaulting to 0 keeps the log honest about what was observed.
-        let recovery_version = recovery
-            .version
-            .as_option()
-            .and_then(|v| v.version)
-            .unwrap_or(0);
+        let still_current = move || live.load(Ordering::Acquire) == generation;
+        // The recovery's own version, read above before
+        // `apply_snapshot_recovery` moves `recovery`: it is the post-apply
+        // cursor for the semantic context below. `apply_snapshot_recovery`
+        // refuses a version-less recovery, so a missing version here means the
+        // apply below fails — defaulting to 0 keeps the log honest about what
+        // was observed.
+        let recovery_version = offered;
         match proc
             .apply_snapshot_recovery(recovery, name, &still_current)
             .await
@@ -3611,10 +3819,11 @@ impl Client {
                 }
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
-                debug!(
+                info!(
                     target: "Client/AppState",
-                    "Dropping the {name} recovery: the connection it belongs to went before it was written"
+                    "Discarding the primary's {name} at v{recovery_version}: the connection went while it was being prepared; syncing it instead"
                 );
+                self.converge_after_dropped_recovery_weak(patch_name);
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Stale { held, offered }) => {
                 info!(
@@ -3623,8 +3832,8 @@ impl Client {
                 );
             }
             Err(e) => {
-                // The marker stays taken. One request was answered, and this was
-                // the answer -- no second reply is coming, so putting it back
+                // The ask is released all the same, by the caller. One request
+                // was answered and this was the answer, so keeping its marker
                 // would only suppress the next ask for the rest of the window
                 // while the collection stayed stuck.
                 //
@@ -4379,6 +4588,29 @@ fn log_mutation_dispatched(
 }
 
 impl Client {
+    async fn dispatch_collection_mutations(
+        &self,
+        mutations: Vec<crate::appstate_sync::Mutation>,
+        collection: WAPatchName,
+        version: u64,
+        event_full_sync: bool,
+        log_full_sync: bool,
+    ) {
+        wacore::telemetry::appstate_mutations(mutations.len() as u64);
+        let total = mutations.len();
+        // Borrow the iterator's yielded value so the coroutine owns one mutation,
+        // not both the iterator temporary and a moved copy across dispatch.
+        for (position, ref mut mutation) in mutations.into_iter().enumerate() {
+            self.dispatch_app_state_mutation_inner(
+                mutation,
+                event_full_sync,
+                log_full_sync,
+                Some((collection, version, position + 1, total)),
+            )
+            .await;
+        }
+    }
+
     async fn dispatch_committed_mutations_from_error(
         &self,
         error: anyhow::Error,
@@ -4390,17 +4622,14 @@ impl Client {
             Err(error) => return error,
         };
         let (mutations, state, collection, source) = committed.into_parts();
-        wacore::telemetry::appstate_mutations(mutations.len() as u64);
-        let total = mutations.len();
-        for (position, mut mutation) in mutations.into_iter().enumerate() {
-            self.dispatch_app_state_mutation_inner(
-                &mut mutation,
-                event_full_sync,
-                log_full_sync,
-                Some((collection, state.version, position + 1, total)),
-            )
-            .await;
-        }
+        Box::pin(self.dispatch_collection_mutations(
+            mutations,
+            collection,
+            state.version,
+            event_full_sync,
+            log_full_sync,
+        ))
+        .await;
         source
     }
 
@@ -4531,9 +4760,11 @@ impl Client {
         if m.index[0] == "nct_salt_sync" {
             let outcome = if m.operation == wa::syncd_mutation::SyncdOperation::Remove {
                 debug!(target: "Client/AppState", "Removing NCT salt via app state sync");
-                self.persistence_manager
-                    .process_command(DeviceCommand::SetNctSalt(None))
-                    .await;
+                Box::pin(
+                    self.persistence_manager
+                        .process_command(DeviceCommand::SetNctSalt(None)),
+                )
+                .await;
                 AppStateDispatchOutcome::Event("NctSaltCleared")
             } else if let Some(val) = &m.action_value
                 && let Some(act) = val.nct_salt_sync_action.as_option()
@@ -4544,9 +4775,11 @@ impl Client {
                     AppStateDispatchOutcome::Skipped("empty-salt")
                 } else {
                     debug!(target: "Client/AppState", "Stored NCT salt via app state sync ({} bytes)", salt.len());
-                    self.persistence_manager
-                        .process_command(DeviceCommand::SetNctSalt(Some(salt.clone())))
-                        .await;
+                    Box::pin(
+                        self.persistence_manager
+                            .process_command(DeviceCommand::SetNctSalt(Some(salt.clone()))),
+                    )
+                    .await;
                     AppStateDispatchOutcome::Event("NctSaltStored")
                 }
             } else {
@@ -4562,7 +4795,8 @@ impl Client {
         // Event provenance, never the logging mode: what the event claims
         // about `from_full_sync` must not change because the replay was
         // logged at TRACE volume.
-        let chat_outcome = crate::features::chat_actions::dispatch_chat_mutation_outcome(
+        let chat_outcome = crate::features::chat_actions::dispatch_chat_mutation_outcome_with_clock(
+            || self.runtime.wall_time_utc(),
             &self.core.event_bus,
             m,
             event_full_sync,
@@ -4573,7 +4807,8 @@ impl Client {
 
         // Labels have their own index shape. Sublist deletion is a Remove,
         // so this handler must also run before the Set-only gate.
-        let outcome = crate::features::labels::dispatch_label_mutation_outcome(
+        let outcome = crate::features::labels::dispatch_label_mutation_outcome_with_clock(
+            || self.runtime.wall_time_utc(),
             &self.core.event_bus,
             m,
             event_full_sync,
@@ -4617,7 +4852,8 @@ impl Client {
                 self.core.event_bus.dispatch(Event::StatusPrivacyUpdate(
                     wacore::types::events::StatusPrivacyUpdate::builder()
                         .timestamp(action_timestamp.unwrap_or_else(|| {
-                            wacore::time::from_millis_or_now(wacore::time::now_millis())
+                            wacore::time::from_millis(self.runtime.wall_time_millis())
+                                .unwrap_or_else(|| self.runtime.wall_time_utc())
                         }))
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(action))
@@ -4634,7 +4870,8 @@ impl Client {
         // A call's direction is its creator compared against this account; the
         // predicate is only consulted once the mutation is known to be a call
         // log, so the other mutation kinds do not pay for the snapshot.
-        let outcome = crate::features::call_log::dispatch_call_log_mutation_outcome(
+        let outcome = crate::features::call_log::dispatch_call_log_mutation_outcome_with_clock(
+            || self.runtime.wall_time_utc(),
             &self.core.event_bus,
             m,
             event_full_sync,
@@ -4646,15 +4883,18 @@ impl Client {
 
         // Quick replies and account-level syncd settings key on their own index
         // shapes (an opaque id, or no argument at all).
-        let outcome = crate::features::quick_replies::dispatch_quick_reply_mutation_outcome(
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
+        let outcome =
+            crate::features::quick_replies::dispatch_quick_reply_mutation_outcome_with_clock(
+                || self.runtime.wall_time_utc(),
+                &self.core.event_bus,
+                m,
+                event_full_sync,
+            );
         if outcome != AppStateDispatchOutcome::Unclaimed {
             return report("quick_replies", m, outcome, effect_detail);
         }
-        let outcome = crate::features::stickers::dispatch_sticker_mutation_outcome(
+        let outcome = crate::features::stickers::dispatch_sticker_mutation_outcome_with_clock(
+            || self.runtime.wall_time_utc(),
             &self.core.event_bus,
             m,
             event_full_sync,
@@ -4662,7 +4902,8 @@ impl Client {
         if outcome != AppStateDispatchOutcome::Unclaimed {
             return report("stickers", m, outcome, effect_detail);
         }
-        let outcome = crate::features::favorites::dispatch_favorites_mutation_outcome(
+        let outcome = crate::features::favorites::dispatch_favorites_mutation_outcome_with_clock(
+            || self.runtime.wall_time_utc(),
             &self.core.event_bus,
             m,
             event_full_sync,
@@ -4671,7 +4912,7 @@ impl Client {
             return report("favorites", m, outcome, effect_detail);
         }
         let outcome =
-            crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome(
+            crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(||self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
                 event_full_sync,
@@ -4695,9 +4936,11 @@ impl Client {
                 let old = snapshot.push_name.clone();
                 let outcome = if old != new_name {
                     debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
-                    self.persistence_manager
-                        .process_command(DeviceCommand::SetPushName(new_name.clone()))
-                        .await;
+                    Box::pin(
+                        self.persistence_manager
+                            .process_command(DeviceCommand::SetPushName(new_name.clone())),
+                    )
+                    .await;
                     bus.dispatch(Event::SelfPushNameUpdated(
                         crate::types::events::SelfPushNameUpdated::builder()
                             .from_server(true)
@@ -4708,7 +4951,7 @@ impl Client {
 
                     // WhatsApp Web sends presence immediately when receiving pushname
                     if old.is_empty() && !new_name.is_empty() {
-                        match self.send_automatic_available().await {
+                        match Box::pin(self.send_automatic_available()).await {
                             Ok(true) => {
                                 debug!(target: "Client/AppState", "Sent presence after receiving initial pushname from app state sync");
                             }
@@ -4756,9 +4999,49 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[test]
+    fn external_blob_resolution_preserves_bytes_and_missing_path_errors() {
+        let blobs = HashMap::from([(
+            "/snapshot".into(),
+            Ok(bytes::Bytes::from_static(b"snapshot")),
+        )]);
+        let resolve = external_blob_resolver(&blobs);
+        let mut reference = wa::ExternalBlobReference::default();
+        assert_eq!(
+            resolve(&reference).unwrap_err().to_string(),
+            "external blob has no directPath"
+        );
+        reference.direct_path = Some("/missing".into());
+        assert_eq!(
+            resolve(&reference).unwrap_err().to_string(),
+            "external blob not pre-downloaded: /missing"
+        );
+        reference.direct_path = Some("/snapshot".into());
+        let resolved = resolve(&reference).unwrap();
+        assert_eq!(resolved, *blobs["/snapshot"].as_ref().unwrap());
+        assert_eq!(
+            resolved.as_ptr(),
+            blobs["/snapshot"].as_ref().unwrap().as_ptr()
+        );
+    }
+
+    fn empty_recovery(collection: &str, version: u64) -> wa::SyncdSnapshotRecovery {
+        let mut recovery = wa::SyncdSnapshotRecovery::default();
+        recovery.collection_name = Some(collection.to_string());
+        let mut synced = wa::SyncdVersion::default();
+        synced.version = Some(version);
+        recovery.version = buffa::MessageField::some(synced);
+        recovery.collection_lthash = Some(vec![0x5A; 128]);
+        recovery
+    }
+
+    /// The phone answers whenever it answers, and the connection that asked
+    /// is often gone by then: the answer is the account's, so it is applied
+    /// under whatever connection is current, and the ask it settled is spent.
     #[tokio::test]
-    async fn recovery_from_retired_request_generation_does_not_advance_state() {
-        let client = crate::test_utils::create_test_client_with_name("retired-recovery").await;
+    async fn recovery_from_an_older_request_generation_is_applied_under_the_current_one() {
+        let client =
+            crate::test_utils::create_test_client_with_name("older-generation-recovery").await;
         client
             .persistence_manager
             .backend()
@@ -4780,35 +5063,92 @@ mod tests {
         );
         proc.note_recovery_request_id("regular_low", "old-request")
             .await;
-        client
-            .connection_generation
-            .store(generation + 1, Ordering::Release);
-        let mut recovery = wa::SyncdSnapshotRecovery::default();
-        recovery.collection_name = Some("regular_low".to_string());
-        let mut version = wa::SyncdVersion::default();
-        version.version = Some(8);
-        recovery.version = buffa::MessageField::some(version);
-        recovery.collection_lthash = Some(vec![0; 128]);
-        client
-            .apply_recovered_collection("regular_low", "old-request", generation + 1, recovery)
-            .await;
-        assert_eq!(
-            client
-                .persistence_manager
-                .backend()
-                .get_version("regular_low")
+        client.set_generation_for_test(generation + 1, Ordering::Release);
+        assert!(
+            proc.claim_recovery_request_by_id("old-request")
                 .await
-                .unwrap()
-                .unwrap()
-                .version,
-            7
+                .is_some()
         );
+        client
+            .apply_recovered_collection(
+                "regular_low",
+                Some("old-request"),
+                empty_recovery("regular_low", 8),
+            )
+            .await;
+        let stored = client
+            .persistence_manager
+            .backend()
+            .get_version("regular_low")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.version, 8);
+        assert_eq!(stored.hash, [0x5A; 128]);
         assert!(!proc.has_recovery_request("regular_low").await);
         assert!(
             proc.mark_recovery_requested_on_generation("regular_low", generation + 1)
                 .await,
-            "retired answer does not suppress retries"
+            "an applied answer does not suppress the next ask"
         );
+    }
+
+    /// The block list is never asked for, and a reply no longer has to match
+    /// an ask to be applied, so the apply refuses it on its own.
+    #[tokio::test]
+    async fn a_recovery_of_the_block_list_is_never_applied() {
+        let client = crate::test_utils::create_test_client_with_name("block-list-recovery").await;
+        client
+            .apply_recovered_collection("critical_block", None, empty_recovery("critical_block", 8))
+            .await;
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_version("critical_block")
+                .await
+                .unwrap()
+                .is_none_or(|state| state.version == 0)
+        );
+    }
+
+    /// A recovery writes a collection's rows but fetches nothing, so a
+    /// background sync that finds one holding the collection waits for it and
+    /// then reserves it, rather than standing down as covered and filing it
+    /// as skipped.
+    #[tokio::test]
+    async fn a_background_sync_waits_behind_a_recovery_instead_of_skipping_it() {
+        let client = crate::test_utils::create_test_client_with_name("sync-behind-recovery").await;
+        let recovery = client
+            .app_state_syncing
+            .begin(WAPatchName::RegularLow, RECOVERY_HOLDER)
+            .await;
+        let syncing = Arc::clone(&client);
+        let sync = tokio::spawn(async move {
+            let scope = syncing.sync_scope(None);
+            syncing
+                .sync_collections_batched(vec![WAPatchName::RegularLow], scope)
+                .await
+        });
+        crate::test_utils::wait_for_notifier_listeners(&client.app_state_syncing.released, 1).await;
+        assert!(!sync.is_finished(), "the sync waits behind the recovery");
+
+        drop(recovery);
+        crate::test_utils::poll_until("the sync to take the collection", || {
+            client.app_state_syncing.is_held(WAPatchName::RegularLow) || sync.is_finished()
+        })
+        .await;
+        if !sync.is_finished() {
+            sync.abort();
+            return;
+        }
+        if let Ok(outcome) = sync.await.expect("the sync task") {
+            assert!(
+                outcome.skipped.is_empty(),
+                "a recovery is not an equivalent sync: {:?}",
+                outcome.skipped
+            );
+        }
     }
 
     /// JID redaction keeps routing answerable without leaking accounts:
@@ -6013,7 +6353,7 @@ mod send_patch_response_tests {
         // Reachable, so the re-sync between attempts actually runs: an
         // unreachable client defers it and reports Ok, which hides whether the
         // collection was recovered at all.
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -6164,7 +6504,7 @@ mod send_patch_response_tests {
         version: Option<wacore::appstate::hash::HashState>,
     ) -> (Result<()>, bool, usize) {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -7080,9 +7420,7 @@ mod background_report_tests {
         outcome.fatal.push(WAPatchName::CriticalBlock);
 
         // The connection this sync belonged to is gone.
-        client
-            .connection_generation
-            .store(retired_scope.generation() + 1, Ordering::SeqCst);
+        client.set_generation_for_test(retired_scope.generation() + 1, Ordering::SeqCst);
         client.report_background_sync(
             "test",
             retired_scope,
@@ -7405,9 +7743,7 @@ mod sync_scope_tests {
         ));
         assert_eq!(client.admits(generous), Ok(()));
 
-        client
-            .connection_generation
-            .store(live.generation() + 1, Ordering::SeqCst);
+        client.set_generation_for_test(live.generation() + 1, Ordering::SeqCst);
         assert_eq!(client.admits(live), Err(ScopeLost::Retired));
         assert_eq!(
             client.admits(generous),
@@ -7426,9 +7762,7 @@ mod sync_scope_tests {
     async fn a_retired_scope_cannot_move_the_bootstrap_gate() {
         let client = crate::test_utils::create_test_client_with_name("scope-gate").await;
         let retired = client.sync_scope(None);
-        client
-            .connection_generation
-            .store(retired.generation() + 1, Ordering::SeqCst);
+        client.set_generation_for_test(retired.generation() + 1, Ordering::SeqCst);
 
         for armed in [true, false] {
             // Seeded as the connection that is live at seeding time, so the
@@ -7519,10 +7853,10 @@ mod task_retry_tests {
         // and only `expected_disconnect` is set. This is the state
         // `reconnect_immediately()` leaves behind, and the one the retry loop
         // used to walk straight through.
-        client.is_running.store(true, Ordering::Relaxed);
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         assert!(
-            client.is_running.load(Ordering::Relaxed),
+            client.driver_running(Ordering::Relaxed),
             "the retry loop's own guard still admits this state"
         );
         assert!(
@@ -7537,7 +7871,7 @@ mod task_retry_tests {
             "the callee reports Ok without doing anything, which is the trap"
         );
 
-        client.expected_disconnect.store(false, Ordering::Relaxed);
+        client.clear_expected_session_disconnect();
         assert!(
             !client.is_shutting_down(),
             "and the hold lifts once the reconnect settles"
@@ -7705,27 +8039,27 @@ mod lifecycle_signal_tests {
         // A direct-connect client never runs the supervision loop. Reading
         // `is_running` here would call a perfectly healthy client stopped.
         assert!(
-            !client.is_running.load(Ordering::Relaxed),
+            !client.driver_running(Ordering::Relaxed),
             "the fixture models a client that never called run()"
         );
         assert!(!client.is_terminal(), "which is not the same as finished");
 
         // A planned reconnect is not the end either.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         assert!(
             client.is_shutting_down(),
             "the old predicate cannot tell this apart"
         );
         assert!(!client.is_terminal(), "the new one can");
-        client.expected_disconnect.store(false, Ordering::Relaxed);
+        client.clear_expected_session_disconnect();
 
         // Turning auto-reconnect off is a preference an application may express
         // on a healthy connection — "do not come back after this one ends" — and
         // the run loop does not act on it until the socket exits. On its own it
         // says nothing about the session being over, so the supervision loop has
         // to be up for the scenario to be the one described.
-        client.is_running.store(true, Ordering::Relaxed);
-        client.enable_auto_reconnect.store(false, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        client.session_state.store(false, Ordering::Relaxed);
         assert!(
             !client.is_terminal(),
             "a reconnect preference is not a verdict on the current session"
@@ -7734,16 +8068,16 @@ mod lifecycle_signal_tests {
         // The stream errors that really do end one — conflict, 516, an
         // unrecoverable connect failure — set both, and the pair is what
         // separates them from the preference above.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         assert!(client.is_terminal());
-        client.expected_disconnect.store(false, Ordering::Relaxed);
+        client.clear_expected_session_disconnect();
 
         // And the run loop's own exit: it stops by clearing `is_running` alone,
         // without firing the notifier or setting `expected_disconnect`, so that
         // pairing has to count too or retries wait for a connection that is
         // never coming. `cleanup_connection_state` has already run by then, which
         // is why the socket is down here.
-        client.is_running.store(false, Ordering::Relaxed);
+        client.set_driver_running_for_test(false, Ordering::Relaxed);
         client.set_connected_for_test(false);
         assert!(
             client.is_terminal(),
@@ -7760,8 +8094,8 @@ mod lifecycle_signal_tests {
         );
         client.set_connected_for_test(false);
 
-        client.enable_auto_reconnect.store(true, Ordering::Relaxed);
-        client.is_running.store(true, Ordering::Relaxed);
+        client.session_state.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
         assert!(!client.is_terminal());
 
         // And an explicit shutdown, which reconnects deliberately leave alone.
@@ -7789,13 +8123,13 @@ mod connection_guard_tests {
     #[tokio::test]
     async fn a_planned_reconnect_does_not_look_like_a_stop() {
         let client = crate::test_utils::create_test_client_with_name("conn-guard").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
         client.set_connected_for_test(true);
 
         assert!(!client.is_terminal() && client.is_socket_connected());
 
         // The state `reconnect_immediately()` leaves behind.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         assert!(
             client.is_shutting_down(),
             "which the old guard could not tell from a stop"
@@ -7818,7 +8152,7 @@ mod await_connection_tests {
     #[tokio::test]
     async fn a_stale_notification_does_not_end_the_wait() {
         let client = crate::test_utils::create_test_client_with_name("await-stale").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
 
         let waiter = {
             let client = Arc::clone(&client);
@@ -7857,7 +8191,7 @@ mod await_connection_tests {
         // then the generation it is authenticated under. Only the pair is an
         // answer — the marker alone would leave the wait on a socket that has
         // not authenticated, which is the state above.
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -7884,7 +8218,7 @@ mod await_connection_tests {
     #[tokio::test]
     async fn a_finished_client_ends_the_wait() {
         let client = crate::test_utils::create_test_client_with_name("await-terminal").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
 
         let waiter = {
             let client = Arc::clone(&client);
@@ -7914,11 +8248,11 @@ mod await_connection_tests {
     #[tokio::test]
     async fn a_paused_client_keeps_the_wait_but_is_not_reachable() {
         let client = crate::test_utils::create_test_client_with_name("await-paused").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
         // Everything a reachable connection needs, so only the pause can be
         // what makes the answer no.
         client.set_connected_for_test(true);
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -7957,7 +8291,7 @@ mod await_connection_tests {
     #[tokio::test]
     async fn the_run_loop_giving_up_ends_the_wait() {
         let client = crate::test_utils::create_test_client_with_name("await-runloop").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
 
         let waiter = {
             let client = Arc::clone(&client);
@@ -7972,7 +8306,7 @@ mod await_connection_tests {
         // The branch itself, not a re-enactment of it: `run()` reads this flag
         // and calls exactly this, and a version of the transition that forgets
         // to announce itself fails here.
-        client.enable_auto_reconnect.store(false, Ordering::Relaxed);
+        client.session_state.store(false, Ordering::Relaxed);
         client.stop_supervision_loop();
 
         assert!(
@@ -8013,9 +8347,9 @@ mod sync_outcome_tests {
     /// signal away and see what the guard makes of it.
     async fn reachable_client(name: &str) -> Arc<Client> {
         let client = crate::test_utils::create_test_client_with_name(name).await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
         client.set_connected_for_test(true);
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -8035,7 +8369,7 @@ mod sync_outcome_tests {
         let client = reachable_client("outcome-429").await;
 
         // Exactly what `handle_stream_error` does for 429 and 503.
-        client.is_logged_in.store(false, Ordering::Relaxed);
+        client.set_logged_in_for_test(false, Ordering::Relaxed);
 
         assert!(
             !client.is_terminal(),
@@ -8082,8 +8416,8 @@ mod sync_outcome_tests {
         // torn down. This used to be a window where `is_terminal()` and
         // `can_reach_server()` were both true, which is why the verdict checks
         // terminal first.
-        client.enable_auto_reconnect.store(false, Ordering::Relaxed);
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.session_state.store(false, Ordering::Relaxed);
+        client.expect_session_disconnect();
 
         assert!(client.is_terminal());
         assert_eq!(client.reachability(), Reachability::Finished);
@@ -8099,7 +8433,7 @@ mod sync_outcome_tests {
             "a finished client is never a reachable one"
         );
 
-        client.expected_disconnect.store(false, Ordering::Relaxed);
+        client.clear_expected_session_disconnect();
         client.signal_shutdown_sync();
         assert!(client.is_terminal() && !client.can_reach_server());
     }
@@ -8111,7 +8445,7 @@ mod sync_outcome_tests {
     #[tokio::test]
     async fn the_gap_inside_success_is_not_an_authenticated_connection() {
         let client = crate::test_utils::create_test_client_with_name("auth-window").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
 
         client.set_connected_for_test(true);
 
@@ -8120,7 +8454,7 @@ mod sync_outcome_tests {
         // the constructor left, unretouched — and a marker that starts at a real
         // generation equals the one a fresh client is on, so equality alone
         // admits the window on the very first connection.
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         assert!(
             client.is_logged_in() && client.is_socket_connected(),
             "which is why the flags alone said yes"
@@ -8131,7 +8465,7 @@ mod sync_outcome_tests {
         );
 
         // Second half: generation incremented, marker not yet stored.
-        let current = client.connection_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let current = client.advance_generation_for_test(1, Ordering::SeqCst) + 1;
         assert!(!client.can_reach_server());
         assert_eq!(
             client.reachability(),
@@ -8184,7 +8518,7 @@ mod terminal_wake_tests {
     #[tokio::test]
     async fn a_fatal_stream_error_ends_the_wait() {
         let client = crate::test_utils::create_test_client_with_name("await-fatal").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
 
         let waiter = {
             let client = Arc::clone(&client);
@@ -8197,8 +8531,8 @@ mod terminal_wake_tests {
         .await;
 
         // Exactly what `handle_stream_error` does, in its order.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
-        client.enable_auto_reconnect.store(false, Ordering::Relaxed);
+        client.expect_session_disconnect();
+        client.session_state.store(false, Ordering::Relaxed);
         client.notify_connection_shutdown();
 
         assert!(
@@ -8229,7 +8563,7 @@ mod reconnect_wake_tests {
     #[tokio::test]
     async fn a_planned_reconnect_teardown_does_not_end_the_wait() {
         let client = crate::test_utils::create_test_client_with_name("await-replan").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
 
         let waiter = {
             let client = Arc::clone(&client);
@@ -8243,7 +8577,7 @@ mod reconnect_wake_tests {
 
         // What `reconnect_immediately()` does: a planned teardown, auto-reconnect
         // still on, so the client is not finished and a socket is coming back.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
         client.notify_connection_shutdown();
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -8254,9 +8588,9 @@ mod reconnect_wake_tests {
         );
 
         // And the replacement still ends it.
-        client.expected_disconnect.store(false, Ordering::Relaxed);
+        client.clear_expected_session_disconnect();
         client.set_connected_for_test(true);
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -8287,9 +8621,9 @@ mod retiring_socket_tests {
     #[tokio::test]
     async fn a_socket_marked_for_reconnect_cannot_carry_work() {
         let client = crate::test_utils::create_test_client_with_name("retiring").await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
         client.set_connected_for_test(true);
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -8297,7 +8631,7 @@ mod retiring_socket_tests {
         assert!(client.can_reach_server(), "healthy to begin with");
 
         // The first thing `reconnect_immediately()` does, before any teardown.
-        client.expected_disconnect.store(true, Ordering::Relaxed);
+        client.expect_session_disconnect();
 
         assert!(
             client.is_socket_connected() && client.is_logged_in(),
@@ -8438,9 +8772,9 @@ mod critical_bootstrap_tests {
         crate::types::events::Subscription,
     ) {
         let client = crate::test_utils::create_test_client_with_name(name).await;
-        client.is_running.store(true, Ordering::Relaxed);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
         client.set_connected_for_test(true);
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -8635,7 +8969,7 @@ mod critical_bootstrap_tests {
     #[tokio::test]
     async fn a_retryable_critical_sync_still_announces_the_connection() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
-        client.is_logged_in.store(true, Ordering::Relaxed);
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
             client.connection_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -8725,9 +9059,7 @@ mod critical_bootstrap_tests {
         let stranded = outcome(&[], &[], &[WAPatchName::CriticalBlock], &[], true);
         let plan = CriticalSyncPlan::from_outcome(&stranded);
 
-        client
-            .connection_generation
-            .store(scope.generation() + 1, Ordering::SeqCst);
+        client.set_generation_for_test(scope.generation() + 1, Ordering::SeqCst);
 
         assert!(
             !client
@@ -8779,7 +9111,7 @@ mod critical_bootstrap_tests {
 
     /// A 429 or 503 clears `is_logged_in` inline and falls through without
     /// retiring the connection, so the generation check alone still admits it.
-    /// Announcing there would set `is_ready` on a session the client has already
+    /// Announcing there would set `session_ready_reached` on a session the client has already
     /// stopped treating as authenticated, and the reconnect that follows is what
     /// gets to announce. The gap is still reported and still retried, because
     /// the collections are no less owed for the socket having gone bad.
@@ -8791,7 +9123,7 @@ mod critical_bootstrap_tests {
         let plan = CriticalSyncPlan::from_outcome(&stalled);
 
         // Exactly what `handle_stream_error` does for 429 and 503.
-        client.is_logged_in.store(false, Ordering::Relaxed);
+        client.set_logged_in_for_test(false, Ordering::Relaxed);
 
         assert!(
             client
@@ -9375,5 +9707,65 @@ mod critical_bootstrap_tests {
             ),
             other => panic!("expected ArchiveUpdate, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "app_state/download_memory_tests.rs"]
+mod download_memory_tests;
+
+#[cfg(test)]
+#[path = "app_state/future_layout_tests.rs"]
+mod future_layout_tests;
+
+#[cfg(test)]
+mod validation_prefetch_tests {
+    use super::*;
+    #[tokio::test]
+    async fn invalid_patch_metadata_cannot_reserve_a_download_budget() {
+        let client =
+            crate::test_utils::create_test_client_with_name("appstate-validation-prefetch").await;
+        let mut reference = wa::ExternalBlobReference::default();
+        reference.direct_path = Some("/synthetic-appstate".into());
+        reference.media_key = Some(vec![1; 32]);
+        reference.file_sha256 = Some(vec![2; 32]);
+        reference.file_enc_sha256 = Some(vec![3; 32]);
+        let mut patch = wa::SyncdPatch::default();
+        let mut version = wa::SyncdVersion::default();
+        version.version = Some(1);
+        patch.version = version.into();
+        patch.snapshot_mac = Some(vec![4; 32]);
+        // patchMac is missing; the external reference itself is complete.
+        patch.external_mutations = reference.into();
+        let mut key = wa::KeyId::default();
+        key.id = Some(vec![5]);
+        patch.key_id = key.into();
+        let list = wacore::appstate::patch_decode::PatchList {
+            name: WAPatchName::Regular,
+            has_more_patches: false,
+            patches: vec![patch],
+            snapshot: None,
+            snapshot_ref: None,
+            error: None,
+        };
+        assert!(
+            client
+                .cache_config
+                .app_state_downloads
+                .budget
+                .get()
+                .is_none()
+        );
+        let (returned, blobs) = client.pre_download_one_external_blobs(list).await;
+        assert!(blobs.is_empty());
+        assert_eq!(returned.list().patches.len(), 1);
+        assert!(
+            client
+                .cache_config
+                .app_state_downloads
+                .budget
+                .get()
+                .is_none()
+        );
     }
 }

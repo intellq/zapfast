@@ -1093,6 +1093,16 @@ fn set_encoder_bitrate(encoder: &mut openh264::encoder::Encoder, bitrate: u32) -
     status == 0
 }
 
+/// Preserve time spent encoding and queued by passing capture age across clock origins.
+fn captured_video_frame(data: Vec<u8>, timestamp: u32, captured: Instant) -> TimedVideoFrame {
+    let captured_at = whatsapp_rust::wacore::time::Instant::now() - captured.elapsed();
+    TimedVideoFrame::builder()
+        .data(data)
+        .timestamp(timestamp)
+        .captured_at(captured_at)
+        .build()
+}
+
 /// Reads frames from one camera until the call stops it, encoding and previewing the ones it sends.
 ///
 /// The camera is thinned to an even fraction of its own rate, every `n`th frame, so the frames
@@ -1145,7 +1155,7 @@ fn capture_frames(
             }
         }
         plan.setting.bitrate = wanted.bitrate;
-        encoder.set_bitrate(wanted.bitrate);
+        encoder.set_bitrate(controls.rate.encoder_bitrate(wanted));
 
         let send = countdown == 0;
         let read = if send {
@@ -1214,10 +1224,7 @@ fn capture_frames(
             match encoder.encode(&planes, keyframe) {
                 Ok(unit) => {
                     let len = unit.len();
-                    let frame = TimedVideoFrame::builder()
-                        .data(unit)
-                        .timestamp(clock.stamp(captured))
-                        .build();
+                    let frame = captured_video_frame(unit, clock.stamp(captured), captured);
                     // A full queue means the wire is behind. The frame is dropped, which leaves the
                     // peer's decoder without its reference, so the next frame sent starts afresh,
                     // and the rate control hears that the path carries less than is sent.
@@ -2665,6 +2672,17 @@ impl Call {
         }
     }
 
+    /// Reserve the measured repair-packet share of the wire budget for FEC.
+    pub fn budget_video_fec(&mut self) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        if let Some(pipe) = self.video_pipe.as_mut() {
+            pipe.rate
+                .on_fec_sent(handle.media_stats().video_fec_bytes_sent);
+        }
+    }
+
     /// Reads the engine's media counters into the log, so a call that is up but not carrying audio
     /// can be diagnosed from a bug report rather than guessed at. Called from the call heartbeat.
     pub fn log_media_stats(&self) {
@@ -2703,7 +2721,7 @@ impl Call {
                 "[CALL] video send call_id={} at={} bitrate_kbps={} picture={} max_fps={} \
                  peer_nacked_packets={} peer_plis={} peer_firs={} peer_estimates={} \
                  peer_estimate_kbps={} rtt_ms={} rtt_floor_ms={} peer_jitter_ms={} \
-                 peer_report_extension={}",
+                 peer_report_extension={} encoder_kbps={} fec_packets_total={} fec_kb_total={}",
                 self.call_id,
                 marker,
                 rate.bitrate / 1000,
@@ -2721,6 +2739,9 @@ impl Call {
                 pipe.peer_jitter
                     .map_or_else(|| "none".to_owned(), |ticks| (ticks / 90).to_string()),
                 crate::settings::hex(&pipe.report_extension),
+                pipe.rate_share.encoder_bitrate(rate) / 1000,
+                stats.video_fec_sent,
+                stats.video_fec_bytes_sent / 1024,
             );
         }
         self.log_audio_path(marker);
@@ -3205,6 +3226,22 @@ fn silence_reason(reason: whatsapp_rust::voip_control::MediaSilenceReason) -> Si
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_video_retains_capture_age_payload_and_rtp_timestamp() {
+        // Start the library clock before the synthetic capture, then simulate encoding work.
+        let _ = whatsapp_rust::wacore::time::Instant::now();
+        let captured = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let age = captured.elapsed();
+        let frame = captured_video_frame(vec![1, 2, 3], 90_000, captured);
+        let encoded_at = whatsapp_rust::wacore::time::Instant::now();
+        assert_eq!(frame.data, vec![1, 2, 3]);
+        assert_eq!(frame.timestamp, 90_000);
+        let timestamp = frame.captured_at.expect("capture time reaches the engine");
+        assert!(encoded_at - timestamp >= age);
+        assert!(encoded_at - timestamp <= captured.elapsed() + std::time::Duration::from_millis(1));
+    }
 
     /// A machine with one of each, named the way a picker would show them.
     fn machine() -> DeviceList {

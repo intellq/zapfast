@@ -141,7 +141,7 @@ impl UploadCrypto {
 #[cfg(not(target_arch = "wasm32"))]
 type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
 // Only auto traits can join a `dyn Fn` bound, so the wasm variants must spell
 // out the whole alias instead of borrowing `MaybeSend`.
@@ -460,7 +460,7 @@ impl Client {
                 media_type,
                 file_length,
                 ciphertext_len,
-                wacore::time::now_secs(),
+                self.runtime.wall_time_secs(),
                 |force| async move { self.refresh_media_conn(force).await.map_err(Into::into) },
                 || async { self.invalidate_media_conn().await },
                 |request| async move { self.http_client.execute(request).await },
@@ -513,7 +513,7 @@ impl Client {
                 media_type,
                 file_length,
                 ciphertext_len,
-                wacore::time::now_secs(),
+                self.runtime.wall_time_secs(),
                 |force| async move { self.refresh_media_conn(force).await.map_err(Into::into) },
                 || async { self.invalidate_media_conn().await },
                 |request| async move { self.http_client.execute(request).await },

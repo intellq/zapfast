@@ -499,7 +499,7 @@ impl Client {
             device_records.push(wacore::store::traits::DeviceListRecord {
                 user: std::sync::Arc::from(user_list.user.user.as_str()),
                 devices: devices.into_boxed_slice(),
-                timestamp: wacore::time::now_secs(),
+                timestamp: self.runtime.wall_time_secs(),
                 phash: user_list.phash.clone().map(Box::<str>::from),
                 raw_id,
             });
@@ -543,11 +543,11 @@ impl Client {
                     return Err(e.into());
                 }
             }
-            self.clear_device_record(
+            Box::pin(self.clear_device_record(
                 &reset.user.user,
                 reset.user.server.as_str(),
                 &reset.previous,
-            )
+            ))
             .await;
             if reset.invalidate_registry {
                 self.invalidate_device_cache_guarded(&reset.user.user, guard)

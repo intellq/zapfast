@@ -54,6 +54,11 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Vídeo em chamadas:** pacotes de reparo ajudam a recuperar perdas de rede,
+  com espaço reservado na taxa de envio para essa proteção. Os quadros levam
+  seu instante de captura para ajudar o telefone a sincronizar imagem e áudio.
+  O cartão de atendimento e a janela independente do fork são mantidos.
+
 - **Modo anônimo e mídia expirada:** downloads comuns continuam disponíveis,
   mas um arquivo removido dos servidores não provoca pedido de recuperação de
   mídia ao telefone enquanto o modo anônimo está ligado. Isso também vale ao ativar

@@ -1,3 +1,4 @@
+use crate::HistorySyncDurabilityHook;
 use crate::cache_config::CacheConfig;
 use crate::client::{Client, ClientBuilder, ClientBuilderError, ClientOptions};
 use crate::features::PresencePolicy;
@@ -160,32 +161,37 @@ impl MessageContext {
         }
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.send_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
-    pub async fn send_message(
+    /// Put the protobuf in its shared request before constructing the future.
+    pub fn send_message(
         &self,
         message: wa::Message,
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
+        self.send_prepared_message(crate::SendRequest::new(&self.info.source.chat, message))
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.send_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
+    async fn send_prepared_message(
+        &self,
+        request: crate::SendRequest,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
-        self.client
-            .send_message(&self.info.source.chat, message)
-            .await
+        self.client.send(request).await
     }
 
     /// Reply with plain text in the same chat, without quoting.
-    pub async fn reply(
+    pub fn reply(
         &self,
         text: impl Into<String>,
-    ) -> Result<crate::send::SendResult, crate::send::SendError> {
-        self.send_message(wa::Message::text(text)).await
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
+        self.send_message(wa::Message::text(text))
     }
 
     /// Reply with plain text, quoting the received message.
-    pub async fn reply_quoting(
+    pub fn reply_quoting(
         &self,
         text: impl Into<String>,
-    ) -> Result<crate::send::SendResult, crate::send::SendError> {
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
         let context = self.build_quote_context();
         self.send_message(wa::Message::text_with_context(text, context))
-            .await
     }
 
     pub fn build_quote_context(&self) -> wa::ContextInfo {
@@ -238,19 +244,25 @@ impl MessageContext {
         key
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.edit_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
     /// Edit a message of ours in this chat; see [`Client::edit_message`] for
     /// what the returned result describes.
-    pub async fn edit_message(
+    pub fn edit_message(
         &self,
         original_message_id: crate::MessageId,
         new_message: wa::Message,
+    ) -> impl Future<Output = Result<crate::send::SendResult, crate::send::SendError>> + '_ {
+        let request =
+            crate::MessageRef::new(&self.info.source.chat, original_message_id, None, true)
+                .map(|target| crate::EditRequest::new(target, new_message));
+        self.edit_prepared_message(request)
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.bot.edit_message", level = "debug", skip_all, fields(chat = %self.info.source.chat.observe()), err(Debug)))]
+    async fn edit_prepared_message(
+        &self,
+        request: Result<crate::EditRequest<'_>, crate::MessageRefError>,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
-        let target =
-            crate::MessageRef::new(&self.info.source.chat, original_message_id, None, true)?;
-        self.client
-            .edit_message(crate::EditRequest::new(target, new_message))
-            .await
+        self.client.edit_message(request?).await
     }
 
     /// Revoke the addressed message using its original author/from-me scope.
@@ -310,6 +322,7 @@ pub enum BotRunOutcome {
 /// Graceful client cleanup and the separately observed background run outcome.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "inspect client persistence failures and the background run outcome"]
 pub struct BotShutdownReport {
     pub shutdown: crate::ShutdownReport,
     pub run: BotRunOutcome,
@@ -406,7 +419,7 @@ impl BotHandle {
     }
 }
 
-impl std::future::Future for BotHandle {
+impl Future for BotHandle {
     type Output = BotRunOutcome;
 
     fn poll(
@@ -434,7 +447,7 @@ impl std::future::Future for BotHandle {
 /// CPU-relevant work of a session would be missing from the hook on the
 /// common `bot.run().await` launch path. `Bot::spawn` needs no equivalent:
 /// it routes the same loop through `Runtime::spawn`.
-async fn run_metered<F: std::future::Future>(
+async fn run_metered<F: Future>(
     fut: F,
     instrument: Option<Arc<dyn wacore::stats::TaskInstrument>>,
 ) -> F::Output {
@@ -1298,6 +1311,27 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self
     }
 
+    /// Retain self-sent history notifications and chunks before ACK/receipt.
+    /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
+    pub fn with_history_sync_durability_hook<Hd>(mut self, hook: Hd) -> Self
+    where
+        Hd: HistorySyncDurabilityHook + 'static,
+    {
+        self.client_builder = self.client_builder.with_history_sync_durability_hook(hook);
+        self
+    }
+
+    /// Register a shared history recovery hook. The last registration wins.
+    pub fn with_history_sync_durability_hook_arc(
+        mut self,
+        hook: Arc<dyn HistorySyncDurabilityHook>,
+    ) -> Self {
+        self.client_builder = self
+            .client_builder
+            .with_history_sync_durability_hook_arc(hook);
+        self
+    }
+
     /// Await history capture before its receipt, independently of message durability.
     /// See [`HistorySyncCaptureHook`] for input, cancellation and replay limits.
     pub fn with_history_sync_capture_hook<Hc>(mut self, hook: Hc) -> Self
@@ -1335,6 +1369,40 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.client_builder = self
             .client_builder
             .with_history_sync_admission_arc(admission);
+        self
+    }
+
+    /// Configure the synchronous retry admission policy before services start.
+    /// The last registration wins.
+    pub fn with_retry_admission<A: crate::RetryAdmission + 'static>(mut self, policy: A) -> Self {
+        self.client_builder = self.client_builder.with_retry_admission(policy);
+        self
+    }
+
+    /// Share a policy across clients. The last registration wins.
+    pub fn with_retry_admission_arc(mut self, policy: Arc<dyn crate::RetryAdmission>) -> Self {
+        self.client_builder = self.client_builder.with_retry_admission_arc(policy);
+        self
+    }
+
+    /// Configure the synchronous decrypt failure admission policy before services start.
+    /// The last registration wins.
+    pub fn with_decrypt_failure_admission<A: crate::DecryptFailureAdmission + 'static>(
+        mut self,
+        policy: A,
+    ) -> Self {
+        self.client_builder = self.client_builder.with_decrypt_failure_admission(policy);
+        self
+    }
+
+    /// Share a policy across clients. The last registration wins.
+    pub fn with_decrypt_failure_admission_arc(
+        mut self,
+        policy: Arc<dyn crate::DecryptFailureAdmission>,
+    ) -> Self {
+        self.client_builder = self
+            .client_builder
+            .with_decrypt_failure_admission_arc(policy);
         self
     }
 
@@ -1725,7 +1793,7 @@ mod tests {
             bot.client().plugin::<BotBuilderPlugin>().as_deref(),
             Some(&"installed")
         );
-        bot.client().shutdown().await;
+        let _ = bot.client().shutdown().await;
     }
 
     #[tokio::test]
@@ -1744,7 +1812,7 @@ mod tests {
             default_bot.client().noise_cert_policy,
             NoiseCertPolicy::default()
         );
-        default_bot.client().shutdown().await;
+        let _ = default_bot.client().shutdown().await;
 
         let bypass_bot = Bot::builder()
             .with_backend_arc(create_test_sqlite_backend().await)
@@ -1759,7 +1827,7 @@ mod tests {
             bypass_bot.client().noise_cert_policy,
             NoiseCertPolicy::DangerSkipCertChainVerify
         );
-        bypass_bot.client().shutdown().await;
+        let _ = bypass_bot.client().shutdown().await;
 
         // Explicit Strict is distinct from the default only when the
         // default changes: the setter, not a build flag, decides.
@@ -1776,7 +1844,7 @@ mod tests {
             strict_bot.client().noise_cert_policy,
             NoiseCertPolicy::Strict
         );
-        strict_bot.client().shutdown().await;
+        let _ = strict_bot.client().shutdown().await;
     }
 
     fn pairing_code_event(code: &str) -> Arc<Event> {
@@ -2375,6 +2443,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_policies_survive_bot_typestate_transitions() {
+        struct Policy;
+        impl crate::RetryAdmission for Policy {
+            fn decide(&self, _: &crate::RetryContext<'_>) -> crate::RetryDecision {
+                crate::RetryDecision::Accept
+            }
+        }
+        impl crate::DecryptFailureAdmission for Policy {
+            fn decide(
+                &self,
+                _: &crate::DecryptFailureContext<'_>,
+            ) -> crate::DecryptFailureDecision {
+                crate::DecryptFailureDecision::RequestRetry
+            }
+        }
+        let retry: Arc<dyn crate::RetryAdmission> = Arc::new(Policy);
+        let decrypt: Arc<dyn crate::DecryptFailureAdmission> = Arc::new(Policy);
+        let bot = Bot::builder()
+            .with_retry_admission(Policy)
+            .with_decrypt_failure_admission(Policy)
+            .with_retry_admission_arc(retry.clone())
+            .with_decrypt_failure_admission_arc(decrypt.clone())
+            .with_backend_arc(create_test_sqlite_backend().await)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(MockHttpClient)
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            bot.client().retry_admission.as_ref().unwrap(),
+            &retry
+        ));
+        assert!(Arc::ptr_eq(
+            bot.client().decrypt_failure_admission.as_ref().unwrap(),
+            &decrypt
+        ));
+        let _ = bot.client().shutdown().await;
+    }
+
+    #[tokio::test]
     async fn test_bot_builder_history_sync_admission_reaches_client() {
         let backend = create_test_sqlite_backend().await;
         let decisions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2640,6 +2749,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_send_helpers_keep_protobufs_out_of_future_frames() {
+        fn check(name: &str, future: impl Future) {
+            let bytes = size_of_val(&future);
+            let budget = if usize::BITS == 64 { 2048 } else { 1024 };
+            assert!(
+                bytes <= budget,
+                "{name} future is {bytes} bytes (budget {budget})"
+            );
+        }
+
+        let ctx = test_context_with_info(react_info(
+            "100000000001@s.whatsapp.net",
+            "100000000001@s.whatsapp.net",
+            "SYNTHETIC-INBOUND",
+            false,
+        ))
+        .await;
+        check(
+            "send",
+            ctx.send_message(wa::Message::text("synthetic send")),
+        );
+        check("reply", ctx.reply("synthetic reply"));
+        check("quoted reply", ctx.reply_quoting("synthetic quoted reply"));
+        check(
+            "edit",
+            ctx.edit_message(
+                crate::MessageId::new("SYNTHETIC-ORIGINAL").expect("synthetic message id"),
+                wa::Message::text("synthetic edit"),
+            ),
+        );
+        let target = ctx.message_ref().expect("synthetic target");
+        check("reaction key", ctx.client.message_ref_addon_key(&target));
+        check(
+            "raw reaction",
+            ctx.client
+                .send_reaction_raw(&ctx.info.source.chat, target.to_raw_key(), "🦀"),
+        );
+        check("reaction", ctx.react("🦀"));
+    }
+
+    #[tokio::test]
     async fn react_target_key_carries_group_participant() {
         let info = react_info(
             "120363012345@g.us",
@@ -2732,7 +2882,7 @@ mod tests {
             handle.await,
             BotRunOutcome::Completed(crate::RunCompletionReason::Stopped)
         ));
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -2764,7 +2914,7 @@ mod tests {
                 other => panic!("lost typed protocol cause: {other:?}"),
             }
         }
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -2821,7 +2971,7 @@ mod tests {
         );
         drop(handle);
         assert_eq!(aborted.load(Ordering::Relaxed), 1);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]

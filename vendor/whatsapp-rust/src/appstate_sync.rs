@@ -53,6 +53,13 @@ mod tests {
         fail_status_privacy: Arc<Mutex<bool>>,
         fail_lid_mappings: Arc<Mutex<bool>>,
         lid_mapping_versions: Arc<Mutex<Vec<Option<u64>>>>,
+        commit_gate: Arc<std::sync::Mutex<Option<Arc<CommitGate>>>>,
+    }
+
+    struct CommitGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+        fail: bool,
     }
 
     // Implement SignalStore - Signal protocol cryptographic operations
@@ -196,6 +203,16 @@ mod tests {
             removed_index_macs: &[Vec<u8>],
             added: &[AppStateMutationMAC],
         ) -> StoreResult<()> {
+            let gate = self.commit_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.acquire().await.unwrap().forget();
+                if gate.fail {
+                    return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                        "injected patch commit failure",
+                    )));
+                }
+            }
             // Acquire both locks before any mutation; cancellation while acquiring
             // the second one still leaves the previous cursor and MACs intact.
             let mut versions = self.versions.lock().await;
@@ -923,6 +940,71 @@ mod tests {
         (backend, processor, list)
     }
 
+    #[tokio::test]
+    async fn patch_publication_waits_for_the_real_backend_commit() {
+        for fail in [false, true] {
+            let (backend, processor, mut list) =
+                committed_before_status_privacy_scenario(false).await;
+            list.patches.truncate(1);
+            let gate = Arc::new(CommitGate {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+                fail,
+            });
+            *backend.commit_gate.lock().unwrap() = Some(gate.clone());
+            let task = tokio::spawn(async move { processor.process_patch_list(list, false).await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            assert!(!task.is_finished());
+            assert!(
+                backend
+                    .get_version(WAPatchName::RegularHigh.as_str())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(backend.macs.lock().await.is_empty());
+            gate.release.add_permits(1);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            if fail {
+                let error = result.expect_err("injected commit failure");
+                assert!(
+                    error
+                        .downcast_ref::<wacore::appstate_sync::CommittedMutationsError>()
+                        .is_none(),
+                    "an uncommitted patch must not publish mutations"
+                );
+                assert!(format!("{error:#}").contains("injected patch commit failure"));
+                assert!(
+                    backend
+                        .get_version(WAPatchName::RegularHigh.as_str())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(backend.macs.lock().await.is_empty());
+            } else {
+                let (mutations, state, _) = result.unwrap();
+                assert_eq!(mutations.len(), 1);
+                assert_eq!(state.version, 1);
+                assert_eq!(
+                    backend
+                        .get_version(WAPatchName::RegularHigh.as_str())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                    state.version
+                );
+                assert_eq!(backend.macs.lock().await.len(), 1);
+            }
+        }
+    }
+
     async fn assert_nct_commit_survives_later_status_failure(snapshot_first: bool) {
         let (backend, processor, list) =
             committed_before_status_privacy_scenario(snapshot_first).await;
@@ -954,7 +1036,13 @@ mod tests {
     async fn multi_collection_error_preserves_prior_results() {
         let (backend, processor, mut list) = committed_before_status_privacy_scenario(false).await;
         let mut status_patch = list.patches.pop().expect("status patch");
-        let nct_patch = list.patches.pop().expect("nct patch");
+        let mut nct_patch = list.patches.pop().expect("nct patch");
+        // These collections pass through wire validation. Presence is required
+        // even while cryptographic MAC checking is disabled for this scenario.
+        for patch in [&mut nct_patch, &mut status_patch] {
+            patch.snapshot_mac = Some(Vec::new());
+            patch.patch_mac = Some(Vec::new());
+        }
         status_patch.version = buffa::MessageField::some({
             let mut proto = wa::SyncdVersion::default();
             proto.version = Some(1);
@@ -1617,8 +1705,8 @@ mod tests {
         );
     }
 
-    /// The marker keeps the generation it was asked on, so an answer that
-    /// outlives its connection can be refused before changing the collection.
+    /// The marker keeps the generation it was asked on, so a sender from an
+    /// older connection cannot replace the ask a newer one made.
     #[tokio::test]
     async fn a_recovery_request_remembers_the_generation_it_was_asked_on() {
         let backend = Arc::new(MockBackend::default());
@@ -1748,6 +1836,91 @@ mod tests {
             processor.take_recovery_request_by_id("req-1").await,
             Some("regular_low".to_string()),
             "and the claim does not stop the answer from spending its request"
+        );
+    }
+
+    /// A reply nobody here is waiting for is told apart from a copy of one
+    /// already being handled: the first is decoded and applied if it moves the
+    /// collection forward, the second never costs a decode.
+    #[tokio::test]
+    async fn a_recovery_reply_is_claimed_unrequested_or_already_answering() {
+        use wacore::appstate_sync::RecoveryClaim;
+        let processor = AppStateProcessor::new(
+            Arc::new(MockBackend::default()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("from-another-process").await,
+            RecoveryClaim::Unrequested
+        );
+        assert!(
+            processor
+                .mark_recovery_requested_with_id("regular_low", 3, "req")
+                .await
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("req").await,
+            RecoveryClaim::Claimed("regular_low".into())
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("req").await,
+            RecoveryClaim::AlreadyAnswering("regular_low".into())
+        );
+        assert_eq!(
+            processor.claim_recovery_reply("from-another-process").await,
+            RecoveryClaim::Unrequested,
+            "a claimed ask is still not one an unrelated id answers"
+        );
+    }
+
+    /// An answer that reached the apply settles the collection's unanswered
+    /// ask whatever id it was made under, but leaves one another reply has
+    /// claimed to that reply.
+    #[tokio::test]
+    async fn ending_a_recovery_answer_releases_only_what_nothing_else_is_answering() {
+        let processor = AppStateProcessor::new(
+            Arc::new(MockBackend::default()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        );
+        assert!(
+            processor
+                .mark_recovery_requested_with_id("regular_low", 3, "newest")
+                .await
+        );
+        assert!(
+            processor.end_recovery_answer("regular_low", None).await,
+            "an unrequested reply settles the unanswered ask under another id"
+        );
+        assert!(!processor.has_recovery_request("regular_low").await);
+
+        assert!(
+            processor
+                .mark_recovery_requested_with_id("regular_low", 3, "claimed")
+                .await
+        );
+        assert!(
+            processor
+                .claim_recovery_request_by_id("claimed")
+                .await
+                .is_some()
+        );
+        assert!(
+            !processor
+                .end_recovery_answer("regular_low", Some("other"))
+                .await,
+            "an ask another reply is answering is left to it"
+        );
+        assert!(processor.has_recovery_request("regular_low").await);
+        assert!(
+            processor
+                .end_recovery_answer("regular_low", Some("claimed"))
+                .await,
+            "and that reply ends it itself"
+        );
+        assert!(!processor.has_recovery_request("regular_low").await);
+        assert!(
+            !processor.end_recovery_answer("regular_low", None).await,
+            "nothing left to release"
         );
     }
 
@@ -2543,6 +2716,9 @@ mod tests {
             snapshot_ref: Some({
                 let mut proto = wa::ExternalBlobReference::default();
                 proto.direct_path = Some(direct_path);
+                proto.media_key = Some(vec![0; 32]);
+                proto.file_sha256 = Some(vec![0; 32]);
+                proto.file_enc_sha256 = Some(vec![0; 32]);
                 proto
             }),
             error: None,

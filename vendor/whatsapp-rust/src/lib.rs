@@ -422,7 +422,7 @@ pub(crate) mod test_alloc {
 /// name. `resync_app_state` rejects a request naming it.
 pub use wacore::appstate::patch_decode::WAPatchName;
 pub use wacore::appstate::schemas;
-pub use wacore::client_profile::ClientProfile;
+pub use wacore::client_profile::{ClientProfile, WebSubPlatform};
 pub use wacore::store::traits::StoredMessageSecret;
 /// Optional metrics emission (the `metrics` feature). No-op when the feature is off.
 pub use wacore::telemetry;
@@ -465,8 +465,8 @@ pub(crate) mod resend_rate_limiter;
 
 pub mod cache_config;
 pub use cache_config::{
-    CacheConfig, CacheEntryConfig, CacheStores, MsgSecretPolicy, MsgSecretRetention,
-    OriginalMessageResolver,
+    AppStateDownloadConfig, CacheConfig, CacheEntryConfig, CacheStores, MsgSecretPolicy,
+    MsgSecretRetention, OriginalMessageResolver,
 };
 pub mod cache_store;
 pub(crate) mod pending_device_sync;
@@ -477,6 +477,7 @@ pub mod types;
 
 pub mod client;
 pub(crate) mod flush_scope;
+mod inbound_queue;
 /// Shared base error for transport/connection concerns; the per-domain error
 /// types embed it.
 pub use client::ClientError;
@@ -501,12 +502,20 @@ pub use client::{
 };
 pub use client::{NodeFilter, NodeWaiter};
 pub use types::connect_admission::ConnectAdmission;
+pub use types::decrypt_failure_admission::{
+    DecryptFailureAdmission, DecryptFailureContext, DecryptFailureDecision,
+};
 pub use types::durability_hook::{HistorySyncCaptureHook, InboundDurabilityHook};
 pub use types::group_notification_durability::GroupNotificationDurabilityHook;
+#[cfg(feature = "generated-group-notifications")]
+pub use types::group_notification_facts::{
+    GroupNotificationFacts, GroupNotificationFactsAlreadySet, GroupNotificationFactsProvider,
+};
 pub use types::history_sync_admission::{
     HistorySyncAdmission, HistorySyncDecision, HistorySyncMetadata,
 };
-pub use types::retry_admission::RetryAdmission;
+pub use types::history_sync_durability::{HistorySyncDurabilityHook, HistorySyncKey};
+pub use types::retry_admission::{RetryAdmission, RetryContext, RetryDecision};
 pub mod download;
 pub mod error;
 pub use error::{ErrorChainExt, ServerRejection, Sources};
@@ -531,7 +540,7 @@ pub mod plugins;
 #[cfg(feature = "plugins")]
 #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
 pub use plugins::{
-    ClientPlugin, PluginCapabilities, PluginCapability, PluginConnectionScope,
+    ClientPlugin, PluginCapabilities, PluginCapability, PluginClientInfo, PluginConnectionScope,
     PluginConnectionTasks, PluginContext, PluginCoreEventSubscription, PluginCoreEvents,
     PluginEventEndpointConfig, PluginEventEndpointStats, PluginEventEnvelope, PluginEventOverflow,
     PluginEventPayloadEncoding, PluginEventPublishError, PluginEventPublishReport,
@@ -539,9 +548,9 @@ pub use plugins::{
     PluginEventRouterStats, PluginEventSelector, PluginEventSubscribeError,
     PluginEventSubscription, PluginEventTopic, PluginEventTryReceiveError, PluginEvents,
     PluginFuture, PluginHealth, PluginHostConfig, PluginHostStats, PluginInterceptorRegistration,
-    PluginIq, PluginIqError, PluginManifest, PluginMessaging, PluginMessagingError,
-    PluginPlanError, PluginResourceError, PluginStanzaInterception, PluginState, PluginStats,
-    PluginTasks, UntypedClientPlugin,
+    PluginIq, PluginIqError, PluginIqInterceptor, PluginIqReply, PluginIqReplyError,
+    PluginManifest, PluginMessaging, PluginMessagingError, PluginPlanError, PluginResourceError,
+    PluginStanzaInterception, PluginState, PluginStats, PluginTasks, UntypedClientPlugin,
 };
 pub mod request;
 pub(crate) mod signal_flush;
@@ -554,6 +563,11 @@ pub mod runtime_impl;
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
 pub use runtime_impl::TokioRuntime;
 pub use wacore::runtime::Runtime;
+#[cfg(feature = "instance-clock")]
+pub use wacore::{
+    runtime::ClockedRuntime,
+    time::{Clock, ClockError, ClockReading, VirtualClock},
+};
 pub mod send;
 pub use send::{
     EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendOptions, SendRequest,
@@ -594,8 +608,8 @@ pub use features::{
     BotThemeMode, Bots, Business, BusinessCategory, BusinessError, BusinessHourMode, BusinessHours,
     BusinessHoursConfig, BusinessHoursUpdate, BusinessProfile, BusinessProfileUpdate,
     BusinessProfileUpdateError, CappingMvStatus, CappingOteStatus, CappingStatus, Catalog,
-    CatalogOptions, ChatActions, ChatActivity, ChatStateError, Chatstate, Collection,
-    CollectionOptions, Collections, Comments, Community, CommunityConfigurationStep,
+    CatalogOptions, ChatActions, ChatActivity, ChatStateError, Chatstate, ClearChatOptions,
+    Collection, CollectionOptions, Collections, Comments, Community, CommunityConfigurationStep,
     CommunityError, CommunitySubgroup, ContactError, Contacts, CoverPhotoUpload,
     CreateCommunityOptions, CreateCommunityResult, CreateGroupResult, CreateSubgroupOptions,
     DayOfWeek, EncType, EncryptedEdit, EventCreationParams, EventResponseType, Events,
@@ -606,8 +620,8 @@ pub use features::{
     GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
     GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
     ImporterAddress, InviteInfoError, IsOnWhatsAppResult, JoinGroupResult, Labels,
-    LinkSubgroupOptions, LinkSubgroupsResult, MediaRetryResult, MediaReupload, MediaReuploadError,
-    MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
+    LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult, MediaReupload,
+    MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
     MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, MessageEditError,
     MessageRetransmission, Mex, MexError, MexErrorExtensions, MexFatalError, MexGraphQLError,
     MexRequest, MexResponse, NackReason, NewChatMessageCapping, Newsletter, NewsletterAdminInfo,
@@ -623,11 +637,11 @@ pub use features::{
     ReachoutTimelock, ReportedGroupMessage, ReportedGroupMessages, RetryReason, RetryRequestError,
     RetryRequestOptions, RetryRequestOutcome, SalePrice, SecretEncKind, SecretEncrypted,
     SetProfilePictureResponse, Signal, SignalError, SignalSessionInfo, SignalSessionMigration,
-    StanzaRejection, StanzaResponseError, Status, StatusPrivacySetting, StatusSendOptions,
-    SubgroupFailure, SubgroupKind, SubgroupVisibility, SyncActionMessageRange, TcToken,
-    TcTokenError, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UnlinkSubgroupsResult, UserInfo,
-    UsernameLookup, UsernameLookupError, UsernameLookupUser, UsyncSubprotocolError,
-    VariantProperty, VerifiedName, message_range,
+    StanzaRejection, StanzaResponseError, StarredMessages, Status, StatusPrivacySetting,
+    StatusSendOptions, SubgroupFailure, SubgroupKind, SubgroupVisibility, SyncActionMessageRange,
+    TcToken, TcTokenError, TextStatusExpiry, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH,
+    UnlinkSubgroupsResult, UserInfo, UsernameLookup, UsernameLookupError, UsernameLookupUser,
+    UsyncSubprotocolError, VariantProperty, VerifiedName, message_range,
 };
 pub use features::{CreatedEvent, CreatedPoll, EventRef, MexDoc, MexOperation, PollRef};
 
@@ -673,8 +687,8 @@ pub mod prelude {
         PluginCoreEventSubscription, PluginEventEndpointConfig, PluginEventOverflow,
         PluginEventPayloadEncoding, PluginEventRouter, PluginEventSelector,
         PluginEventSubscription, PluginEventTopic, PluginEvents, PluginFuture, PluginHostConfig,
-        PluginInterceptorRegistration, PluginManifest, PluginStanzaInterception,
-        UntypedClientPlugin,
+        PluginInterceptorRegistration, PluginIqInterceptor, PluginIqReply, PluginManifest,
+        PluginStanzaInterception, UntypedClientPlugin,
     };
     pub use crate::request::{IqError, RejectionStanza};
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]

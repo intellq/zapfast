@@ -606,7 +606,7 @@ impl Client {
         // A reconnect may have happened while we were waiting, making this
         // timeout belong to the old connection.
         if self.connection_generation.load(Ordering::Acquire) != wait_generation
-            || self.expected_disconnect.load(Ordering::Relaxed)
+            || self.expected_session_disconnect(Ordering::Relaxed)
         {
             log::debug!(
                 target: "Client/OfflineSync",
@@ -644,16 +644,16 @@ impl Client {
         // complete_offline_sync above started nothing, and an unbounded
         // wait here would defeat this helper's whole point — callers
         // proceed and the finisher keeps running in the background.
-        let deadline = wacore::time::Instant::now() + timeout;
+        let deadline = self.runtime.monotonic_time() + timeout;
         loop {
             let listener = self.offline_sync_notifier.listen();
             if self.offline_sync_completed.load(Ordering::Acquire)
                 || self.connection_generation.load(Ordering::Acquire) != wait_generation
-                || self.expected_disconnect.load(Ordering::Relaxed)
+                || self.expected_session_disconnect(Ordering::Relaxed)
             {
                 return;
             }
-            if wacore::time::Instant::now() >= deadline {
+            if self.runtime.monotonic_time() >= deadline {
                 log::warn!(
                     target: "Client/OfflineSync",
                     "Drain finisher still running {:?} after the offline sync timeout; proceeding without it",
@@ -684,13 +684,12 @@ impl Client {
     /// "all tasks finished" and report a sync that never happened.
     pub async fn wait_for_startup_sync(&self, timeout: Duration) -> Result<()> {
         use anyhow::anyhow;
-        use wacore::time::Instant;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = self.runtime.monotonic_time() + timeout;
         let wait_generation = self.connection_generation.load(Ordering::Acquire);
         let connection_ended = || {
             self.connection_generation.load(Ordering::Acquire) != wait_generation
-                || self.expected_disconnect.load(Ordering::Relaxed)
+                || self.expected_session_disconnect(Ordering::Relaxed)
         };
 
         // Ticked rather than one long wait: a teardown ends this wait's answer
@@ -707,7 +706,7 @@ impl Client {
             if connection_ended() {
                 return Err(anyhow!("Connection ended before offline sync completed"));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             if remaining.is_zero() {
                 return Err(anyhow!("Timeout waiting for offline sync completion"));
             }
@@ -734,7 +733,7 @@ impl Client {
                 return Ok(());
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             wacore::runtime::timeout(&*self.runtime, remaining, history_fut)
                 .await
                 .map_err(|_| anyhow!("Timeout waiting for history sync tasks to become idle"))?;
@@ -945,7 +944,7 @@ impl Client {
         // re-ask it. A later chunk failing does not unanswer an earlier one.
         let mut fetched = Ok(());
         for batch in jids_needing_sessions.chunks(crate::session::SESSION_CHECK_BATCH_SIZE) {
-            match self.fetch_and_establish_sessions(batch).await {
+            match Box::pin(self.fetch_and_establish_sessions(batch)).await {
                 Ok(_) => {
                     if let Some(lease) = &mut lease {
                         lease.mark_completed(batch);
@@ -979,9 +978,10 @@ impl Client {
             return Ok(0);
         }
 
-        let prekey_bundles = match self
-            .fetch_pre_keys(jids, Some(wacore::iq::prekeys::PreKeyFetchReason::Identity))
-            .await
+        let prekey_bundles = match Box::pin(
+            self.fetch_pre_keys(jids, Some(wacore::iq::prekeys::PreKeyFetchReason::Identity)),
+        )
+        .await
         {
             Ok(bundles) => bundles,
             // A `406` means the server no longer knows these devices, so the
@@ -1080,9 +1080,13 @@ impl Client {
 
         for jid in jids {
             if let Some(bundle) = prekey_bundles.bundles.get(jid) {
-                match self
-                    .install_prekey_bundle_cached(jid, bundle, &mut adapter, &mut rng)
-                    .await
+                match Box::pin(self.install_prekey_bundle_cached(
+                    jid,
+                    bundle,
+                    &mut adapter,
+                    &mut rng,
+                ))
+                .await
                 {
                     Ok(_) => {
                         success_count += 1;

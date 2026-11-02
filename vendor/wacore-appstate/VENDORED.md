@@ -2,11 +2,11 @@
 
 Cópia de `wacore/appstate` de
 [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) no commit
-`5e72baf` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
+`66a6aa479b79cde35be6d05da0fa987a4b574d46` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
 `Cargo.toml` do ZapFast. O manifesto troca os campos herdados do workspace
 pelos valores desse commit e os crates irmãos (`wacore-binary`,
-`wacore-libsignal`, `waproto`) pela fonte git do mesmo commit. Sem `benches`
-nem `tests`.
+`wacore-libsignal`, `waproto`) pela fonte git do mesmo commit. Sem `benches` ou testes de integração. As fixtures sintéticas exigidas
+pelos testes unitários são mantidas.
 
 Mudança de comportamento (`src/processor.rs`, `process_snapshot`):
 
@@ -27,3 +27,8 @@ Mudança de comportamento (`src/processor.rs`, `process_snapshot`):
 Quando o `Cargo.toml` mudar o commit do whatsapp-rust, copiar de novo o crate
 do novo commit, trocar o `rev` dos crates irmãos no manifesto e reaplicar a
 mudança. Se o upstream corrigir o cálculo, apagar esta cópia e o `[patch]`.
+
+Os testes unitários preservam a tolerância exclusiva de `regular_high`, exigem
+MACs dos registros e dos patches, e rejeitam snapshots inválidos das outras
+coleções. Execute `cargo test --manifest-path vendor/wacore-appstate/Cargo.toml
+--lib` (na mesma linha), sem dados de usuário.

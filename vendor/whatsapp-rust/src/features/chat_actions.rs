@@ -46,6 +46,52 @@ const MUTE_INDEFINITE: i64 = -1;
 
 pub type SyncActionMessageRange = wa::sync_action_value::SyncActionMessageRange;
 
+/// Whether clearing messages also removes downloaded media.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaDeletion {
+    #[default]
+    Keep,
+    Delete,
+}
+
+/// Whether clearing a chat includes starred messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StarredMessages {
+    #[default]
+    Keep,
+    Delete,
+}
+
+/// A clear keeps starred messages and downloaded media unless requested otherwise.
+/// The message range remains a separate conflict-resolution argument.
+///
+/// ```
+/// use whatsapp_rust::{ClearChatOptions, MediaDeletion, StarredMessages};
+/// let options = ClearChatOptions::default()
+///     .with_starred_messages(StarredMessages::Delete)
+///     .with_media(MediaDeletion::Delete);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClearChatOptions {
+    pub starred_messages: StarredMessages,
+    pub media: MediaDeletion,
+}
+
+impl ClearChatOptions {
+    #[must_use]
+    pub fn with_starred_messages(mut self, starred_messages: StarredMessages) -> Self {
+        self.starred_messages = starred_messages;
+        self
+    }
+
+    #[must_use]
+    pub fn with_media(mut self, media: MediaDeletion) -> Self {
+        self.media = media;
+        self
+    }
+}
+
 /// Enables multi-device conflict resolution. `None` is safe for clients without
 /// a complete message database; callers with one can populate the range.
 ///
@@ -101,7 +147,17 @@ const CHAT_ACTION_KINDS: &[&str] = &[
 /// `event_full_sync` is public event provenance (lands on
 /// `*.from_full_sync`); it is never a logging level (see
 /// `dispatch_app_state_mutation_inner`).
+#[cfg(test)]
 pub(crate) fn dispatch_chat_mutation_outcome(
+    event_bus: &wacore::types::events::CoreEventBus,
+    m: &mut Mutation,
+    event_full_sync: bool,
+) -> AppStateDispatchOutcome {
+    dispatch_chat_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
+}
+
+pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
+    now: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
@@ -137,7 +193,7 @@ pub(crate) fn dispatch_chat_mutation_outcome(
     // consumers see no change. Neither is an instant the server sent, which
     // is why a consumer that must tell a replay from a live change reads
     // `action_timestamp` instead (#1551).
-    let time = wacore::time::from_millis_or_now(ts.unwrap_or(0));
+    let time = wacore::time::from_millis(ts.unwrap_or(0)).unwrap_or_else(now);
     let jid: Jid = if m.index.len() > 1 {
         match m.index[1].parse() {
             Ok(j) => j,
@@ -337,8 +393,10 @@ pub(crate) fn dispatch_chat_mutation_outcome(
             }
         }
         "lock" => {
+            // WAWebLockChatSync rejects an omitted `locked`; it is not an unlock.
             if let Some(val) = &m.action_value
                 && let Some(act) = val.lock_chat_action.as_option()
+                && act.locked.is_some()
             {
                 event_bus.dispatch(Event::LockChatUpdate(
                     LockChatUpdate::builder()
@@ -544,7 +602,7 @@ impl<'a> ChatActions<'a> {
                 "mute_end_timestamp_ms must be a positive future timestamp (use mute_chat() for indefinite)".into(),
             ));
         }
-        let now_ms = wacore::time::now_millis();
+        let now_ms = self.client.runtime.wall_time_millis();
         if mute_end_timestamp_ms <= now_ms {
             return Err(AppStateError::InvalidRequest(format!(
                 "mute_end_timestamp_ms is in the past ({mute_end_timestamp_ms} <= {now_ms})"
@@ -605,7 +663,7 @@ impl<'a> ChatActions<'a> {
                 proto.message_range = message_range.into();
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -629,7 +687,7 @@ impl<'a> ChatActions<'a> {
                 proto.message_range = message_range.into();
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -642,10 +700,8 @@ impl<'a> ChatActions<'a> {
             .await
     }
 
-    /// Clears a chat's messages while keeping the chat (WA Web's clearChat).
-    ///
-    /// `delete_starred` also removes starred messages; `delete_media` also removes
-    /// downloaded media. Both flags live only in the mutation index, not the proto.
+    /// Clears messages using the legacy positional flags.
+    #[deprecated(note = "use clear_chat_with_options with ClearChatOptions")]
     pub async fn clear_chat(
         &self,
         jid: &Jid,
@@ -653,10 +709,46 @@ impl<'a> ChatActions<'a> {
         delete_media: bool,
         message_range: Option<SyncActionMessageRange>,
     ) -> Result<(), AppStateError> {
+        let options = ClearChatOptions {
+            starred_messages: if delete_starred {
+                StarredMessages::Delete
+            } else {
+                StarredMessages::Keep
+            },
+            media: if delete_media {
+                MediaDeletion::Delete
+            } else {
+                MediaDeletion::Keep
+            },
+        };
+        self.clear_chat_with_options(jid, options, message_range)
+            .await
+    }
+
+    /// Clears messages while keeping the chat in the list.
+    /// Starred-message and media policies live only in the mutation index.
+    ///
+    /// ```no_run
+    /// # async fn clear(client: &whatsapp_rust::Client, jid: &whatsapp_rust::Jid)
+    /// # -> Result<(), whatsapp_rust::AppStateError> {
+    /// use whatsapp_rust::{ClearChatOptions, MediaDeletion, StarredMessages};
+    /// let options = ClearChatOptions::default()
+    ///     .with_starred_messages(StarredMessages::Delete)
+    ///     .with_media(MediaDeletion::Keep);
+    /// client.chat_actions().clear_chat_with_options(jid, options, None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn clear_chat_with_options(
+        &self,
+        jid: &Jid,
+        options: ClearChatOptions,
+        message_range: Option<SyncActionMessageRange>,
+    ) -> Result<(), AppStateError> {
         debug!("Clearing chat {}", redact_jid(jid));
         // WA Web's $ClearChatSync$p_3 encodes both flags as "1"/"0".
-        let delete_starred_str = if delete_starred { "1" } else { "0" };
-        let delete_media_str = if delete_media { "1" } else { "0" };
+        let delete_starred_str = bool_str(options.starred_messages == StarredMessages::Delete);
+        let delete_media_str = bool_str(options.media == MediaDeletion::Delete);
         let value = {
             let mut proto = wa::SyncActionValue::default();
             proto.clear_chat_action = buffa::MessageField::some({
@@ -664,7 +756,7 @@ impl<'a> ChatActions<'a> {
                 proto.message_range = message_range.into();
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -688,7 +780,7 @@ impl<'a> ChatActions<'a> {
                 proto.muted = Some(muted);
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -713,7 +805,7 @@ impl<'a> ChatActions<'a> {
                 proto.message_timestamp = message_timestamp;
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         self.client
@@ -762,7 +854,7 @@ impl<'a> ChatActions<'a> {
                 proto.save_on_primary_addressbook = Some(save_on_primary_addressbook);
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid_str = jid.to_string();
@@ -796,7 +888,7 @@ impl<'a> ChatActions<'a> {
             let mut proto = wa::SyncActionValue::default();
             proto.contact_action =
                 buffa::MessageField::some(wa::sync_action_value::ContactAction::default());
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid_str = jid.to_string();
@@ -819,7 +911,7 @@ impl<'a> ChatActions<'a> {
                 proto.message_range = message_range.into();
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -836,7 +928,7 @@ impl<'a> ChatActions<'a> {
                 proto.pinned = Some(pinned);
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -865,7 +957,7 @@ impl<'a> ChatActions<'a> {
                 proto.mute_end_timestamp = mute_end;
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -882,7 +974,7 @@ impl<'a> ChatActions<'a> {
                 proto.locked = Some(locked);
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         let jid = jid.to_string();
@@ -904,7 +996,7 @@ impl<'a> ChatActions<'a> {
                 proto.starred = Some(starred);
                 proto
             });
-            proto.timestamp = Some(wacore::time::now_millis());
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
         self.client
@@ -1133,6 +1225,86 @@ where
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clear_chat_options_preserve_wire_flags_and_ranges() {
+        assert_eq!(
+            ClearChatOptions::default().starred_messages,
+            StarredMessages::Keep
+        );
+        assert_eq!(ClearChatOptions::default().media, MediaDeletion::Keep);
+        for starred in [StarredMessages::Keep, StarredMessages::Delete] {
+            for media in [MediaDeletion::Keep, MediaDeletion::Delete] {
+                for with_range in [false, true] {
+                    let options = ClearChatOptions::default()
+                        .with_starred_messages(starred)
+                        .with_media(media);
+                    let range = with_range.then(|| message_range(1234, Some(1200), []));
+                    let expected_range = range.clone();
+                    let mutation =
+                        capture_app_state_mutation("regular_high", move |client| async move {
+                            client
+                                .chat_actions()
+                                .clear_chat_with_options(&Jid::pn("12025550111"), options, range)
+                                .await
+                        })
+                        .await;
+                    assert_eq!(
+                        mutation.index,
+                        [
+                            "clearChat",
+                            "12025550111@s.whatsapp.net",
+                            if starred == StarredMessages::Delete {
+                                "1"
+                            } else {
+                                "0"
+                            },
+                            if media == MediaDeletion::Delete {
+                                "1"
+                            } else {
+                                "0"
+                            },
+                        ]
+                    );
+                    assert_eq!(mutation.operation, wa::syncd_mutation::SyncdOperation::SET);
+                    assert_eq!(
+                        mutation
+                            .action_value
+                            .as_ref()
+                            .unwrap()
+                            .clear_chat_action
+                            .as_option()
+                            .unwrap()
+                            .message_range
+                            .as_option(),
+                        expected_range.as_ref(),
+                    );
+
+                    // Keep this control until the positional API is removed.
+                    #[allow(deprecated)]
+                    let legacy =
+                        capture_app_state_mutation("regular_high", move |client| async move {
+                            client
+                                .chat_actions()
+                                .clear_chat(
+                                    &Jid::pn("12025550111"),
+                                    starred == StarredMessages::Delete,
+                                    media == MediaDeletion::Delete,
+                                    expected_range,
+                                )
+                                .await
+                        })
+                        .await;
+                    assert_eq!(legacy.index, mutation.index);
+                    assert_eq!(legacy.operation, mutation.operation);
+                    assert_eq!(
+                        legacy.action_value.as_ref().unwrap().clear_chat_action,
+                        mutation.action_value.as_ref().unwrap().clear_chat_action,
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn message_range_preserves_referential_keys_and_iteration_order() {
@@ -1642,6 +1814,31 @@ mod registry_tests {
         }
     }
 
+    #[test]
+    fn a_lock_without_a_locked_value_is_malformed() {
+        for jid in ["12025550111@s.whatsapp.net", "100000012345678@lid"] {
+            for full_sync in [false, true] {
+                let m = Mutation {
+                    index: vec!["lock".into(), jid.into()],
+                    operation: wa::syncd_mutation::SyncdOperation::SET,
+                    action_value: Some({
+                        let mut value = wa::SyncActionValue::default();
+                        value.lock_chat_action = buffa::MessageField::some(
+                            wa::sync_action_value::LockChatAction::default(),
+                        );
+                        value
+                    }),
+                };
+                let (outcome, events) = dispatch_outcome_into_recorder_with(&m, full_sync);
+                assert_eq!(
+                    outcome,
+                    AppStateDispatchOutcome::Malformed("LockChatUpdate")
+                );
+                assert!(events.is_empty());
+            }
+        }
+    }
+
     /// One mutation per kind `dispatch_chat_mutation_outcome` claims, plus a
     /// contact removal, each stamped with `timestamp`.
     fn every_chat_mutation(timestamp: Option<i64>) -> Vec<Mutation> {
@@ -1726,7 +1923,11 @@ mod registry_tests {
             }),
             set(&["lock", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.lock_chat_action = buffa::MessageField::some(sav::LockChatAction::default());
+                proto.lock_chat_action = buffa::MessageField::some({
+                    let mut action = sav::LockChatAction::default();
+                    action.locked = Some(true);
+                    action
+                });
                 proto
             }),
             set(&["userStatusMute", CHAT], {

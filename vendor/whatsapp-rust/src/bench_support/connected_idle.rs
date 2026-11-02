@@ -208,6 +208,7 @@ impl Session {
             active: AtomicUsize::new(0),
             pongs: AtomicUsize::new(0),
             initialization_iqs: AtomicUsize::new(0),
+            delivery_receipts: Mutex::new([false; MESSAGES]),
         });
         let counts = Arc::new(Counts::default());
         let client = ClientBuilder::new()
@@ -252,6 +253,13 @@ impl Session {
     /// Established Signal material and synthetic encryption are fixture setup, not
     /// part of the CodSpeed timed region. The peer is dropped before this returns.
     pub async fn prepare_activity(&self) -> Result<Activity> {
+        // The active IQ does not join passive prekey generation/upload. Fence
+        // it before preparing input, so setup cannot pay a variable fraction
+        // of that work and leave the rest inside the activity measurement.
+        // The post-login parent still waits for our withheld offline marker.
+        tokio::time::timeout(DEADLINE, self.client.bench_startup.wait_before_offline())
+            .await
+            .context("pre-offline startup tasks did not finish")?;
         use wacore::libsignal::protocol::{create_sender_key_distribution_message, group_encrypt};
         super::seed_registry(&self.client, super::PEER_USER, &[0]).await;
         super::seed_registry(&self.client, super::OWN_USER, &[0, 1]).await;
@@ -377,6 +385,10 @@ impl Session {
     /// workers. History enters the production inline-history parser/task (no HTTP).
     /// Finish the server's offline phase and wait for commit/event/receipt work.
     pub async fn receive_activity(&self, activity: Activity) -> Result<()> {
+        ensure!(
+            self.client.bench_startup.pending_before_offline() == 0,
+            "pre-offline startup entered activity measurement"
+        );
         for node in activity.stanzas {
             self.wire.reply(node).await?;
         }
@@ -401,6 +413,12 @@ impl Session {
             self.counts.history.load(Ordering::Relaxed) == 1,
             "history parsing did not dispatch"
         );
+        // Hook publication precedes conditional pending-row cleanup. An empty
+        // outbound scope can therefore be observed before receipts are even
+        // scheduled. Observe every workload ID on the wire before settling it.
+        self.wait_until(|| self.delivery_receipts() == MESSAGES)
+            .await
+            .context("activity receipts did not finish pending-row cleanup")?;
         self.settle().await?;
         Ok(())
     }
@@ -433,10 +451,15 @@ impl Session {
     async fn settle(&self) -> Result<()> {
         self.wait_until(|| self.client.response_waiters_guard().is_empty())
             .await?;
-        self.client
+        let outbound = self
+            .client
             .outbound_flush
             .flush(&*self.client.runtime, DEADLINE)
             .await;
+        ensure!(
+            outbound == crate::flush_scope::DrainOutcome::Completed,
+            "fixture outbound work did not finish: {outbound:?}"
+        );
         self.client.flush_signal_cache_batch_safe().await?;
         self.wait_until(|| self.wire.server_rx.is_empty()).await?;
         tokio::task::yield_now().await;
@@ -516,6 +539,18 @@ impl Session {
         self.wire.initialization_iqs.load(Ordering::Relaxed)
     }
 
+    /// Distinct workload IDs whose delivery receipts reached the transport.
+    /// Publication alone does not prove their durable pending rows were removed.
+    pub fn delivery_receipts(&self) -> usize {
+        self.wire
+            .delivery_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|seen| **seen)
+            .count()
+    }
+
     /// Requested capacity of the drain-only encoding buffer; not total heap or RSS.
     /// `None` means a commit still owns the buffer.
     pub fn drain_encode_capacity(&self) -> Option<usize> {
@@ -537,7 +572,7 @@ impl Session {
 
     pub async fn shutdown(mut self) -> Result<()> {
         let client = Arc::downgrade(&self.client);
-        self.client.shutdown().await;
+        let _ = self.client.shutdown().await;
         let reader_result: Result<()> = match self.reader.take() {
             Some(mut reader) => match tokio::time::timeout(DEADLINE, &mut reader).await {
                 Ok(joined) => joined
@@ -611,9 +646,46 @@ struct Wire {
     active: AtomicUsize,
     pongs: AtomicUsize,
     initialization_iqs: AtomicUsize,
+    delivery_receipts: Mutex<[bool; MESSAGES]>,
 }
 
 impl Wire {
+    fn observe_delivery_receipt(&self, node: &Node) {
+        // Delivery may be individual or aggregated. Ignore history, ACKs and
+        // retry/read receipts; duplicate IDs cannot satisfy a missing delivery.
+        if node.tag != "receipt"
+            || node
+                .attrs()
+                .optional_string("type")
+                .is_some_and(|kind| kind != "inactive")
+        {
+            return;
+        }
+        let mut seen = self
+            .delivery_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut record = |item: &Node| {
+            if let Some(index) = item.attrs().optional_string("id").and_then(|id| {
+                id.strip_prefix("IDLE-")
+                    .and_then(|index| index.parse::<usize>().ok())
+            }) && let Some(slot) = seen.get_mut(index)
+            {
+                *slot = true;
+            }
+        };
+        record(node);
+        if let Some(items) = node
+            .children()
+            .and_then(|children| children.iter().find(|child| child.tag == "list"))
+            .and_then(Node::children)
+        {
+            for item in items.iter().filter(|item| item.tag == "item") {
+                record(item);
+            }
+        }
+    }
+
     fn frame(&self, body: &[u8]) -> Result<(Option<Bytes>, Option<Node>, bool)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match std::mem::replace(&mut *state, State::Closed) {
@@ -745,6 +817,9 @@ impl Transport for Wire {
                 | usize::from(remaining[2]);
             ensure!(remaining.len() >= 3 + length, "truncated fixture frame");
             let (response, node, logged_in) = self.frame(&remaining[3..3 + length])?;
+            if let Some(node) = &node {
+                self.observe_delivery_receipt(node);
+            }
             remaining = &remaining[3 + length..];
             if let Some(response) = response {
                 self.server_tx
@@ -796,5 +871,125 @@ impl Transport for Wire {
 
     async fn disconnect(&self) {
         self.server_tx.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepared_activity_joins_passive_startup_but_preserves_offline_drain() -> Result<()> {
+        #[cfg(feature = "sqlite-storage")]
+        let backends = [BackendFixture::memory(), BackendFixture::sqlite().await?];
+        #[cfg(not(feature = "sqlite-storage"))]
+        let backends = [BackendFixture::memory()];
+        for backend in backends {
+            let session = Session::connect(backend.backend()).await?;
+            let activity = session.prepare_activity().await?;
+            ensure!(session.client.bench_startup.pending_before_offline() == 0);
+            ensure!(session.client.bench_startup.pending() > 0);
+            ensure!(
+                !session
+                    .client
+                    .offline_sync_completed
+                    .load(Ordering::Acquire)
+            );
+            session.receive_activity(activity).await?;
+            ensure!(session.client.bench_startup.pending() == 0);
+            ensure!(session.delivery_receipts() == MESSAGES);
+            session.shutdown().await?;
+            backend.cleanup()?;
+        }
+        Ok(())
+    }
+
+    fn wire() -> Wire {
+        let (server_tx, server_rx) = async_channel::bounded(1);
+        Wire {
+            state: Mutex::new(State::Hello),
+            server_tx,
+            server_rx,
+            active: AtomicUsize::new(0),
+            pongs: AtomicUsize::new(0),
+            initialization_iqs: AtomicUsize::new(0),
+            delivery_receipts: Mutex::new([false; MESSAGES]),
+        }
+    }
+
+    fn count(wire: &Wire) -> usize {
+        wire.delivery_receipts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| **seen)
+            .count()
+    }
+
+    #[test]
+    fn duplicate_receipts_cannot_replace_a_missing_delivery() {
+        let wire = wire();
+        for index in 0..MESSAGES - 1 {
+            let receipt = NodeBuilder::new("receipt")
+                .attr("id", format!("IDLE-{index}"))
+                .build();
+            wire.observe_delivery_receipt(&receipt);
+            wire.observe_delivery_receipt(&receipt);
+        }
+        assert_eq!(count(&wire), MESSAGES - 1);
+        wire.observe_delivery_receipt(
+            &NodeBuilder::new("receipt")
+                .attr("id", format!("IDLE-{}", MESSAGES - 1))
+                .build(),
+        );
+        assert_eq!(count(&wire), MESSAGES);
+    }
+
+    #[test]
+    fn aggregate_receipt_counts_root_and_list_ids_once() {
+        let wire = wire();
+        wire.observe_delivery_receipt(
+            &NodeBuilder::new("receipt")
+                .attr("id", "IDLE-0")
+                .attr("type", "inactive")
+                .children([NodeBuilder::new("list")
+                    .children([
+                        NodeBuilder::new("item").attr("id", "IDLE-1").build(),
+                        NodeBuilder::new("item").attr("id", "IDLE-1").build(),
+                        NodeBuilder::new("item").attr("id", "IDLE-2").build(),
+                    ])
+                    .build()])
+                .build(),
+        );
+        assert_eq!(count(&wire), 3);
+    }
+
+    #[test]
+    fn read_retry_and_ack_do_not_count_as_delivery() {
+        let wire = wire();
+        for kind in ["read", "retry"] {
+            wire.observe_delivery_receipt(
+                &NodeBuilder::new("receipt")
+                    .attr("id", "IDLE-0")
+                    .attr("type", kind)
+                    .children([NodeBuilder::new("list")
+                        .children([NodeBuilder::new("item").attr("id", "IDLE-1").build()])
+                        .build()])
+                    .build(),
+            );
+        }
+        wire.observe_delivery_receipt(&NodeBuilder::new("ack").attr("id", "IDLE-0").build());
+        assert_eq!(count(&wire), 0);
+    }
+
+    #[test]
+    fn unrelated_invalid_and_out_of_range_ids_do_not_count() {
+        let wire = wire();
+        let out_of_range = format!("IDLE-{MESSAGES}");
+        for id in ["HISTORY-0", "IDLE-invalid", out_of_range.as_str(), "IDLE-"] {
+            wire.observe_delivery_receipt(&NodeBuilder::new("receipt").attr("id", id).build());
+        }
+        wire.observe_delivery_receipt(&NodeBuilder::new("receipt").build());
+        assert_eq!(count(&wire), 0);
     }
 }

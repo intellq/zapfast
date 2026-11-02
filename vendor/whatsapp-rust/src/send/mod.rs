@@ -264,7 +264,7 @@ struct SkdmUpdate {
 /// epilogue of `send_message_impl` consumes. Each branch runs as its own
 /// boxed future, so a DM send never pays for the group branch's frame.
 struct SendBranchOutput {
-    node: Node,
+    node: wacore::session_engine::publication::PreparedSignal<Node>,
     /// Generated `MessageContextInfo.message_secret`, persisted after send_node.
     msg_secret: Option<[u8; 32]>,
     /// Group sends: the identity (LID or PN) the secret must be keyed under,
@@ -412,7 +412,7 @@ fn validate_extra_stanza_nodes(nodes: &[Node]) -> Result<(), SendError> {
 impl SendBranchOutput {
     fn stanza_only(node: Node) -> Self {
         Self {
-            node,
+            node: wacore::session_engine::publication::PreparedSignal::new(node),
             msg_secret: None,
             group_sender_identity: None,
             skdm_update: None,
@@ -547,6 +547,11 @@ impl EditOptions {
 pub(crate) struct SendInstant(i64);
 
 impl SendInstant {
+    pub(crate) fn from_runtime(runtime: &std::sync::Arc<dyn wacore::runtime::Runtime>) -> Self {
+        Self(runtime.wall_time_secs())
+    }
+
+    #[cfg(test)]
     pub(crate) fn now() -> Self {
         Self(wacore::time::now_secs())
     }
@@ -1282,15 +1287,20 @@ fn build_nested_biz(privacy_mode_ts: &str, flow_name: &str) -> Node {
 }
 
 fn extract_interactive_message(msg: &wa::Message) -> Option<&wa::message::InteractiveMessage> {
-    // Only checks documentWithCaptionMessage wrapper (for media headers) and direct field.
-    // Does not use unwrap_message() since we need the InteractiveMessage specifically.
-    if let Some(doc) = msg.document_with_caption_message.as_option()
-        && let Some(inner) = doc.message.as_option()
-        && let Some(im) = inner.interactive_message.as_option()
-    {
-        return Some(im);
+    use wacore::proto_helpers::MessageExt;
+    // A wrapper (documentWithCaption for media headers, ephemeral in a
+    // disappearing-messages chat, viewOnce) must not hide the payload: without
+    // the <biz> node the server accepts and acks the message but the phone
+    // renders it as plain text with no buttons.
+    let mut base = msg.get_base_message();
+    loop {
+        let inner = base.get_base_message();
+        if std::ptr::eq(inner, base) {
+            break;
+        }
+        base = inner;
     }
-    msg.interactive_message.as_option()
+    base.interactive_message.as_option()
 }
 
 /// Refuse a caller node that repeats one this send already derives.
@@ -1594,7 +1604,7 @@ impl Client {
         let stanza_type_override = options.stanza_type_override;
         let group_metadata_freshness = options.group_metadata_freshness;
         let device_freshness = options.device_freshness;
-        let sent_at = SendInstant::now();
+        let sent_at = SendInstant::from_runtime(&self.runtime);
         let request_id = match options.message_id {
             Some(id) => id.into_string(),
             None => self.generate_message_id_at(sent_at.unix_secs_u64()),
@@ -1610,7 +1620,23 @@ impl Client {
             let stanza_type = stanza_type_override
                 .map(StanzaType::as_wire)
                 .unwrap_or_else(|| wacore::send::stanza_type_from_message(&message));
-            let (_, meta_node) = infer_stanza_metadata(&message);
+            let (_, mut meta_node) = infer_stanza_metadata(&message);
+            // Newsletter publication adds contenttype to the poll creation meta.
+            // E2E metadata does not carry this newsletter-specific attribute.
+            if let Some(poll) = message
+                .poll_creation_message_v3
+                .as_option()
+                .or_else(|| message.poll_creation_message.as_option())
+                && let Some(meta) = meta_node.as_mut()
+            {
+                let content_type =
+                    if poll.poll_content_type == Some(wa::message::PollContentType::IMAGE) {
+                        "image"
+                    } else {
+                        "text"
+                    };
+                meta.attrs.insert("contenttype", content_type);
+            }
             let mut plaintext_builder = NodeBuilder::new("plaintext");
             if let Some(mt) = wacore::send::media_type_from_message(&message) {
                 plaintext_builder = plaintext_builder.attr("mediatype", mt);
@@ -1707,7 +1733,7 @@ impl Client {
 
         let to = Jid::status_broadcast();
         let request_id = id_override
-            .unwrap_or_else(|| self.generate_message_id_at(wacore::time::now_secs_u64()));
+            .unwrap_or_else(|| self.generate_message_id_at(self.runtime.wall_time_secs_u64()));
 
         // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
         let device_snapshot = self.persistence_manager.get_device_snapshot();
@@ -1915,7 +1941,10 @@ impl Client {
 
         // Gate the stanza on the sender-key ratchet advance being durable
         // (same rule as the DM/group send path); a failure aborts the send.
-        self.persist_signal_state_pre_wire().await?;
+        let pending_stanza =
+            wacore::session_engine::publication::PreparedSignal::new(stanza).begin_commit();
+        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let stanza = pending_stanza.confirm(confirmation).into_payload();
 
         let ack = stanza
             .attrs()
@@ -2598,7 +2627,7 @@ impl Client {
                 crate::retry::HistoryPayloadKind::Bundle
             },
         );
-        let sent_at = SendInstant::now();
+        let sent_at = SendInstant::from_runtime(&self.runtime);
         let request_id = message_id.to_owned();
         let Some((ack_receiver, ack_generation)) = self.try_register_ack_waiter(&request_id) else {
             return Err(GroupDirectSendError::AckAlreadyPending);
@@ -2660,21 +2689,33 @@ impl Client {
     ///
     /// `borrowed_stanza_id` names the outer stanza after another message, so
     /// the pipeline binds no ID-keyed state to it. `None` uses a fresh ID.
-    pub(crate) async fn send_built_message(
+    pub(crate) fn send_built_message(
         &self,
         to: Jid,
         message: wa::Message,
+        edit: EditAttribute,
+        borrowed_stanza_id: Option<String>,
+    ) -> impl Future<Output = Result<SendResult, SendError>> + '_ {
+        // Own the protobuf outside the coroutine. Edit/revoke callers otherwise
+        // retain its inline tree in every enclosing send future.
+        let message = std::sync::Arc::new(message);
+        self.send_shared_built_message(to, message, edit, borrowed_stanza_id)
+    }
+
+    async fn send_shared_built_message(
+        &self,
+        to: Jid,
+        message: std::sync::Arc<wa::Message>,
         edit: EditAttribute,
         borrowed_stanza_id: Option<String>,
     ) -> Result<SendResult, SendError> {
         // Sampled here and lent down, the way `send_message_with_options_inner`
         // does it, so the send still names its message and stamps its instant
         // exactly once.
-        let sent_at = SendInstant::now();
+        let sent_at = SendInstant::from_runtime(&self.runtime);
         let borrowed_message_id = borrowed_stanza_id.is_some();
         let request_id = borrowed_stanza_id
             .unwrap_or_else(|| self.generate_message_id_at(sent_at.unix_secs_u64()));
-        let message = std::sync::Arc::new(message);
         let result_to = to.clone();
         let recipient_fanout = self
             .send_message_impl(
@@ -2731,7 +2772,7 @@ impl Client {
             if !crate::features::group_history_bundle_fits_current_limits(
                 message,
                 limits,
-                wacore::time::now_secs_u64(),
+                self.runtime.wall_time_secs_u64(),
             ) {
                 return Err(SendError::InvalidRequest(
                     "group history expired before publication".into(),
@@ -2743,6 +2784,15 @@ impl Client {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.impl", level = "debug", skip_all, fields(to = %to.observe()), err(Debug)))]
     pub(crate) async fn send_message_impl(
+        &self,
+        to: Jid,
+        message: &wa::Message,
+        options: SendPipelineOptions<'_>,
+    ) -> Result<Option<RecipientFanout>, anyhow::Error> {
+        Box::pin(self.send_message_impl_inner(to, message, options)).await
+    }
+
+    async fn send_message_impl_inner(
         &self,
         to: Jid,
         message: &wa::Message,
@@ -2767,7 +2817,7 @@ impl Client {
         } = options;
         // Callers that already stamped their message hand the instant down; the
         // rest sample here so the pipeline below still has exactly one.
-        let sent_at = sent_at.unwrap_or_else(SendInstant::now);
+        let sent_at = sent_at.unwrap_or_else(|| SendInstant::from_runtime(&self.runtime));
         let send_generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
@@ -2926,7 +2976,9 @@ impl Client {
         // schedule the coalesced write-behind; a send that raised either lease
         // flushes synchronously, and a persistence failure must abort the send
         // rather than transmit an advance we couldn't save.
-        self.persist_signal_state_pre_wire().await?;
+        let pending_stanza = stanza_to_send.begin_commit();
+        let confirmation = Box::pin(self.confirm_signal_state_pre_wire()).await?;
+        let stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
 
         // A borrowed id must not register a phash ack-waiter: the waiter map is
         // keyed by outer stanza id, so it would overwrite the original send's
@@ -3027,10 +3079,15 @@ impl Client {
 
         let send = match send_scope {
             Some((generation, socket)) => {
-                self.send_node_observed_in_scope(stanza_to_send, send_observer, generation, socket)
-                    .await
+                Box::pin(self.send_node_observed_in_scope(
+                    stanza_to_send,
+                    send_observer,
+                    generation,
+                    socket,
+                ))
+                .await
             }
-            None => self.send_node_observed(stanza_to_send, send_observer).await,
+            None => Box::pin(self.send_node_observed(stanza_to_send, send_observer)).await,
         };
         if let Err(e) = send {
             if let Some(msg_id) = ack_message_id {
@@ -3049,28 +3106,28 @@ impl Client {
             if let Some(sender) = sender {
                 let is_bot_chat = tc_issue_target.is_bot();
                 let class = wacore::msg_secret::classify(message, is_bot_chat);
-                self.persist_outbound_msg_secret(
+                Box::pin(self.persist_outbound_msg_secret(
                     &tc_issue_target,
                     &sender,
                     request_id,
                     secret,
                     class,
                     sent_at,
-                )
+                ))
                 .await;
             }
         }
 
         if let Some(update) = skdm_update {
-            self.update_sender_key_devices(
+            Box::pin(self.update_sender_key_devices(
                 &update.to_str,
                 &update.devices,
                 update.topology_generation,
                 Some(&update.group_info),
-            )
+            ))
             .await;
             for user in &update.stale_users {
-                self.invalidate_device_cache(user).await;
+                Box::pin(self.invalidate_device_cache(user)).await;
             }
         }
         // Warm marking is visible; a waiting cold send may now re-resolve.
@@ -3545,7 +3602,7 @@ impl Client {
             }
         };
         Ok(SendBranchOutput {
-            node,
+            node: wacore::session_engine::publication::PreparedSignal::new(node),
             msg_secret: outbound_msg_secret,
             group_sender_identity: outbound_group_sender_identity,
             skdm_update,
@@ -3742,7 +3799,7 @@ impl Client {
             (prepared, dm_devices)
         };
         Ok(SendBranchOutput {
-            node: prepared.node,
+            node: wacore::session_engine::publication::PreparedSignal::new(prepared.node),
             msg_secret: prepared.message_secret,
             group_sender_identity: None,
             skdm_update: None,
@@ -3930,7 +3987,7 @@ impl Client {
             .addressed
             .saturating_sub(prepared.unreached_devices.len());
         Ok(SendBranchOutput {
-            node: prepared.node,
+            node: wacore::session_engine::publication::PreparedSignal::new(prepared.node),
             msg_secret: prepared.message_secret,
             group_sender_identity: Some(sender_identity),
             skdm_update: None,
@@ -4117,8 +4174,22 @@ mod tests {
 
     use super::*;
     use crate::test_utils::wait_for_lock_waiter;
+    use std::mem::size_of_val;
     use std::str::FromStr;
     use wacore::proto_helpers::MessageBuilderExt;
+
+    #[tokio::test]
+    async fn boxed_send_future_layout_is_bounded() {
+        let client = crate::test_utils::create_test_client().await;
+        let message = wa::Message::default();
+        let future = client.send_message_impl_inner(
+            "559900000001@s.whatsapp.net".parse().unwrap(),
+            &message,
+            SendPipelineOptions::default(),
+        );
+        let size = size_of_val(&future);
+        assert!(size <= 2048, "boxed send phase grew to {size} B");
+    }
 
     #[test]
     fn group_history_device_coverage_rejects_omitted_users_and_own_account() {
@@ -4362,7 +4433,7 @@ mod tests {
         // the cooldown, not a query still running.
         tokio::task::yield_now().await;
         assert_eq!(client.pending_group_device_resync.len(), 1);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert_eq!(client.pending_group_device_resync.len(), 0);
     }
 
@@ -5369,7 +5440,21 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
         use wacore::types::jid::cmp_for_lock_order;
 
-        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        // Startup can publish persisted mappings after a send and invalidate
+        // its memo. Keep that publication separate from the warm-send checks.
+        let (mut backend, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        backend.backend = crate::test_utils::create_test_backend().await;
+        let (release_startup, parked) = async_channel::bounded(1);
+        let (entered, startup_read) = async_channel::bounded(1);
+        backend.gate_method = "get_all_lid_mappings";
+        backend.gate = Some(parked);
+        backend.entered = Some(entered);
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), startup_read.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let own = Jid::from_str("5511000000001@s.whatsapp.net").unwrap();
         client
             .persistence_manager
@@ -5495,6 +5580,38 @@ mod tests {
                 .all(|address| address.user.as_str() == new_lid),
             "the fresh entry addresses the new LID: {:?}",
             addressing.encryption()
+        );
+
+        // A delayed startup read sees the mappings persisted above. Even when
+        // their values match the cache, publication invalidates this topology.
+        let before_startup = client.device_topology.current();
+        release_startup.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while client.device_topology.current() == before_startup {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup publishes its mapping snapshot");
+        let after_startup = resolve().await;
+        assert!(
+            !Arc::ptr_eq(&third, &after_startup),
+            "startup publication must invalidate the previous memo"
+        );
+        assert!(after_startup.signal_addressing().is_none());
+        client
+            .send_message(peer.clone(), wa::Message::text("after startup"))
+            .await
+            .expect("DM after startup publication");
+        let fourth = resolve().await;
+        assert!(Arc::ptr_eq(&after_startup, &fourth));
+        assert!(
+            fourth
+                .signal_addressing()
+                .expect("the next send warms the new entry")
+                .encryption()
+                .iter()
+                .all(|address| address.user.as_str() == new_lid)
         );
     }
 
@@ -8004,6 +8121,72 @@ mod tests {
             let biz = infer_biz_node(&msg, FIXED_NOW)
                 .expect("doc-with-caption wrapper should propagate the inner native_flow");
             assert_nested_biz(&biz, "mixed", "doc-with-caption/quick_reply");
+        }
+
+        /// An interactive message inside a view-once or ephemeral wrapper still
+        /// gets its <biz> node; losing it drops the buttons on the phone while
+        /// the server still acks the send.
+        #[test]
+        fn wrapped_interactive_messages_keep_their_biz_node() {
+            fn future_proof(
+                inner: wa::Message,
+            ) -> buffa::MessageField<wa::message::FutureProofMessage> {
+                let mut proto = wa::message::FutureProofMessage::default();
+                proto.message = buffa::MessageField::some(inner);
+                buffa::MessageField::some(proto)
+            }
+
+            let inner = || msg_with_native_flow_button("quick_reply");
+
+            let mut view_once_v2 = wa::Message::default();
+            view_once_v2.view_once_message_v2 = future_proof(inner());
+            let mut view_once = wa::Message::default();
+            view_once.view_once_message = future_proof(inner());
+            let mut ephemeral = wa::Message::default();
+            ephemeral.ephemeral_message = future_proof(inner());
+
+            for (label, msg) in [
+                ("view_once_message_v2", view_once_v2),
+                ("view_once_message", view_once),
+                ("ephemeral_message", ephemeral),
+            ] {
+                let biz = infer_biz_node(&msg, FIXED_NOW)
+                    .unwrap_or_else(|| panic!("{label} wrapper should keep the biz node"));
+                assert_nested_biz(&biz, "mixed", label);
+            }
+        }
+
+        /// `get_base_message` unwraps in one fixed order, so a wrapper nested the
+        /// other way round needs another pass to reach the payload.
+        #[test]
+        fn wrappers_nested_in_either_order_keep_their_biz_node() {
+            fn future_proof(
+                inner: wa::Message,
+            ) -> buffa::MessageField<wa::message::FutureProofMessage> {
+                let mut proto = wa::message::FutureProofMessage::default();
+                proto.message = buffa::MessageField::some(inner);
+                buffa::MessageField::some(proto)
+            }
+
+            let mut ephemeral = wa::Message::default();
+            ephemeral.ephemeral_message = future_proof(msg_with_native_flow_button("quick_reply"));
+            let mut view_once_around_ephemeral = wa::Message::default();
+            view_once_around_ephemeral.view_once_message_v2 = future_proof(ephemeral);
+
+            let mut view_once = wa::Message::default();
+            view_once.view_once_message_v2 =
+                future_proof(msg_with_native_flow_button("quick_reply"));
+            let mut ephemeral_around_view_once = wa::Message::default();
+            ephemeral_around_view_once.ephemeral_message = future_proof(view_once);
+
+            for (label, msg) in [
+                ("view_once_v2 around ephemeral", view_once_around_ephemeral),
+                ("ephemeral around view_once_v2", ephemeral_around_view_once),
+            ] {
+                let biz = infer_biz_node(&msg, FIXED_NOW)
+                    .unwrap_or_else(|| panic!("{label} should keep the biz node"));
+                assert_nested_biz(&biz, "mixed", label);
+            }
         }
 
         // -- build_extra_stanza_nodes assembly tests --
@@ -11057,7 +11240,7 @@ mod clock_budget_tests {
             reads.monotonic
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     /// One send, one instant: the message id, the biz node, the privacy-token
@@ -11093,7 +11276,7 @@ mod clock_budget_tests {
             "the send persisted an outbound secret under the measured instant"
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     /// The wire timestamp is the one thing the budget must never buy: the
@@ -11134,6 +11317,6 @@ mod clock_budget_tests {
             "wire timestamp {stamped} outside [{before}, {after}]"
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 }

@@ -122,7 +122,7 @@ impl Client {
             &self.cache_config.msg_secret_retention,
             class,
             message_ts,
-            wacore::time::now_secs(),
+            self.runtime.wall_time_secs(),
         );
         Some(wacore::store::traits::MsgSecretEntry::new(
             chat,
@@ -864,8 +864,7 @@ impl Client {
             info,
             false,
             None,
-            self.inbound_durability_hook()
-                .is_some()
+            self.inbound_journal_enabled()
                 .then_some((Some(index), plaintext)),
             (
                 Some(raw_pending::DeliveryOrigin {

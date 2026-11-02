@@ -55,7 +55,10 @@ pub use business::{
     ProductVideo, SalePrice, VariantProperty,
 };
 
-pub use chat_actions::{AppStateError, ChatActions, SyncActionMessageRange, message_range};
+pub use chat_actions::{
+    AppStateError, ChatActions, ClearChatOptions, MediaDeletion, StarredMessages,
+    SyncActionMessageRange, message_range,
+};
 
 pub use community::{
     Community, CommunityConfigurationStep, CommunityError, CommunitySubgroup,
@@ -122,7 +125,9 @@ pub use polls::{CreatedPoll, PollError, PollOptionResult, PollRef, PollVoteCiphe
 
 pub use presence::{Presence, PresenceError, PresencePolicy, PresenceStatus};
 
-pub use profile::{Profile, ProfileError, PushNameOutcome, SetProfilePictureResponse};
+pub use profile::{
+    Profile, ProfileError, PushNameOutcome, SetProfilePictureResponse, TextStatusExpiry,
+};
 
 pub use quick_replies::QuickReplies;
 

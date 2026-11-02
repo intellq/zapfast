@@ -68,13 +68,8 @@ fn hook_impl_is_object_safe_and_constructible() {
 struct AdmitAll;
 
 impl whatsapp_rust::RetryAdmission for AdmitAll {
-    fn admit(
-        &self,
-        _chat: &whatsapp_rust::Jid,
-        _requester: &whatsapp_rust::Jid,
-        _retry_count: u8,
-    ) -> bool {
-        true
+    fn decide(&self, _: &whatsapp_rust::RetryContext<'_>) -> whatsapp_rust::RetryDecision {
+        whatsapp_rust::RetryDecision::Accept
     }
 }
 
@@ -90,4 +85,21 @@ fn bytes_and_chrono_reexports_are_usable() {
     assert_eq!(b.len(), 5);
     let _ts: whatsapp_rust::chrono::DateTime<whatsapp_rust::chrono::Utc> =
         whatsapp_rust::wacore::time::now_utc();
+}
+
+struct AdmitAllDecryptFailures;
+
+impl whatsapp_rust::DecryptFailureAdmission for AdmitAllDecryptFailures {
+    fn decide(
+        &self,
+        _: &whatsapp_rust::DecryptFailureContext<'_>,
+    ) -> whatsapp_rust::DecryptFailureDecision {
+        whatsapp_rust::DecryptFailureDecision::RequestRetry
+    }
+}
+
+#[test]
+fn decrypt_failure_admission_is_object_safe_and_constructible() {
+    let policy: Box<dyn whatsapp_rust::DecryptFailureAdmission> = Box::new(AdmitAllDecryptFailures);
+    let _ = &policy;
 }

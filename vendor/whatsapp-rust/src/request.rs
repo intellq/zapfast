@@ -1,3 +1,5 @@
+use wacore::session_engine::exchange::{AwaitingExchange, RegisteredExchange};
+
 use crate::client::Client;
 use crate::client::ClientError;
 use crate::client::{ResponseWaiter, StreamSink, StreamedResponse};
@@ -30,8 +32,7 @@ const IQ_TAG: &str = "iq";
 type IqSendFuture<'a> =
     std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type IqSendFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + 'a>>;
+type IqSendFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + 'a>>;
 
 /// Runs once the request is on the wire and before the response is awaited.
 ///
@@ -92,6 +93,13 @@ enum PreparedIq {
     /// Boxed to keep the enum small (`InfoQuery` is ~200 bytes vs the
     /// fast-path `Vec`'s 24) — one alloc per fallback IQ, control-plane only.
     Query(Box<InfoQuery<'static>>),
+}
+
+#[derive(Clone, Copy)]
+enum IqResponsePolicy {
+    Raw,
+    LegacySpec,
+    ContextualSpec,
 }
 
 /// A rejection stanza kept for the caller, wrapping the node the receive path decoded.
@@ -266,7 +274,7 @@ impl Client {
     /// pass it to [`crate::SendOptions::with_message_id`]. An edit or revoke
     /// retains its target's content ID and uses a separate [`crate::StanzaId`].
     pub fn generate_message_id(&self) -> crate::MessageId {
-        crate::MessageId::try_from(self.generate_message_id_at(wacore::time::now_secs_u64()))
+        crate::MessageId::try_from(self.generate_message_id_at(self.runtime.wall_time_secs_u64()))
             .expect("generated message IDs are nonempty")
     }
 
@@ -340,7 +348,7 @@ impl Client {
         &self,
         query: InfoQuery<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
-        self.send_iq_inner(query, true).await
+        self.send_iq_inner(query, IqResponsePolicy::Raw).await
     }
 
     // Typed execution defers only the outcome counter until its parser finishes;
@@ -366,7 +374,7 @@ impl Client {
     async fn send_iq_inner(
         &self,
         query: InfoQuery<'_>,
-        record_outcome: bool,
+        policy: IqResponsePolicy,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.iq", module_path!());
@@ -385,7 +393,7 @@ impl Client {
             iq_timeout,
             Box::pin(async { self.send_node(node).await }),
             None,
-            record_outcome,
+            policy,
         )
         .await
     }
@@ -438,7 +446,7 @@ impl Client {
             timeout.unwrap_or(DEFAULT_IQ_TIMEOUT),
             Box::pin(async { self.send_node(node).await }),
             on_sent,
-            true,
+            IqResponsePolicy::Raw,
         )
         .await
     }
@@ -470,19 +478,55 @@ impl Client {
         // Only the three spec calls live in this generic body; the send/wait
         // machinery sits behind the non-generic `execute_prepared` so it isn't
         // re-stamped for every IqSpec instantiation (~55 of them).
-        let req_id = self.generate_request_id();
+        let mut req_id = self.generate_request_id();
         let mut buf = Vec::new();
-        let prepared = match spec.encode_iq_direct(&req_id, &mut buf) {
+        let mut prepared = match spec.encode_iq_direct(&req_id, &mut buf) {
             Ok(true) => PreparedIq::Encoded(buf),
             Ok(false) => PreparedIq::Query(Box::new(spec.build_iq())),
             Err(e) => return Err(IqError::EncodeError(e)),
         };
 
+        let request = if spec.uses_contextual_response() {
+            Some(match &mut prepared {
+                PreparedIq::Query(iq) => {
+                    req_id = iq.id.get_or_insert(req_id).clone();
+                    self.get_request_utils()
+                        .build_iq_node((**iq).clone(), Some(req_id.clone()))
+                }
+                PreparedIq::Encoded(bytes) => {
+                    let node = wacore_binary::marshal::unmarshal_packed_ref(bytes)
+                        .map_err(|e| IqError::EncodeError(e.into()))?;
+                    if node.tag.as_ref() != IQ_TAG
+                        || node.get_attr(IQ_ID_ATTR).map(|v| v.as_str()).as_deref()
+                            != Some(req_id.as_str())
+                    {
+                        return Err(IqError::EncodeError(anyhow::anyhow!(
+                            "direct IQ encoder did not preserve the request ID"
+                        )));
+                    }
+                    node.to_owned()
+                }
+            })
+        } else {
+            None
+        };
+
+        let policy = if spec.handles_iq_errors() {
+            IqResponsePolicy::ContextualSpec
+        } else {
+            IqResponsePolicy::LegacySpec
+        };
         let result = self
-            .execute_prepared(req_id, prepared)
+            .execute_prepared(req_id, prepared, policy)
             .await
             .and_then(|response| {
-                spec.parse_response(response.get()).map_err(|error| {
+                let parsed = match &request {
+                    Some(request) => {
+                        spec.parse_response_with_context(response.get(), &request.as_node_ref())
+                    }
+                    None => spec.parse_response(response.get()),
+                };
+                parsed.map_err(|error| {
                     // A spec can report a typed rejection embedded in a result IQ.
                     // Attach its original response without changing ordinary parse errors.
                     match error.downcast_ref::<wacore::request::IqError>() {
@@ -521,6 +565,11 @@ impl Client {
         S: IqStreamSpec + Send + 'static,
         S::Response: Send + 'static,
     {
+        if spec.uses_contextual_response() || spec.handles_iq_errors() {
+            return Err(IqError::EncodeError(anyhow::anyhow!(
+                "contextual IQ contracts require execute, not execute_streaming"
+            )));
+        }
         let req_id = self.generate_request_id();
         let mut buf = Vec::new();
         let prepared = match spec.encode_iq_direct(&req_id, &mut buf) {
@@ -594,6 +643,7 @@ impl Client {
         &self,
         req_id: String,
         prepared: PreparedIq,
+        policy: IqResponsePolicy,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             // Direct-encode fast path: skip the Node tree for hot IQ specs
@@ -605,7 +655,7 @@ impl Client {
                     DEFAULT_IQ_TIMEOUT,
                     Box::pin(async { self.send_raw_bytes(buf).await }),
                     None,
-                    false,
+                    policy,
                 )
                 .await
             }
@@ -616,7 +666,7 @@ impl Client {
                 if iq.id.is_none() {
                     iq.id = Some(req_id);
                 }
-                self.send_iq_inner(iq, false).await
+                self.send_iq_inner(iq, policy).await
             }
         }
     }
@@ -635,7 +685,7 @@ impl Client {
         timeout: Duration,
         send_fn: IqSendFuture<'_>,
         on_sent: Option<IqOnSent<'_>>,
-        record_outcome: bool,
+        policy: IqResponsePolicy,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         let (tx, rx) = futures::channel::oneshot::channel();
         let result = self
@@ -649,6 +699,16 @@ impl Client {
             )
             .await
             .and_then(|response_node| {
+                // Contracts see protocol alternatives before generic envelope
+                // conversion. Transport termination retains its existing owner.
+                if matches!(policy, IqResponsePolicy::ContextualSpec)
+                    && !matches!(
+                        response_node.get().tag.as_ref(),
+                        "stream:error" | "xmlstreamend"
+                    )
+                {
+                    return Ok(response_node);
+                }
                 match self
                     .get_request_utils()
                     .parse_iq_response(response_node.get())
@@ -657,7 +717,7 @@ impl Client {
                     Err(e) => Err(IqError::from_response(e, &response_node)),
                 }
             });
-        if record_outcome {
+        if matches!(policy, IqResponsePolicy::Raw) {
             record_iq_outcome(&result);
         }
         result
@@ -691,12 +751,16 @@ impl Client {
         // write left every IQ, the keepalive ping among them, waiting forever,
         // and the keepalive's dead-socket watchdog with it. Dropping the
         // exchange mid-send is safe: the waiter guard deregisters on drop.
-        let exchange = async {
-            let _waiter_guard = self
+        // The timeout owns two states for its input while pinning it. Keep the
+        // registration and response wait in one small allocation instead of
+        // embedding both copies in every IQ caller's coroutine.
+        let exchange = Box::pin(async move {
+            let exchange = self
                 .register_and_send(req_id, send_fn, on_sent, waiter)
                 .await?;
-            rx.await.map_err(|_| IqError::InternalChannelClosed)
-        };
+            let response = rx.await.map_err(|_| IqError::InternalChannelClosed)?;
+            Ok(exchange.response(response).into_response())
+        });
 
         futures::select! {
             result = rt_timeout(&*self.runtime, timeout, exchange).fuse() => {
@@ -706,16 +770,16 @@ impl Client {
         }
     }
 
-    /// Register `waiter` under `req_id`, send the request, and hand back the
-    /// guard that removes the registration when the caller is done waiting.
+    /// Register `waiter`, send the request and return the response-awaiting
+    /// exchange whose guard removes the registration when waiting ends.
     async fn register_and_send(
         &self,
         req_id: String,
         send_fn: IqSendFuture<'_>,
         on_sent: Option<IqOnSent<'_>>,
         waiter: ResponseWaiter,
-    ) -> Result<ResponseWaiterGuard, IqError> {
-        if !self.is_running.load(Ordering::Relaxed) {
+    ) -> Result<AwaitingExchange<ResponseWaiterGuard>, IqError> {
+        if !self.driver_running(Ordering::Relaxed) {
             return Err(IqError::NotConnected);
         }
 
@@ -734,10 +798,14 @@ impl Client {
         // being dropped mid-await (cancellation), which the explicit paths
         // can't catch. So the send-fail / timeout / shutdown arms never remove
         // the waiter by hand; the guard does it on drop.
-        let waiter_guard =
-            ResponseWaiterGuard::new(self.response_waiters.clone(), req_id, cleanup_generation);
+        let exchange = RegisteredExchange::new(ResponseWaiterGuard::new(
+            self.response_waiters.clone(),
+            req_id,
+            cleanup_generation,
+        ))
+        .begin_send();
 
-        if !self.is_running.load(Ordering::Acquire) {
+        if !self.driver_running(Ordering::Acquire) {
             return Err(IqError::NotConnected);
         }
 
@@ -757,9 +825,13 @@ impl Client {
             on_sent();
         }
 
-        Ok(waiter_guard)
+        Ok(exchange.sent())
     }
 }
+
+#[cfg(test)]
+#[path = "request_context_tests.rs"]
+mod context_tests;
 
 /// Run `spec` over a stream positioned inside the `<iq type="result">` root
 /// and close the stream out: the trailer is what says every inflated byte was
@@ -822,7 +894,7 @@ mod tests {
     #[tokio::test]
     async fn send_iq_node_rejects_duplicate_in_flight_id() {
         let client = crate::test_utils::create_test_client_with_name("duplicate_iq_id").await;
-        client.is_running.store(true, Ordering::Release);
+        client.set_driver_running_for_test(true, Ordering::Release);
         let request_id = "duplicate-request";
         let (tx, _rx) = futures::channel::oneshot::channel();
         client
@@ -842,7 +914,7 @@ mod tests {
         assert!(client.response_waiters_guard().contains_key(request_id));
 
         client.response_waiters_guard().remove(request_id);
-        client.is_running.store(false, Ordering::Release);
+        client.set_driver_running_for_test(false, Ordering::Release);
     }
 
     #[test]

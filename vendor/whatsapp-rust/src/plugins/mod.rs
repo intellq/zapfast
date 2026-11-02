@@ -1,6 +1,10 @@
 //! Build-time client plugins and their capability-scoped host.
 
 mod events;
+mod iq_reply;
+
+use iq_reply::PluginIqInterceptorAdapter;
+pub use iq_reply::{PluginIqInterceptor, PluginIqReply};
 
 pub use events::{
     PluginEventEndpointConfig, PluginEventEndpointStats, PluginEventEnvelope, PluginEventOverflow,
@@ -32,7 +36,9 @@ use wacore_binary::Jid;
 use waproto::whatsapp::Message;
 
 use crate::Client;
-use crate::client::interceptor::{Interception, InterceptorHandle, StanzaInterceptor};
+use crate::client::interceptor::{
+    Interception, InterceptionScope, InterceptorHandle, StanzaInterceptor,
+};
 use crate::client::{
     ClientLifecycle, ConnectionScope, ConnectionScopeState, DecryptedPayloadLease,
     EncDecryptFailedLease, RawNodeLease, SentFrameLease,
@@ -47,6 +53,8 @@ const CAP_MESSAGING: u64 = 1 << 2;
 const CAP_IQ: u64 = 1 << 3;
 const CAP_PLUGIN_EVENTS: u64 = 1 << 4;
 const CAP_STANZA_INTERCEPTION: u64 = 1 << 5;
+const CAP_CLIENT_INFO: u64 = 1 << 6;
+const CAP_IQ_REPLY: u64 = 1 << 7;
 const DEFAULT_PLUGIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PLUGIN_CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_PLUGIN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,6 +69,10 @@ pub enum PluginCapability {
     Iq,
     PluginEvents,
     StanzaInterception,
+    ClientInfo,
+    /// Reply once to a claimed, authenticated inbound IQ request. Requires
+    /// `StanzaInterception` to register its handler.
+    IqReply,
 }
 
 impl PluginCapability {
@@ -72,6 +84,8 @@ impl PluginCapability {
             Self::Iq => "iq.execute",
             Self::PluginEvents => "events.plugin.publish",
             Self::StanzaInterception => "stanza.intercept",
+            Self::ClientInfo => "client.info.read",
+            Self::IqReply => "iq.reply",
         }
     }
 
@@ -83,6 +97,8 @@ impl PluginCapability {
             Self::Iq => CAP_IQ,
             Self::PluginEvents => CAP_PLUGIN_EVENTS,
             Self::StanzaInterception => CAP_STANZA_INTERCEPTION,
+            Self::ClientInfo => CAP_CLIENT_INFO,
+            Self::IqReply => CAP_IQ_REPLY,
         }
     }
 }
@@ -278,6 +294,12 @@ pub enum PluginPlanError {
         plugin_id: String,
         dependency: String,
     },
+    #[error("plugin `{plugin_id}` capability {capability:?} requires {required:?}")]
+    MissingCapabilityDependency {
+        plugin_id: String,
+        capability: PluginCapability,
+        required: PluginCapability,
+    },
     #[error("plugin dependency cycle involves: {plugins:?}")]
     DependencyCycle { plugins: Vec<String> },
 }
@@ -312,6 +334,28 @@ pub enum PluginIqError {
     Resource(#[from] PluginResourceError),
     #[error("{0}")]
     Iq(#[from] IqError),
+}
+
+/// Failure to admit or send one inbound IQ reply.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PluginIqReplyError {
+    #[error("{0}")]
+    Resource(#[from] PluginResourceError),
+    #[error("the IQ reply capability was not requested")]
+    CapabilityRequired,
+    #[error("the interceptor did not claim this IQ")]
+    NotClaimed,
+    #[error("this IQ reply grant has already been used")]
+    AlreadyUsed,
+    #[error("the IQ's connection has retired")]
+    ConnectionRetired,
+    #[error("IQ error codes must be between 400 and 599")]
+    InvalidErrorCode,
+    #[error("IQ error text must not be empty")]
+    InvalidErrorText,
+    #[error("{0}")]
+    Send(#[from] crate::client::ClientError),
 }
 
 /// Lifecycle state of one installed plugin.
@@ -1327,22 +1371,84 @@ impl PluginCoreEvents {
 ///
 /// # What a claim skips
 ///
-/// Interception runs before the built-in pipeline, so a claimed stanza is one
-/// the client did no work on at all — no decryption, no session mutation, no
-/// prekey consumed. Signal state is untouched rather than half-advanced, which
-/// is what makes claiming safe to reason about; but it also means claiming a
-/// `<message>` leaves it undecrypted forever, since the ack that follows tells
-/// the server not to redeliver. A plugin that claims stanzas carrying Signal
-/// state takes over that responsibility whole. Match narrowly.
+/// A claim skips the built-in handler. Claiming a Signal message transfers
+/// decryption, session state and receipt handling to the plugin. Direct/group
+/// messages and IQ claims receive no generic ACK; other classes follow the rules in
+/// [`crate::client::interceptor`]. Claims do not establish server redelivery
+/// policy. Match narrowly.
 #[derive(Clone)]
 pub struct PluginStanzaInterception {
     client: Weak<Client>,
     resources: Arc<PluginResources>,
     plugin_id: Arc<str>,
     diagnostics: Arc<PluginDiagnostics>,
+    iq_reply_allowed: bool,
 }
 
 impl PluginStanzaInterception {
+    /// Register a narrowly matched inbound IQ handler with a one-use reply grant.
+    ///
+    /// Both `StanzaInterception` and `IqReply` must be declared. Only authenticated
+    /// `get`/`set` requests with nonempty `id` and valid `from` are offered here.
+    /// Pings, connection-critical stanzas and correlated responses remain owned
+    /// by the core. Returning `Handled` authorizes the grant; returning `Pass`
+    /// or panicking permanently rejects it. The callback runs inline and must
+    /// return promptly. Move the grant into a bounded worker for async work.
+    ///
+    /// A grant fixes the destination, ID and connection. It can send one result
+    /// with extension-defined children, or an error with a code/text pair. It
+    /// cannot initiate IQs, alter the envelope, access storage or send receipts.
+    /// `xmlns` must be present and the request must contain exactly one child;
+    /// pairing namespace `md` and ping payloads are excluded.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use whatsapp_rust::client::interceptor::Interception;
+    /// use whatsapp_rust::plugins::{PluginContext, PluginInterceptorRegistration, PluginIqReply};
+    /// use wacore_binary::node::OwnedNodeRef;
+    ///
+    /// // The plugin manifest declares StanzaInterception, IqReply and Tasks.
+    /// fn install(context: PluginContext) -> anyhow::Result<PluginInterceptorRegistration> {
+    ///     let (sender, receiver) = async_channel::bounded::<PluginIqReply>(8);
+    ///     context.tasks().ok_or_else(|| anyhow::anyhow!("Tasks required"))?
+    ///         .spawn(async move {
+    ///             // One worker. Host shutdown aborts it and drops queued grants.
+    ///             while let Ok(reply) = receiver.recv().await {
+    ///                 if let Err(error) = reply.result(Vec::new()).await {
+    ///                     log::debug!("extension reply incomplete: {error}");
+    ///                 }
+    ///             }
+    ///         })?;
+    ///     let registration = context.stanza_interception()
+    ///         .ok_or_else(|| anyhow::anyhow!("StanzaInterception required"))?
+    ///         .register_iq(Arc::new(move |node: &OwnedNodeRef, reply: PluginIqReply| {
+    ///             if node.get().get_attr("xmlns")
+    ///                 .is_some_and(|namespace| namespace.as_str() == "test:extension")
+    ///                 && sender.try_send(reply).is_ok()
+    ///             {
+    ///                 Interception::Handled
+    ///             } else {
+    ///                 // Full/closed queues decline ownership without blocking.
+    ///                 Interception::Pass
+    ///             }
+    ///         }))?;
+    ///     Ok(registration) // Retain this in the plugin's API.
+    /// }
+    /// ```
+    pub fn register_iq(
+        &self,
+        interceptor: Arc<dyn PluginIqInterceptor>,
+    ) -> Result<PluginInterceptorRegistration, PluginIqReplyError> {
+        if !self.iq_reply_allowed {
+            return Err(PluginIqReplyError::CapabilityRequired);
+        }
+        Ok(self.register(Arc::new(PluginIqInterceptorAdapter {
+            client: self.client.clone(),
+            resources: Arc::clone(&self.resources),
+            inner: interceptor,
+        }))?)
+    }
+
     /// Register `interceptor` for the life of the returned token.
     ///
     /// Dropping the token removes it, and host shutdown invalidates a token a
@@ -1386,6 +1492,21 @@ struct GuardedStanzaInterceptor {
 impl StanzaInterceptor for GuardedStanzaInterceptor {
     fn intercept(&self, node: &OwnedNodeRef) -> Interception {
         match std::panic::catch_unwind(AssertUnwindSafe(|| self.inner.intercept(node))) {
+            Ok(interception) => interception,
+            Err(_) => {
+                self.diagnostics
+                    .stanza_interception_panics
+                    .fetch_add(1, Ordering::Relaxed);
+                log::warn!("Plugin `{}` stanza interceptor panicked", self.plugin_id);
+                Interception::Pass
+            }
+        }
+    }
+
+    fn intercept_scoped(&self, node: &OwnedNodeRef, scope: &InterceptionScope) -> Interception {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.inner.intercept_scoped(node, scope)
+        })) {
             Ok(interception) => interception,
             Err(_) => {
                 self.diagnostics
@@ -1523,8 +1644,40 @@ impl PluginIq {
     }
 }
 
+/// Read-only access to the profile and app version used to build `ClientPayload`.
+/// Reads the existing device snapshot; no plugin-specific cache is maintained.
+#[derive(Clone)]
+pub struct PluginClientInfo {
+    client: Weak<Client>,
+}
+
+impl PluginClientInfo {
+    /// Return both values from one coherent device snapshot.
+    /// Remains readable during shutdown so tasks can finish buffered work.
+    /// Profile changes apply to the next handshake. This is configuration,
+    /// not proof that a server has accepted a connection with these values.
+    pub fn identity(
+        &self,
+    ) -> Result<(wacore::client_profile::ClientProfile, (u32, u32, u32)), PluginResourceError> {
+        let client = self
+            .client
+            .upgrade()
+            .ok_or(PluginResourceError::ClientUnavailable)?;
+        let device = client.persistence_manager.get_device_snapshot();
+        Ok((
+            device.client_profile.clone(),
+            (
+                device.app_version_primary,
+                device.app_version_secondary,
+                device.app_version_tertiary,
+            ),
+        ))
+    }
+}
+
 /// Capabilities and already-installed dependencies visible during installation.
 pub struct PluginContext {
+    client_info: Option<PluginClientInfo>,
     plugin_id: String,
     dependencies: HashMap<TypeId, WeakErasedApi>,
     core_events: Option<PluginCoreEvents>,
@@ -1536,6 +1689,10 @@ pub struct PluginContext {
 }
 
 impl PluginContext {
+    pub fn client_info(&self) -> Option<&PluginClientInfo> {
+        self.client_info.as_ref()
+    }
+
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
@@ -2111,6 +2268,17 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginPlanError> {
             version: manifest.version.clone(),
         });
     }
+    if manifest.capabilities.contains(PluginCapability::IqReply)
+        && !manifest
+            .capabilities
+            .contains(PluginCapability::StanzaInterception)
+    {
+        return Err(PluginPlanError::MissingCapabilityDependency {
+            plugin_id: manifest.id.clone(),
+            capability: PluginCapability::IqReply,
+            required: PluginCapability::StanzaInterception,
+        });
+    }
     Ok(())
 }
 
@@ -2433,6 +2601,11 @@ impl PluginHost {
         let capabilities = manifest.capabilities;
         let plugin_id: Arc<str> = Arc::from(manifest.id.as_str());
         PluginContext {
+            client_info: capabilities
+                .contains(PluginCapability::ClientInfo)
+                .then(|| PluginClientInfo {
+                    client: client.clone(),
+                }),
             plugin_id: manifest.id.clone(),
             dependencies: apis.dependency_view(&planned.dependency_markers),
             core_events: capabilities
@@ -2470,6 +2643,7 @@ impl PluginHost {
                     resources: Arc::clone(&resources),
                     plugin_id,
                     diagnostics: Arc::clone(&diagnostics),
+                    iq_reply_allowed: capabilities.contains(PluginCapability::IqReply),
                 }),
             plugin_events: self
                 .event_router
@@ -3178,6 +3352,86 @@ mod tests {
             .with_http_client(MockHttpClient)
     }
 
+    struct ClientInfoPlugin(bool);
+
+    impl ClientPlugin for ClientInfoPlugin {
+        type Api = Option<PluginClientInfo>;
+
+        fn manifest(&self) -> PluginManifest {
+            let manifest = PluginManifest::new("test.client-info", "0.1.0");
+            if self.0 {
+                manifest.with_capability(PluginCapability::ClientInfo)
+            } else {
+                manifest
+            }
+        }
+
+        fn install(&self, context: PluginContext) -> BoxFuture<'_, anyhow::Result<Arc<Self::Api>>> {
+            Box::pin(async move { Ok(Arc::new(context.client_info().cloned())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn client_info_is_opt_in_coherent_and_does_not_own_the_client() {
+        let without = complete_builder()
+            .await
+            .with_plugin(ClientInfoPlugin(false))
+            .build()
+            .await
+            .unwrap()
+            .into_client();
+        assert!(without.plugin::<ClientInfoPlugin>().unwrap().is_none());
+        let (client, sync_tasks) = complete_builder()
+            .await
+            .with_plugin(ClientInfoPlugin(true))
+            .build()
+            .await
+            .unwrap()
+            .into_parts();
+        drop(sync_tasks);
+        let api = client.plugin::<ClientInfoPlugin>().unwrap();
+        let info = api.as_ref().as_ref().unwrap();
+        client
+            .set_client_profile(wacore::client_profile::ClientProfile::android("13"))
+            .await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetAppVersion((
+                2, 3000, 123,
+            )))
+            .await;
+        let (profile, version) = info.identity().unwrap();
+        let payload = client
+            .persistence_manager
+            .get_device_snapshot()
+            .get_client_payload();
+        assert_eq!(Some(profile.os_version), payload.user_agent.os_version);
+        assert_eq!(
+            version,
+            (
+                payload.user_agent.app_version.primary.unwrap(),
+                payload.user_agent.app_version.secondary.unwrap(),
+                payload.user_agent.app_version.tertiary.unwrap()
+            )
+        );
+        let _ = client.shutdown().await;
+        assert_eq!(info.identity().unwrap().1, version);
+        drop(client);
+        // Background services release their transient client references on cancellation.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while info.client.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("client-info handle retained the client");
+        assert!(matches!(
+            info.identity(),
+            Err(PluginResourceError::ClientUnavailable)
+        ));
+        let _ = without.shutdown().await;
+    }
+
     #[test]
     fn capability_bits_are_distinct_and_composable() {
         let capabilities = [
@@ -3187,6 +3441,8 @@ mod tests {
             PluginCapability::Iq,
             PluginCapability::PluginEvents,
             PluginCapability::StanzaInterception,
+            PluginCapability::ClientInfo,
+            PluginCapability::IqReply,
         ];
         let combined = capabilities
             .into_iter()
@@ -3474,7 +3730,7 @@ mod tests {
             vec!["install:runtime-foundation", "install:runtime-dependent"]
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert_eq!(
             *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec![
@@ -3570,7 +3826,7 @@ mod tests {
         assert_eq!(client.plugin_manifests().len(), 1);
         assert!(client.plugin_stats().is_some());
         assert!(client.plugin_event_router().is_some());
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3747,7 +4003,7 @@ mod tests {
             vec!["install:foundation", "install:dependent"]
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert_eq!(
             *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec![
@@ -3794,7 +4050,7 @@ mod tests {
             .expect("declared dependency plan");
         let client = build.into_client();
         assert_eq!(client.plugin::<TransitiveProbe>().as_deref(), Some(&true));
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     impl<const MARKER: u8> ClientPlugin for DeclarativePlugin<MARKER> {
@@ -3877,6 +4133,36 @@ mod tests {
         ) -> BoxFuture<'_, anyhow::Result<Arc<Self::Api>>> {
             Box::pin(async { Ok(Arc::new(())) })
         }
+    }
+
+    #[test]
+    fn iq_reply_requires_stanza_interception_at_plan_time() {
+        let manifest = PluginManifest::new("reply-extension", "0.1.0")
+            .with_capability(PluginCapability::IqReply);
+        let invalid = PluginPlan::prepare(vec![PluginRegistration::new(FixedManifestPlugin::<6>(
+            manifest.clone(),
+        ))]);
+        assert!(matches!(
+            invalid,
+            Err(PluginPlanError::MissingCapabilityDependency {
+                ref plugin_id,
+                capability: PluginCapability::IqReply,
+                required: PluginCapability::StanzaInterception,
+            }) if plugin_id == "reply-extension"
+        ));
+
+        let paired = PluginPlan::prepare(vec![PluginRegistration::new(FixedManifestPlugin::<6>(
+            manifest.with_capability(PluginCapability::StanzaInterception),
+        ))])
+        .expect("declared reply requirements")
+        .expect("nonempty plugin plan");
+        assert_eq!(paired.ordered.len(), 1);
+
+        let outbound_only =
+            PluginPlan::prepare(vec![PluginRegistration::new(FixedManifestPlugin::<6>(
+                PluginManifest::new("outbound-only", "0.1.0").with_capability(PluginCapability::Iq),
+            ))]);
+        assert!(matches!(outbound_only, Ok(Some(_))));
     }
 
     struct PanickingManifestPlugin;
@@ -4084,7 +4370,7 @@ mod tests {
         let weak_api = Arc::downgrade(&api);
         drop(api);
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         drop(client);
         wait_for_flag(&api_dropped).await;
         assert!(weak_api.upgrade().is_none());
@@ -4771,7 +5057,7 @@ mod tests {
         assert_eq!(stats.plugins[0].connection_generations, 0);
         assert_eq!(stats.plugins[0].callbacks_completed, 2);
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert!(install_dropped.load(Ordering::Acquire));
         assert!(shutdown_after_task.load(Ordering::Acquire));
         let stats = client.plugin_stats().expect("stopped plugin stats");
@@ -4822,7 +5108,7 @@ mod tests {
         assert!(connection_finished.load(Ordering::Acquire));
         assert!(closed_after_task.load(Ordering::Acquire));
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert!(install_finished.load(Ordering::Acquire));
         assert!(shutdown_after_task.load(Ordering::Acquire));
         let stats = client.plugin_stats().expect("cooperative plugin stats");
@@ -4854,7 +5140,7 @@ mod tests {
             .into_client();
         wait_for_flag(&started).await;
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         wait_for_flag(&finished).await;
         let stats = client.plugin_stats().expect("timed drain stats");
         assert_eq!(stats.plugins[0].task_drain_timeouts, 1);
@@ -5328,7 +5614,7 @@ mod tests {
         assert_eq!(stats.upstream_callback_failures, 1);
         assert_eq!(stats.upstream_callback_timeouts, 0);
         assert_eq!(stats.plugins[0].health, PluginHealth::Healthy);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -5382,7 +5668,7 @@ mod tests {
             .expect("following plugin stats");
         assert_eq!(following.health, PluginHealth::Healthy);
         assert_eq!(following.callbacks_completed, 1);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -5430,7 +5716,7 @@ mod tests {
             .expect("following plugin stats");
         assert_eq!(following.health, PluginHealth::Healthy);
         assert_eq!(following.callbacks_completed, 1);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -5449,7 +5735,7 @@ mod tests {
             vec!["install:upstream", "install:foundation"]
         );
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert_eq!(
             *log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec![
@@ -5651,7 +5937,7 @@ mod tests {
         assert!(client.core.event_bus.has_handler_for(EventKind::Connected));
         assert!(client.raw_node_forwarding_enabled());
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert!(!client.core.event_bus.has_handler_for(EventKind::Connected));
         assert!(!client.raw_node_forwarding_enabled());
     }
@@ -5964,7 +6250,7 @@ mod tests {
             .plugin::<InterceptingPlugin>()
             .expect("interception API");
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert!(!api.registration.is_active());
         assert!(!client.has_stanza_interceptors());
     }
@@ -5982,7 +6268,7 @@ mod tests {
             .plugin::<InterceptingPlugin>()
             .expect("interception API");
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert!(matches!(
             api.interception.register(Arc::new(PanickingInterceptor)),
             Err(PluginResourceError::ShuttingDown)
@@ -6121,7 +6407,7 @@ mod tests {
                 .core_event_subscriptions,
             0
         );
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -6181,7 +6467,7 @@ mod tests {
                 .all(|registration| registration.upgrade().is_none())
         );
         assert_eq!(resources.stats().core_event_subscriptions, 0);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -6221,7 +6507,7 @@ mod tests {
             .find(|plugin| plugin.plugin_id == "shutdown-signal")
             .expect("unaffected plugin stats");
         assert_eq!(unaffected.health, PluginHealth::Healthy);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[test]
@@ -6273,7 +6559,7 @@ mod tests {
             .expect("panicking plugin stats");
         assert_eq!(panicking.health, PluginHealth::Degraded);
         assert_eq!(panicking.resource_teardown_panics, 1);
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -6296,7 +6582,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("reentrant handler teardown must not deadlock");
         shutdown.join().expect("shutdown thread");
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -6330,7 +6616,7 @@ mod tests {
             .expect("rejected reentrant subscription must not deadlock");
         assert!(matches!(result, Err(PluginResourceError::ShuttingDown)));
         subscribe.join().expect("subscription thread");
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     #[tokio::test]
@@ -6360,7 +6646,7 @@ mod tests {
                 .event_bus
                 .has_handler_for(EventKind::Connected)
         );
-        retained_client.shutdown().await;
+        let _ = retained_client.shutdown().await;
     }
 
     struct CapabilityProbe;
@@ -6400,7 +6686,7 @@ mod tests {
             Some(&[false, false, true, false, false])
         );
         assert!(client.plugin_event_router().is_none());
-        client.shutdown().await;
+        let _ = client.shutdown().await;
     }
 
     struct PluginEventPublisher;
@@ -6503,7 +6789,7 @@ mod tests {
         assert_eq!(event.connection_generation, generation);
         assert_eq!(event.sequence, 1);
 
-        let next_generation = client.connection_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let next_generation = client.advance_generation_for_test(1, Ordering::SeqCst) + 1;
         publisher
             .publish(&tick, 2, PluginEventPayloadEncoding::Json, Bytes::new())
             .expect("publish after generation change");
@@ -6511,7 +6797,7 @@ mod tests {
         assert_eq!(event.connection_generation, next_generation);
         assert_eq!(event.sequence, 2);
 
-        client.shutdown().await;
+        let _ = client.shutdown().await;
         assert!(matches!(
             publisher.publish(&tick, 2, PluginEventPayloadEncoding::Json, Bytes::new(),),
             Err(PluginEventPublishError::Resource(
