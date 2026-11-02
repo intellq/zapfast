@@ -60,8 +60,8 @@ sozinho a partir das Releases do fork (não das do upstream).
   vínculo reinicia a solicitação de QR quando os códigos disponíveis acabam.
 - **Mais resultados de GIFs:** o seletor carrega páginas adicionais e permite
   tentar novamente uma página que falhou sem perder os resultados anteriores.
-  A troca de conta descarta buscas antigas. Ao passar o ponteiro sobre um GIF,
-  sua prévia anima; fechar o seletor libera as animações da memória.
+  A troca de conta descarta buscas antigas. As prévias visíveis são animadas;
+  fechar o seletor libera as animações da memória.
 - **Busca mais responsiva:** a pesquisa de mensagens espera uma breve pausa
   na digitação, reaproveita a normalização dos nomes e evita desenhar linhas
   fora da tela. Consultas antigas cedem à mais recente sem perder rascunhos
