@@ -54,6 +54,10 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Compatibilidade de mídia e vínculo:** áudios OGG toleram uma página inicial
+  repetida no meio do arquivo; figurinhas WebP animadas com um único quadro
+  continuam visíveis. Câmeras YU12/I420 são aceitas no Linux, e a tela de
+  vínculo reinicia a solicitação de QR quando os códigos disponíveis acabam.
 - **Mais resultados de GIFs:** o seletor carrega páginas adicionais e permite
   tentar novamente uma página que falhou sem perder os resultados anteriores.
   A troca de conta descarta buscas antigas. Ao passar o ponteiro sobre um GIF,
