@@ -6120,3 +6120,7 @@ msgstr "Não foi possível registrar o arquivo baixado no histórico. O arquivo 
 #: src/app.rs
 msgid "This file is no longer on this computer. Download it again."
 msgstr "Este arquivo não está mais neste computador. Baixe novamente."
+
+#: src/ui/picker.rs
+msgid "Load more"
+msgstr "Carregar mais"

@@ -5948,3 +5948,7 @@ msgstr ""
 #: src/app.rs
 msgid "This file is no longer on this computer. Download it again."
 msgstr ""
+
+#: src/ui/picker.rs
+msgid "Load more"
+msgstr ""
