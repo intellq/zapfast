@@ -25,12 +25,13 @@ impl Archive {
     /// the phone number's copy.
     pub fn merge_lid_chat(&self, lid: &str, pn: &str) -> Result<bool> {
         let transaction = self.connection.unchecked_transaction()?;
-        let changed = Self::merge_lid_chat_in(&transaction, lid, pn)?;
+        let changed = self.merge_lid_chat_in(&transaction, lid, pn)?;
         transaction.commit()?;
         Ok(changed)
     }
 
     pub(super) fn merge_lid_chat_in(
+        &self,
         transaction: &rusqlite::Transaction<'_>,
         lid: &str,
         pn: &str,
@@ -78,6 +79,7 @@ impl Archive {
             "UPDATE chats SET unread = 0, marked_unread = 0 WHERE id = ?1",
             params![from],
         )?;
+        let copies = self.duplicate_copies(&from, &to)?;
         transaction.execute(
             "UPDATE OR IGNORE messages SET chat = ?2 WHERE chat = ?1
              AND timestamp > COALESCE((SELECT through FROM chat_removals WHERE chat = ?2), -1)",
@@ -88,6 +90,13 @@ impl Archive {
             params![from, to],
         )?;
         Self::move_message_metadata(transaction, &from, &to)?;
+        self.settle_duplicates(&to, copies, super::Reactions::Kept)?;
+        transaction.execute(
+            "UPDATE messages SET broadcast_list = COALESCE(broadcast_list,
+                (SELECT broadcast_list FROM messages f WHERE f.chat = ?1 AND f.id = messages.id))
+             WHERE chat = ?2",
+            params![from, to],
+        )?;
         transaction.execute("DELETE FROM messages WHERE chat = ?1", [&from])?;
         for table in CHAT_ROWS.into_iter().filter(|table| *table != "messages") {
             transaction.execute(

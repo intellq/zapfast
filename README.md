@@ -75,6 +75,9 @@ sozinho a partir das Releases do fork (não das do upstream).
   original para que ele chegue ao destinatário.
 - **Histórico em segundo plano:** uma conversa que não responde ao pedido
   de histórico espera sua própria nova tentativa, sem atrasar as outras.
+- **Listas de transmissão recebidas:** as mensagens aparecem na conversa de
+  quem enviou, com arquivos, reações, enquetes e transcrições preservados.
+  Conversas antigas de listas recebidas são reorganizadas localmente ao abrir.
 - **Figurinhas recuperáveis:** arquivos ausentes voltam a baixar; arquivos que
   não podem ser exibidos oferecem nova tentativa ao clicar, sem repetir o
   download indefinidamente.
