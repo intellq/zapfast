@@ -292,7 +292,10 @@ to it at the next start.
 Right-click a chat to pin, archive, or mute it for eight hours, one week, or
 indefinitely. These changes also apply on your phone. `Ctrl+E` (Command+E on
 macOS) archives the open chat, or unarchives it from **Archived**, as in
-WhatsApp. Click the chat header to see its picture, number, and group members.
+WhatsApp. Archiving and unarchiving need a connection. The chat moves only
+after WhatsApp accepts the change. If syncing fails, ZapFast shows an error
+and keeps the last confirmed archive state so you can try again. Failed
+changes are not queued. Click the chat header to see its picture, number, and group members.
 
 Group info also shows the group's description above its members. You can
 select and copy its text, and a long description scrolls. To change the

@@ -40,6 +40,7 @@ use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::buffa::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
 
+mod archive_chats;
 mod blocking;
 mod bot_replies;
 mod calls;
@@ -917,6 +918,8 @@ pub async fn run(
         star_generation: HashMap::new(),
         star_session: 0,
         account_session: 0,
+        archive_requests: HashMap::new(),
+        archive_sequence: 0,
         early_acks: HashMap::new(),
         awaiting_ack: HashMap::new(),
         pin_generation: HashMap::new(),
@@ -1325,6 +1328,11 @@ struct Worker {
     /// linked, and the per-message generations start over there, so the
     /// session has to be checked as well.
     star_session: u64,
+    /// Latest archive or unarchive attempt per chat. A finished request whose
+    /// generation is older than this is dropped, so a late answer cannot
+    /// write the next account's archive.
+    archive_requests: HashMap<ChatId, u64>,
+    archive_sequence: u64,
     /// Latest pin or unpin attempt per message. A finished request whose
     /// generation is older than this is dropped.
     pin_generation: HashMap<(String, String), u64>,
@@ -1965,6 +1973,7 @@ impl Worker {
                 }
                 if removed.existed {
                     if self.archive.chat(chat).ok().flatten().is_none() {
+                        self.cancel_archive(chat);
                         log::info!("chat removal: deleted cached chat");
                         self.emit(Event::ChatRemoved {
                             chat: chat.to_owned(),
@@ -3722,6 +3731,7 @@ impl Worker {
             return;
         }
         if self.archive.delete_chat(chat).is_ok() {
+            self.cancel_archive(chat);
             log::info!("dropped a group the server no longer lists");
             self.emit(Event::ChatRemoved {
                 chat: chat.to_owned(),
@@ -4520,6 +4530,7 @@ impl Worker {
         // finishes after logout must not write the next account, whose
         // generations start over.
         self.star_generation.clear();
+        self.archive_requests.clear();
         self.pin_generation.clear();
         // Pin answers carry the same session as star answers.
         self.star_session = self.star_session.wrapping_add(1);
@@ -8497,17 +8508,15 @@ impl Worker {
                 self.leave_group(chat, archive).await;
             }
             Command::SetArchived(chat, archived) => {
-                let _ = self.archive.set_archived(&chat, archived);
-                self.emit_chat(&chat);
-                self.tell_phone(&chat, move |client, jid| async move {
-                    if archived {
-                        client.chat_actions().archive_chat(&jid, None).await
-                    } else {
-                        client.chat_actions().unarchive_chat(&jid, None).await
-                    }
-                    .map_err(|error| error.to_string())
-                });
+                self.archive_on_phone(&chat, archived);
             }
+            Command::Archived {
+                chat,
+                archived,
+                at,
+                request,
+                result,
+            } => self.archived(chat, archived, at, request, result),
             Command::DeleteChat(chat) => {
                 // The phone deletes first. Deleting here while offline would
                 // leave the chat on the phone, and the next sync would bring
@@ -9248,14 +9257,7 @@ impl Worker {
         // writable again or bring Leave back.
         let _ = self.archive.set_left(chat, true);
         if archive {
-            let _ = self.archive.set_archived(chat, true);
-            self.tell_phone(chat, move |client, jid| async move {
-                client
-                    .chat_actions()
-                    .archive_chat(&jid, None)
-                    .await
-                    .map_err(|error| error.to_string())
-            });
+            self.archive_on_phone(chat, true);
         }
         self.emit_chat(chat);
     }
@@ -20209,6 +20211,8 @@ mod receipt_tests {
             star_generation: HashMap::new(),
             star_session: 0,
             account_session: 0,
+            archive_requests: HashMap::new(),
+            archive_sequence: 0,
             early_acks: HashMap::new(),
             awaiting_ack: HashMap::new(),
             pin_generation: HashMap::new(),
