@@ -568,6 +568,7 @@ pub struct App {
     pub reaction_beside_menu: bool,
     /// Demo/test: keep this message's context menu open.
     pub open_message_menu: Option<String>,
+    pub message_menu: Option<(AccountId, ChatId, String)>,
     /// Demo/test: keep this chat row's context menu open.
     #[cfg(any(test, feature = "demo"))]
     pub open_chat_menu: Option<ChatId>,
@@ -678,6 +679,7 @@ pub struct App {
     /// overtaken by a cancellation or by another picture, and opening the
     /// cropper on it would take the window off whoever has it now.
     pub picture_inspecting: Option<AttachmentId>,
+    pub picture_edit_followed: Option<bool>,
     /// Where the picture being written came from, by the attachment it will
     /// replace, so two edits in flight cannot swap their origins.
     pub picture_applying: std::collections::HashMap<AttachmentId, crate::model::PictureOrigin>,
@@ -1636,6 +1638,7 @@ impl App {
             reaction_anchor: None,
             reaction_beside_menu: false,
             open_message_menu: None,
+            message_menu: None,
             #[cfg(any(test, feature = "demo"))]
             open_chat_menu: None,
             #[cfg(any(test, feature = "demo"))]
@@ -1691,6 +1694,7 @@ impl App {
             sticker_draft: None,
             picture_edit: None,
             picture_inspecting: None,
+            picture_edit_followed: None,
             picture_applying: Default::default(),
             picture_origins: Default::default(),
             picture_texture: None,
@@ -1918,6 +1922,7 @@ impl App {
         if index == self.active {
             return;
         }
+        self.message_menu = None;
         // An account left before it was linked was never really added.
         let abandoned =
             (self.adding_account && !self.is_linked()).then(|| self.account().id.clone());
@@ -4892,6 +4897,7 @@ impl App {
                 // is discarded, so nothing else would clear this.
                 self.group_saving.clear();
                 self.timer_saving.clear();
+                self.message_cursor.clear();
                 self.blocklist = None;
                 self.blocking.clear();
                 self.open_chat = None;
@@ -6126,6 +6132,7 @@ impl App {
 
     /// Opens an eligible chat, parking the previous draft and restoring this chat's composer.
     fn open_chat(&mut self, id: ChatId) {
+        self.message_menu = None;
         // Notifications and stale actions must not open a locked chat from
         // outside the authenticated folder.
         if self.chat(&id).is_some_and(|chat| chat.locked) && !self.locked_folder_open() {
@@ -7192,6 +7199,9 @@ impl App {
                 }
             }
             Action::OpenMessage { chat, message } => {
+                let from_message_list = self.open_chat.as_ref().is_some_and(|id| {
+                    ctx.memory(|memory| memory.has_focus(crate::ui::message_keys::list_id(id)))
+                });
                 // A stored cross-chat quote may outlive its locally deleted source.
                 if self.chat(&chat).is_none() {
                     return;
@@ -7206,8 +7216,14 @@ impl App {
                 if self.open_chat.as_deref() != Some(chat.as_str()) {
                     return;
                 }
-                if from_pane {
+                if from_pane || from_message_list {
                     self.focus_composer = false;
+                }
+                if from_message_list {
+                    self.message_cursor.insert(chat.clone(), message.clone());
+                    ctx.memory_mut(|memory| {
+                        memory.request_focus(crate::ui::message_keys::list_id(&chat))
+                    });
                 }
                 // Keep the search result, not the chat end, in view.
                 self.scroll_to_bottom = false;
@@ -7559,8 +7575,11 @@ impl App {
                     self.picker = None;
                     // As for the image preview: the composer must not take
                     // Enter in the frame before the modal is known.
+                    let followed = crate::ui::overlay::followed(ctx);
                     ctx.memory_mut(|memory| {
-                        if let Some(focused) = memory.focused() {
+                        if let Some(focused) = memory.focused()
+                            && (!followed || focused == egui::Id::new("composer-text"))
+                        {
                             memory.surrender_focus(focused);
                         }
                     });
@@ -8116,6 +8135,7 @@ impl App {
                 }
             }
             Action::EditPicture(target) => {
+                self.picture_edit_followed = Some(crate::ui::overlay::followed(ctx));
                 // Whatever was being waited for is not what is wanted now.
                 self.picture_inspecting = None;
                 // Read out before anything is written back, so the borrow of
@@ -8368,6 +8388,12 @@ impl App {
                 self.emoji_jump = None;
                 if !was_reaction {
                     self.refocus_composer(ctx);
+                } else if crate::ui::overlay::followed(ctx)
+                    && let Some(chat) = &self.open_chat
+                {
+                    ctx.memory_mut(|memory| {
+                        memory.request_focus(crate::ui::message_keys::list_id(chat))
+                    });
                 }
             }
             Action::OpenReactionPicker {
@@ -9038,6 +9064,72 @@ impl App {
                 }
                 self.scroll_page = Some(scroll);
             }
+            Action::FocusMessages => {
+                ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
+                if let Some(chat) = self.open_chat.clone().filter(|_| self.chat_view()) {
+                    self.focus_composer = false;
+                    ctx.memory_mut(|memory| {
+                        memory.request_focus(crate::ui::message_keys::list_id(&chat))
+                    });
+                    if let Some(id) = self.message_cursor.get(&chat).cloned().or_else(|| {
+                        self.conversations
+                            .get(&chat)?
+                            .messages
+                            .last()
+                            .map(|message| message.id.clone())
+                    }) {
+                        self.scroll_anchor = Some(id);
+                        self.scroll_anchor_at_top = false;
+                        self.scroll_to_bottom = false;
+                    }
+                }
+            }
+            Action::MessageCursor(step) => {
+                if let Some(chat) = self.open_chat.clone() {
+                    let messages = self
+                        .conversations
+                        .get(&chat)
+                        .map(|conversation| &conversation.messages);
+                    if let Some(messages) = messages {
+                        let starts = crate::ui::message_keys::rows(
+                            messages,
+                            self.selection.as_ref().is_some_and(|(id, _)| *id == chat),
+                        );
+                        let current = self
+                            .message_cursor
+                            .get(&chat)
+                            .and_then(|id| messages.iter().position(|message| message.id == *id))
+                            .and_then(|index| starts.iter().rposition(|start| *start <= index));
+                        if let Some(index) = crate::ui::list_nav::step(current, starts.len(), step)
+                        {
+                            let id = messages[starts[index]].id.clone();
+                            self.message_cursor.insert(chat.clone(), id.clone());
+                            self.scroll_anchor = Some(id);
+                            self.scroll_anchor_at_top = false;
+                            self.scroll_to_bottom = false;
+                            if index == 0
+                                && matches!(
+                                    step,
+                                    crate::ui::list_nav::Step::Previous
+                                        | crate::ui::list_nav::Step::First
+                                        | crate::ui::list_nav::Step::PageUp(_)
+                                )
+                            {
+                                self.load_older(&chat);
+                            }
+                        }
+                    }
+                }
+            }
+            Action::OpenMessageMenu(message) => {
+                if let Some(chat) = self.open_chat.clone() {
+                    self.scroll_anchor = Some(message.clone());
+                    self.scroll_anchor_at_top = false;
+                    self.scroll_to_bottom = false;
+                    self.message_menu = Some((self.account().id.clone(), chat, message));
+                }
+            }
+            Action::MessageMenuOpened => self.message_menu = None,
             Action::ScrollTo(id) => {
                 self.scroll_to_bottom = false;
                 let Some(chat) = self.open_chat.clone() else {
@@ -10000,6 +10092,7 @@ impl App {
         if self.settings.app_lock_hash.is_none() || self.app_lock.is_locked() {
             return;
         }
+        self.message_menu = None;
         self.app_lock.lock();
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
@@ -10294,8 +10387,11 @@ impl App {
         // egui drops the focus of widgets behind a modal only from the frame
         // after it first shows; until then a focused composer would still
         // take Enter and send the draft.
+        let followed = crate::ui::overlay::followed(ctx);
         ctx.memory_mut(|memory| {
-            if let Some(focused) = memory.focused() {
+            if let Some(focused) = memory.focused()
+                && (!followed || focused == egui::Id::new("composer-text"))
+            {
                 memory.surrender_focus(focused);
             }
         });
@@ -10621,6 +10717,7 @@ impl App {
         }
         crate::ui::show(self, ui);
         self.apply_actions(ctx);
+        crate::ui::overlay::settle(self, ctx);
         // The old colours, if a change is being revealed, go over everything.
         self.theme_transition.paint(ctx);
         // Release the image caches of everything that scrolled away.

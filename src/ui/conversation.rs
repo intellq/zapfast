@@ -2458,7 +2458,7 @@ fn album_id(message: &Message) -> Option<&str> {
 
 /// The consecutive messages belonging to the album beginning at `start`.
 /// A single marked item is rendered normally because there is nothing to group.
-fn album_run(messages: &[Message], start: usize) -> Option<&[Message]> {
+pub(crate) fn album_run(messages: &[Message], start: usize) -> Option<&[Message]> {
     let first = messages.get(start)?;
     let album = album_id(first)?;
     let mut end = start + 1;
@@ -2596,6 +2596,38 @@ struct TextSelectionRows {
 
 fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     let palette = app.palette;
+    let list_id = super::message_keys::list_id(&chat.id);
+    let list = super::list_nav::container(
+        ui,
+        list_id,
+        ui.available_rect_before_wrap(),
+        || tr("Messages").to_owned(),
+        app.conversations
+            .get(&chat.id)
+            .map_or(0, |conversation| conversation.messages.len()),
+    )
+    .tab_stop(Stop::Messages);
+    let list_focused = list.has_focus();
+    let cursor = app
+        .message_cursor
+        .get(&chat.id)
+        .filter(|id| {
+            app.conversations
+                .get(&chat.id)
+                .is_some_and(|conversation| conversation.message(id).is_some())
+        })
+        .cloned()
+        .or_else(|| {
+            app.conversations
+                .get(&chat.id)?
+                .messages
+                .last()
+                .map(|message| message.id.clone())
+        });
+    if list_focused && let Some(cursor) = &cursor {
+        app.message_cursor.insert(chat.id.clone(), cursor.clone());
+    }
+    let active_row = std::cell::Cell::new(None);
     // Taken up front: `names_or` below borrows the rest of `app` for the
     // whole function, so a pending scroll must come out before that.
     let pending_scroll = app.scroll_page.take();
@@ -2658,7 +2690,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             app.scroll_anchor.as_deref()
         },
         anchor_at_top: app.scroll_anchor_at_top,
-        open_menu: app.open_message_menu.as_deref(),
+        open_menu: app.open_message_menu.as_deref().or_else(|| {
+            app.message_menu
+                .as_ref()
+                .filter(|(account, id, _)| *account == app.account().id && *id == chat.id)
+                .map(|(_, _, message)| message.as_str())
+        }),
         starred: app.stars.get(&chat.id),
         pins: app.pins.get(&chat.id),
         pin_notices: app
@@ -3159,7 +3196,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         let response = ui
                             .scope_builder(
                                 egui::UiBuilder::new()
-                                    .id(bubble_id(&chat.id, &message.id).with("row-ui")),
+                                    .id(bubble_id(&chat.id, &message.id).with("row-ui"))
+                                    .accessibility_parent(list_id),
                                 |ui| {
                                     if selection.is_none() {
                                         return bubble(
@@ -3191,6 +3229,50 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                 },
                             )
                             .inner;
+                        if let Some(response) = &response {
+                            let row_id = bubble_id(&chat.id, &message.id).with("row-ui");
+                            if ui.ctx().accesskit_node_builder(row_id, |_| ()).is_some() {
+                                let name = (view.names_or)(
+                                    &message.sender,
+                                    message.sender_name.as_deref(),
+                                );
+                                super::list_nav::mark_row(
+                                    ui.ctx(),
+                                    row_id,
+                                    format!(
+                                        "{}, {}: {}",
+                                        crate::util::copy_stamp(message.timestamp),
+                                        name,
+                                        message.content.full_summary()
+                                    ),
+                                    message_index + 1,
+                                    conversation.messages.len(),
+                                    response.rect,
+                                    None,
+                                );
+                            }
+                            if cursor.as_deref().is_some_and(row_contains) {
+                                active_row.set(Some(row_id));
+                                if list_focused {
+                                    ui.ctx().data_mut(|data| {
+                                        data.insert_temp(
+                                            super::focus_ring_id(),
+                                            response.rect.expand(2.0),
+                                        );
+                                        data.insert_temp(
+                                            super::focus_ring_id().with("layer"),
+                                            response.layer_id,
+                                        );
+                                    });
+                                    ui.painter().rect_stroke(
+                                        response.rect.expand(2.0),
+                                        6.0,
+                                        Stroke::new(theme::FOCUS_STROKE_WIDTH, palette.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
                         if let Some((slot, top)) = flash {
                             if row_is_anchor && response.is_some() {
                                 jump_since.set(Some(time));
@@ -3460,6 +3542,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                 ui.ctx().request_repaint();
             }
         });
+    super::list_nav::set_active(ui.ctx(), list_id, active_row.get());
     app.scroll_route
         .place(crate::app::ScrollPane::Messages, output.inner_rect);
     ui.ctx().data_mut(|data| match text_selection {
@@ -4289,7 +4372,7 @@ fn clamp_into(pos: egui::Pos2, view: Rect) -> egui::Pos2 {
 
 /// The text "Copy text" takes from a message: its words, a caption, the
 /// coordinates of a location, or a contact's card.
-fn copyable_text(content: &Content) -> Option<String> {
+pub(crate) fn copyable_text(content: &Content) -> Option<String> {
     match content {
         Content::Text { text, .. } | Content::Interactive { text, .. } => Some(text.clone()),
         Content::Image { caption, .. }
@@ -4943,6 +5026,16 @@ fn bubble_frame(
             .is_some_and(|opened| members.iter().any(|member| member.id == opened)),
         None => view.open_menu == Some(message.id.as_str()),
     };
+    let popup_id = bubble_id.with("popup");
+    let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if force_menu {
+        actions.push(Action::MessageMenuOpened);
+    }
+    let keyboard = ui.ctx().data(|data| {
+        data.get_temp::<bool>(theme::keyboard_focus_id())
+            .unwrap_or(false)
+    });
+    let menu_pending = super::message_keys::menu_begin(ui.ctx(), popup_id, force_menu && keyboard);
     let reacting = reacting
         || (album.is_some()
             && view.reaction_menu
@@ -4958,6 +5051,7 @@ fn bubble_frame(
         None
     };
     let popup = egui::Popup::menu(&bubble)
+        .sense(Sense::CLICK)
         .open_memory(open)
         .close_behavior(if reacting {
             egui::PopupCloseBehavior::IgnoreClicks
@@ -4979,7 +5073,7 @@ fn bubble_frame(
             (screen.right() - width - 468.0).max(screen.left() + 8.0),
         );
         popup.at_position(pos2(x, menu.top()))
-    } else if force_menu || keyboard_clicked {
+    } else if force_menu || keyboard_clicked || menu_pending.is_some() {
         popup.at_position(bubble.rect.left_top() + vec2(12.0, 8.0))
     } else {
         popup.at_pointer_fixed()
@@ -4987,10 +5081,19 @@ fn bubble_frame(
     let menu = popup.show(|ui| {
         context_menu(ui, view, menu_target, MenuOrigin::Chat, actions);
     });
-    if let Some(menu) = menu {
+    if let Some(menu) = &menu {
         ui.ctx()
             .data_mut(|data| data.insert_temp(bubble_id.with("menu-rect"), menu.response.rect));
     }
+    super::message_keys::menu_finish(
+        ui.ctx(),
+        popup_id,
+        super::message_keys::list_id(&view.chat.id),
+        was_open,
+        menu_pending,
+        menu.as_ref().map(|menu| menu.response.layer_id),
+        reacting,
+    );
     // Keep the target explicit for every menu action, not just the emoji
     // picker. Paint in the message layer so the menu itself remains above it.
     if egui::Popup::is_id_open(ui.ctx(), bubble_id.with("popup")) {
@@ -6059,6 +6162,33 @@ fn context_menu(
         call_menu(ui, view, group, actions);
         return;
     }
+    if ui
+        .ctx()
+        .data(|data| {
+            data.get_temp::<bool>(
+                bubble_id(&message.chat, &message.id)
+                    .with("popup")
+                    .with("keyboard-entry"),
+            )
+        })
+        .is_some()
+    {
+        if let Some(quote) = &message.quoted
+            && widgets::menu_item(ui, &palette, Some(Icon::Reply), tr("Go to replied message"))
+        {
+            actions.push(Action::OpenMessage {
+                chat: quote.chat.clone().unwrap_or_else(|| chat.clone()),
+                message: quote.id.clone(),
+            });
+        }
+        if let Content::Interactive {
+            card: Some(card), ..
+        } = &message.content
+        {
+            interactive_buttons(ui, view, message, card, ui.available_width(), actions);
+            widgets::menu_separator(ui, &palette);
+        }
+    }
     let mine = own_reaction(message);
     // On one of several selected messages, the menu acts on all of them.
     let group: Vec<String> = if view.selection.len() > 1 && view.selection.contains(&message.id) {
@@ -6075,6 +6205,9 @@ fn context_menu(
                 let chosen = mine == Some(emoji);
                 let line = widgets::line(ui, emoji, theme::regular(20.0), palette.text, 40.0, 1);
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, emoji)
+                });
                 theme::focus_outline(ui, response.id, rect, 17.0);
                 if chosen {
                     ui.painter()

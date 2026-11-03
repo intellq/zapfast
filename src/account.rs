@@ -116,6 +116,7 @@ pub struct Account {
     pub account_privacy: crate::privacy::Snapshot,
     pub interactive_sending: HashSet<(ChatId, String)>,
     pub group_saving: HashSet<ChatId>,
+    pub message_cursor: HashMap<ChatId, String>,
     /// Chats whose disappearing-timer change is on its way to WhatsApp. The
     /// control stays disabled and the old timer stays visible until it lands.
     pub timer_saving: HashSet<ChatId>,
@@ -240,6 +241,7 @@ impl Account {
             account_privacy: crate::privacy::Snapshot::default(),
             interactive_sending: HashSet::new(),
             group_saving: HashSet::new(),
+            message_cursor: HashMap::new(),
             timer_saving: HashSet::new(),
             reported_online: None,
             reported_anonymous,

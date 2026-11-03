@@ -117,7 +117,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         actions.push(Action::CancelPictureEdit);
                     }
                     let keep = crate::i18n::gettext(locale, "Keep this crop");
-                    if theme::circle_button(
+                    let response = theme::circle_button(
                         ui,
                         Icon::Check,
                         KEEP,
@@ -125,9 +125,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         palette.accent_hover,
                         palette.on_accent,
                         &keep,
-                    )
-                    .clicked()
-                    {
+                    );
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new("picture-keep-control"), response.id)
+                    });
+                    if response.clicked() {
                         actions.push(Action::ApplyPictureEdit);
                     }
                 },

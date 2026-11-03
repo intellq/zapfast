@@ -3050,6 +3050,10 @@ pub enum Action {
     ScrollToBottom,
     /// Scrolls the open chat by about a page, or to the top of its history.
     ScrollPage(Scroll),
+    MessageCursor(crate::ui::list_nav::Step),
+    FocusMessages,
+    OpenMessageMenu(String),
+    MessageMenuOpened,
     /// Scrolls the open chat to a message.
     ScrollTo(String),
     /// Updates chat-list search text.

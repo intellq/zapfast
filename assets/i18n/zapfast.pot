@@ -6120,3 +6120,27 @@ msgstr ""
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "{name} changed the disappearing messages setting to {duration}"
 msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Focus the message list"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Move through messages while the list has focus"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Reply, react, copy, forward or go to the replied message"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Open the focused message menu"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Ask to delete the focused message for me or everyone"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Go to replied message"
+msgstr ""

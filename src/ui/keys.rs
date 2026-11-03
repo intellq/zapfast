@@ -20,6 +20,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         sticker_view_keys(app, ctx);
         return;
     }
+    let message_list_owns_keys = super::message_keys::handle(app, ctx);
     let editing_text = ctx.text_edit_focused();
     let composer_focused = ctx.memory(|memory| memory.has_focus(egui::Id::new("composer-text")));
     // Home/End (and Ctrl+End) keep moving the text cursor in a non-empty
@@ -146,6 +147,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && !menu_open
+        && !message_list_owns_keys
     {
         // ↑/↓ scroll a few lines while the history has focus (nothing, or a
         // message, holds it) and while the composer is empty. Any other text
@@ -544,12 +546,18 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
 /// Handles keys while the cropper covers the window: Escape leaves the
 /// staged picture alone, Enter keeps the crop.
 fn editor_keys(app: &mut App, ctx: &egui::Context) {
+    let button_focused = ctx
+        .memory(|memory| memory.focused())
+        .and_then(|id| ctx.read_response(id))
+        .is_some_and(|response| {
+            response.sense.is_focusable() && response.layer_id.id == egui::Id::new("picture-editor")
+        });
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         if input.consume_key(Modifiers::NONE, Key::Escape) {
             actions.push(Action::CancelPictureEdit);
         }
-        if input.consume_key(Modifiers::NONE, Key::Enter) {
+        if !button_focused && input.consume_key(Modifiers::NONE, Key::Enter) {
             actions.push(Action::ApplyPictureEdit);
         }
     });
@@ -734,6 +742,30 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
             "Scroll the open chat a few lines (when the history has focus or the input is empty)",
         ),
     ),
+    (
+        if cfg!(target_os = "macos") {
+            "Control+2"
+        } else {
+            "Alt+2"
+        },
+        crate::i18n::n_("Focus the message list"),
+    ),
+    (
+        "↑ / ↓",
+        crate::i18n::n_("Move through messages while the list has focus"),
+    ),
+    (
+        "R / E / C / F / G",
+        crate::i18n::n_("Reply, react, copy, forward or go to the replied message"),
+    ),
+    (
+        "Shift+F10",
+        crate::i18n::n_("Open the focused message menu"),
+    ),
+    (
+        "Delete / Shift+Delete",
+        crate::i18n::n_("Ask to delete the focused message for me or everyone"),
+    ),
     ("Ctrl+C", crate::i18n::n_("Copy the selected messages")),
     (
         "Home / End",
@@ -770,6 +802,16 @@ pub fn label(keys: &str) -> String {
     } else {
         keys.to_owned()
     }
+}
+
+/// Keyboard navigation or an attached accessibility client follows overlay focus.
+pub(crate) fn keyboard_or_reader(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<bool>(crate::theme::keyboard_focus_id())
+            .unwrap_or(false)
+    }) || ctx
+        .accesskit_node_builder(egui::accesskit_root_id(), |_| ())
+        .is_some()
 }
 
 #[cfg(test)]

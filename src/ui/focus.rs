@@ -9,6 +9,8 @@ pub enum Stop {
     Send,
     Attach,
     Emoji,
+    /// One stop for the message list; arrows move within it.
+    Messages,
     PhoneLink(u32),
     /// The chat header's Search, then the search pane's controls in reading
     /// order. The arrows walk its results from the field.

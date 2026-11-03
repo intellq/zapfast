@@ -3331,6 +3331,18 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "compose-emoji" => {
                 app.composer = "Andiamo 😊 con due 👍🏽 e poi testo normale".to_owned();
             }
+            "message-keys" | "message-key-menu" => {
+                app.actions.push(crate::model::Action::FocusMessages);
+                if part == "message-key-menu"
+                    && let Some(message) = app
+                        .open_chat
+                        .as_ref()
+                        .and_then(|chat| app.conversations.get(chat)?.messages.last())
+                {
+                    app.actions
+                        .push(crate::model::Action::OpenMessageMenu(message.id.clone()));
+                }
+            }
             "large-paste" => {
                 app.stage(crate::app::Pending::Picture {
                     width: 2048,
@@ -4666,7 +4678,7 @@ mod tests {
         );
         let phone = phone_links[0];
         let phone_last = *phone_links.last().unwrap();
-        let previous = crate::ui::focus::control(&ctx, crate::ui::focus::Stop::Emoji).unwrap();
+        let previous = crate::ui::focus::control(&ctx, crate::ui::focus::Stop::Messages).unwrap();
         let next = crate::ui::focus::control(&ctx, crate::ui::focus::Stop::ChatSearch).unwrap();
         let open_menu = |app: &mut App, from: egui::Id, target: egui::Id, tab: egui::Modifiers| {
             ctx.memory_mut(|memory| memory.request_focus(from));
@@ -6105,6 +6117,8 @@ mod tests {
             "attachment-draft-away",
             "attachment-draft-return",
             "large-paste",
+            "message-keys",
+            "message-key-menu",
             "crop",
             "compose-emoji",
             "voice",
@@ -15043,6 +15057,107 @@ mod tests {
         output.shapes
     }
 
+    #[test]
+    fn message_list_keys_navigate_and_reply_without_taking_composer_typing() {
+        let mut app = app();
+        app.typing.clear();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        }
+        let modifier = if cfg!(target_os = "macos") {
+            egui::Modifiers::CTRL
+        } else {
+            egui::Modifiers::ALT
+        };
+        frame_sized(&mut app, &ctx, 780.0, vec![key(egui::Key::Num2, modifier)]);
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        let chat = app.open_chat.clone().unwrap();
+        let list = crate::ui::message_keys::list_id(&chat);
+        assert!(ctx.memory(|memory| memory.has_focus(list)));
+        let messages = &app.conversations[&chat].messages;
+        let starts = crate::ui::message_keys::rows(messages, false);
+        let previous = messages[starts[starts.len() - 2]].id.clone();
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert_eq!(app.message_cursor[&chat], previous);
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::R, egui::Modifiers::NONE)],
+        );
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert_eq!(app.reply_to.as_deref(), Some(previous.as_str()));
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("composer-text"))));
+        app.reply_to = None;
+        app.composer = "Synthetic draft".into();
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::R, egui::Modifiers::NONE)],
+        );
+        assert!(
+            app.reply_to.is_none(),
+            "typing R in the field must not reply"
+        );
+        assert_eq!(app.composer, "Synthetic draft");
+    }
+
+    #[test]
+    fn message_keyboard_menu_opens_once_and_returns_focus_on_escape() {
+        let mut app = app();
+        app.typing.clear();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        }
+        let modifier = if cfg!(target_os = "macos") {
+            egui::Modifiers::CTRL
+        } else {
+            egui::Modifiers::ALT
+        };
+        frame_sized(&mut app, &ctx, 780.0, vec![key(egui::Key::Num2, modifier)]);
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::F10, egui::Modifiers::SHIFT)],
+        );
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        }
+        assert!(app.message_menu.is_none(), "the open request is consumed");
+        assert!(egui::Popup::is_any_open(&ctx));
+        let first = ctx.memory(|memory| memory.focused()).unwrap();
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_ne!(ctx.memory(|memory| memory.focused()), Some(first));
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        let chat = app.open_chat.clone().unwrap();
+        assert!(ctx.memory(|memory| memory.has_focus(crate::ui::message_keys::list_id(&chat))));
+    }
+
     fn tab() -> Vec<egui::Event> {
         vec![egui::Event::Key {
             key: egui::Key::Tab,
@@ -15933,6 +16048,7 @@ mod tests {
                 Stop::Send,
                 Stop::Attach,
                 Stop::Emoji,
+                Stop::Messages,
                 Stop::ChatSearch,
                 Stop::Chats,
                 Stop::Calls,
@@ -16050,6 +16166,7 @@ mod tests {
                         Stop::Send,
                         Stop::Attach,
                         Stop::Emoji,
+                        Stop::Messages,
                         Stop::ChatSearch,
                         Stop::Chats,
                         Stop::Calls,

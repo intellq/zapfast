@@ -849,6 +849,13 @@ mostra):
   clipe aparecia como mensagem não suportada.
 - **Clicar na hora ou nos tiques** de uma mensagem enviada abre **Dados da
   mensagem**; numa mensagem não enviada o clique continua reenviando.
+- **Mensagens pelo teclado.** Tab ou Alt+2 (Control+2 no macOS) foca a lista.
+  Use as setas, Home, End e PgUp/PgDn para navegar. Com a lista em foco,
+  R responde, E abre reações, C copia o texto disponível, F encaminha e G vai
+  à mensagem citada. Shift+F10 abre o menu; Delete e Shift+Delete abrem as
+  confirmações para apagar para mim ou para todos, quando disponíveis.
+  Enter ou Espaço abre ou reproduz anexos e abre o menu de uma chamada registrada.
+  Campos de texto, diálogos, prévias e a seleção múltipla mantêm seus controles.
 - **`Ctrl+E`** arquiva a conversa aberta, ou a desarquiva em **Arquivadas**.
 - **Nome do computador no aparelho:** novas conexões aparecem como
   "ZapFast (nome-da-máquina)" em **Aparelhos conectados** no celular.
