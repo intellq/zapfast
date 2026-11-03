@@ -650,6 +650,17 @@ Da sincronização com o upstream 0.18.2:
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
 
+Na 0.19.9, além do que veio desde a 0.19.8 (lista seguinte):
+
+- **Segurança e conexão:** ctutils, tokio e zip atualizados; reconexão quando a sessão perde o socket; fotos e vídeos em HD sem aviso duplicado.
+- **Chamadas:** áudio modernizado com AEC3, 25 fps e taxa pela codificação real, FEC de vídeo e instante de captura, correção de mídia expirada no modo anônimo e pasta de conta vinculada que vence arquivos antigos.
+- **Figurinhas Lottie recebidas** renderizadas no app e **exportação da conversa** em TXT ou ZIP com os anexos já locais.
+- **Voz entre conversas:** barra com pausar, continuar, parar e volta à origem. **Temporizadores** nas informações com confirmação própria. **Prévia de imagem colada** até 1024 px fora da UI. **Teclado** na lista e nas mensagens. **Pastas de download** por conta e conversa, desligadas por padrão.
+- **Sincronização:** arquivar só após confirmação do WhatsApp, replay único das estrelas antigas e dos nomes, metadados preservados na fusão LID/número, downloads confirmados após gravar, recibos sem reconhecer não enviados, edições criptografadas do histórico, vídeos não MP4 como documento, GIFs com mais páginas e animados, recuperação de figurinhas, ordem de envio por conversa, listas de transmissão na conversa do remetente e log anterior guardado.
+- **Busca de contatos** por início de palavra, **formatação** no menu do compositor, **prévias** no álbum sem miniatura, **selo de voz não ouvida**, **presença de gravação** separada, **números aprendidos** do grupo, **MP4 com aspect-box**, **menu de timer** no clique e **cabeçalho do painel** alinhado.
+- **Histórico em segundo plano** a cada cinco minutos, sem acordar o celular à toa, e recibos de grupo indexados.
+- **Correções:** OGG com Opus toca como voz com a duração certa; câmera YU12, QR sempre pedido, WebP de um quadro, seleção estável em histórico longo e busca sem travar; voz ouvida no celular some da fila e perde o selo aqui.
+
 Na 0.19.8, além do que veio desde a 0.19.7 (lista seguinte):
 
 - **Ligações de voz e vídeo, individuais e em grupo:** ligações de vídeo no
