@@ -10,8 +10,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::model::{
-    Chat, ChatId, Contact, Gif, GifError, GifPage, LinkCard, Message, PollDraft, StickerPack,
-    StorageStats,
+    Chat, ChatActivity, ChatId, Contact, Gif, GifError, GifPage, LinkCard, Message, PollDraft,
+    StickerPack, StorageStats,
 };
 use crate::paths::AccountDirs;
 
@@ -1319,7 +1319,7 @@ pub enum Event {
     Typing {
         chat: ChatId,
         sender: String,
-        composing: bool,
+        activity: Option<ChatActivity>,
     },
     Presence {
         id: String,

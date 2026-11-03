@@ -1820,8 +1820,14 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             palette.dim
         };
         let preview = if !typing.is_empty() {
-            let who = if chat.is_group() {
+            let recording = typing[0].2 == crate::model::ChatActivity::RecordingAudio;
+            let who = if chat.is_group() && recording {
+                tr("{name} is recording audio…")
+                    .replace("{name}", typing[0].1.trim_start_matches('~'))
+            } else if chat.is_group() {
                 tr("{name} is typing…").replace("{name}", typing[0].1.trim_start_matches('~'))
+            } else if recording {
+                tr("recording audio…").to_owned()
             } else {
                 tr("typing…").to_owned()
             };

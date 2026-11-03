@@ -666,15 +666,42 @@ fn subtitle(app: &App, chat: &Chat) -> (String, Color32) {
     let palette = app.palette;
     let typing = app.typing_in(&chat.id);
     if !typing.is_empty() {
+        let activity = typing[0].2;
         let text = if chat.is_group() {
-            let names: Vec<&str> = typing.iter().map(|(_, name)| name.as_str()).collect();
-            match names.as_slice() {
-                [] => String::new(),
-                [one] => tr("{name} is typing…").replace("{name}", one),
-                [rest @ .., last] => tr("{names} and {last} are typing…")
-                    .replace("{names}", &rest.join(", "))
-                    .replace("{last}", last),
-            }
+            let describe = |activity| {
+                let names: Vec<&str> = typing
+                    .iter()
+                    .filter(|(_, _, other)| *other == activity)
+                    .map(|(_, name, _)| name.as_str())
+                    .collect();
+                match (activity, names.as_slice()) {
+                    (_, []) => None,
+                    (crate::model::ChatActivity::RecordingAudio, [one]) => {
+                        Some(tr("{name} is recording audio…").replace("{name}", one))
+                    }
+                    (crate::model::ChatActivity::RecordingAudio, [rest @ .., last]) => Some(
+                        tr("{names} and {last} are recording audio…")
+                            .replace("{names}", &rest.join(", "))
+                            .replace("{last}", last),
+                    ),
+                    (_, [one]) => Some(tr("{name} is typing…").replace("{name}", one)),
+                    (_, [rest @ .., last]) => Some(
+                        tr("{names} and {last} are typing…")
+                            .replace("{names}", &rest.join(", "))
+                            .replace("{last}", last),
+                    ),
+                }
+            };
+            [
+                crate::model::ChatActivity::Typing,
+                crate::model::ChatActivity::RecordingAudio,
+            ]
+            .into_iter()
+            .filter_map(describe)
+            .collect::<Vec<_>>()
+            .join(" · ")
+        } else if activity == crate::model::ChatActivity::RecordingAudio {
+            tr("recording audio…").to_owned()
         } else {
             tr("typing…").to_owned()
         };
@@ -2691,7 +2718,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             .map(|message| message.sender.clone())
             .collect();
         // A typing participant may not have a visible message.
-        senders.extend(typing.iter().map(|(id, _)| id.clone()));
+        senders.extend(typing.iter().map(|(id, _, _)| id.clone()));
         for sender in senders {
             let picture = app.avatar(&sender);
             avatars.insert(sender, picture);
@@ -3938,7 +3965,11 @@ fn centered_note(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn typing_bubble(ui: &mut egui::Ui, view: &View<'_>, typers: &[(String, String)]) {
+fn typing_bubble(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    typers: &[(String, String, crate::model::ChatActivity)],
+) {
     let palette = view.palette;
     ui.horizontal(|ui| {
         if shows_sender_pictures(view.chat) {
@@ -3947,7 +3978,7 @@ fn typing_bubble(ui: &mut egui::Ui, view: &View<'_>, typers: &[(String, String)]
             let width = SENDER_AVATAR + step * (count.saturating_sub(1)) as f32;
             let (rect, _) = ui.allocate_exact_size(vec2(width, SENDER_AVATAR), Sense::hover());
             if ui.is_rect_visible(rect) {
-                for (index, (id, name)) in typers.iter().take(count).enumerate() {
+                for (index, (id, name, _)) in typers.iter().take(count).enumerate() {
                     let avatar = Rect::from_min_size(
                         rect.min + vec2(step * index as f32, 0.0),
                         Vec2::splat(SENDER_AVATAR),

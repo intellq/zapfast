@@ -601,6 +601,18 @@ msgstr ""
 msgid "{names} and {last} are typing…"
 msgstr ""
 
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "{name} is recording audio…"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "{names} and {last} are recording audio…"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "recording audio…"
+msgstr ""
+
 #: src/ui/conversation.rs:382 src/ui/dialogs.rs:1600 src/app.rs:1451
 msgid "Group"
 msgstr ""

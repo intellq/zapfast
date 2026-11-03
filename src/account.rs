@@ -64,7 +64,7 @@ pub struct Account {
     /// microseconds, and repeating it for every chat on every frame made the
     /// whole window slow for as long as the search was open.
     pub search_keys: RefCell<HashMap<String, String>>,
-    pub typing: HashMap<ChatId, Vec<(String, Instant)>>,
+    pub typing: HashMap<ChatId, Vec<(String, crate::model::ChatActivity, Instant)>>,
     pub presence: HashMap<String, crate::app::Presence>,
     pub account_receipts_off: bool,
     pub(crate) avatars: HashMap<String, Option<PathBuf>>,
