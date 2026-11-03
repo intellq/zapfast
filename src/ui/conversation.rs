@@ -12693,7 +12693,7 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
         egui::pos2(area.right() - 24.0, strip.top() - 8.0),
     );
     if stage.width() > 16.0 && stage.height() > 16.0 {
-        let item = &mut app.pending[selected].item;
+        let item = &mut app.pending[selected];
         pending_large(ui, &palette, item, selected, stage);
     }
 
@@ -12720,7 +12720,7 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
         pending_thumbnail(
             ui,
             &palette,
-            &mut app.pending[index].item,
+            &mut app.pending[index],
             index,
             rect.shrink(3.0),
         );
@@ -12783,11 +12783,7 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// The largest side a pasted picture's preview texture is made at.
-const PENDING_TEXTURE_SIDE: usize = 2048;
-
-/// A pasted picture's preview texture, made once, no larger than
-/// [`PENDING_TEXTURE_SIDE`] (and the GPU's limit).
+/// Upload a bounded preview once it is ready. Full-size pixels remain for sending.
 fn pending_texture(
     ctx: &egui::Context,
     index: usize,
@@ -12795,40 +12791,25 @@ fn pending_texture(
     height: usize,
     rgba: &[u8],
     texture: &mut Option<egui::TextureHandle>,
-) -> egui::TextureId {
-    texture
-        .get_or_insert_with(|| {
-            let limit = ctx
-                .input(|input| input.max_texture_side)
-                .min(PENDING_TEXTURE_SIDE);
-            let image = if width > limit || height > limit {
-                let scale = limit as f32 / width.max(height) as f32;
-                let (w, h) = (
-                    ((width as f32 * scale) as u32).max(1),
-                    ((height as f32 * scale) as u32).max(1),
-                );
-                match image::RgbaImage::from_raw(width as u32, height as u32, rgba.to_vec()) {
-                    Some(full) => {
-                        let small = image::imageops::resize(
-                            &full,
-                            w,
-                            h,
-                            image::imageops::FilterType::Triangle,
-                        );
-                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &small)
-                    }
-                    None => egui::ColorImage::example(),
-                }
-            } else {
-                egui::ColorImage::from_rgba_unmultiplied([width, height], rgba)
-            };
-            ctx.load_texture(
-                format!("pending-picture-{index}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            )
-        })
-        .id()
+    preview: &mut Option<egui::ColorImage>,
+) -> Option<egui::TextureId> {
+    if texture.is_none() {
+        let image = if let Some(image) = preview.take() {
+            image
+        } else if width <= crate::backend::picture_edit::PREVIEW_SIDE
+            && height <= crate::backend::picture_edit::PREVIEW_SIDE
+        {
+            egui::ColorImage::from_rgba_unmultiplied([width, height], rgba)
+        } else {
+            return None;
+        };
+        *texture = Some(ctx.load_texture(
+            format!("pending-picture-{index}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+    texture.as_ref().map(egui::TextureHandle::id)
 }
 
 /// Longest side of a video's first frame in the attachment preview.
@@ -12951,12 +12932,13 @@ fn fit_contain(pixels: Vec2, bounds: Vec2, pixels_per_point: f32) -> Vec2 {
 fn pending_large(
     ui: &mut egui::Ui,
     palette: &Palette,
-    item: &mut crate::app::Pending,
+    staged: &mut crate::app::Staged,
     index: usize,
     stage: Rect,
 ) {
     let ppp = ui.ctx().pixels_per_point();
     // A document shows as the file it arrives as, even a picture.
+    let item = &mut staged.item;
     let document = matches!(item, crate::app::Pending::Document(_));
     match item {
         crate::app::Pending::Picture {
@@ -12965,7 +12947,18 @@ fn pending_large(
             rgba,
             texture,
         } => {
-            let id = pending_texture(ui.ctx(), index, *width, *height, rgba, texture);
+            let Some(id) = pending_texture(
+                ui.ctx(),
+                index,
+                *width,
+                *height,
+                rgba,
+                texture,
+                &mut staged.preview,
+            ) else {
+                ui.put(stage, egui::Spinner::new());
+                return;
+            };
             let size = fit_contain(vec2(*width as f32, *height as f32), stage.size(), ppp);
             egui::Image::from_texture((id, size))
                 .corner_radius(6.0)
@@ -13041,10 +13034,11 @@ fn pending_large(
 fn pending_thumbnail(
     ui: &mut egui::Ui,
     palette: &Palette,
-    item: &mut crate::app::Pending,
+    staged: &mut crate::app::Staged,
     index: usize,
     rect: Rect,
 ) {
+    let item = &mut staged.item;
     let document = matches!(item, crate::app::Pending::Document(_));
     match item {
         crate::app::Pending::Picture {
@@ -13053,7 +13047,18 @@ fn pending_thumbnail(
             rgba,
             texture,
         } => {
-            let id = pending_texture(ui.ctx(), index, *width, *height, rgba, texture);
+            let Some(id) = pending_texture(
+                ui.ctx(),
+                index,
+                *width,
+                *height,
+                rgba,
+                texture,
+                &mut staged.preview,
+            ) else {
+                ui.put(rect, egui::Spinner::new());
+                return;
+            };
             egui::Image::from_texture((id, vec2(*width as f32, *height as f32)))
                 .uv(cover_uv(vec2(*width as f32, *height as f32), rect.size()))
                 .corner_radius(6.0)

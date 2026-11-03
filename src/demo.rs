@@ -3331,6 +3331,14 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "compose-emoji" => {
                 app.composer = "Andiamo 😊 con due 👍🏽 e poi testo normale".to_owned();
             }
+            "large-paste" => {
+                app.stage(crate::app::Pending::Picture {
+                    width: 2048,
+                    height: 1024,
+                    rgba: std::sync::Arc::new([48, 140, 180, 255].repeat(2048 * 1024)),
+                    texture: None,
+                });
+            }
             "attachment-draft-away" | "attachment-draft-return" => {
                 apply_flags(app, Some("staged"));
                 app.actions
@@ -6096,6 +6104,7 @@ mod tests {
             "staged",
             "attachment-draft-away",
             "attachment-draft-return",
+            "large-paste",
             "crop",
             "compose-emoji",
             "voice",

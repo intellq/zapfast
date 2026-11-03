@@ -323,7 +323,9 @@ sozinho a partir das Releases do fork (não das do upstream).
   anexados ocupam o lugar do histórico, como no celular: o arquivo escolhido
   aparece grande, e uma faixa embaixo mostra todos, para escolher, remover ou
   anexar mais. A legenda vai na caixa de digitação logo abaixo; Esc ou o X
-  descartam tudo.
+  removem os anexos e preservam o texto e a resposta em edição. Imagens grandes
+  coladas têm prévias de até 1024 pixels preparadas em segundo plano, mantendo
+  a resolução original no envio.
 - **Ícone por tipo de arquivo.** Documentos aparecem como uma folha com a
   extensão (PDF, DOCX, XLSX, ZIP, RAR, 7Z…) numa faixa na cor do tipo, na
   conversa e na prévia de anexos, em vez de um ícone genérico.
