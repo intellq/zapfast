@@ -125,6 +125,13 @@ sozinho a partir das Releases do fork (não das do upstream).
 - **Figurinhas recuperáveis:** arquivos ausentes voltam a baixar; arquivos que
   não podem ser exibidos oferecem nova tentativa ao clicar, sem repetir o
   download indefinidamente.
+- **Subpastas opcionais para downloads.** Em **Configurações › Arquivos**, ative
+  **Separar downloads por conta e conversa** para guardar novos arquivos como
+  `pasta escolhida/+número da conta/nome da conversa/arquivo`. O padrão continua
+  desligado, com os arquivos diretamente na pasta escolhida. Nomes repetidos de
+  conversas recebem um número para distinguir as pastas. Arquivos antigos não
+  são movidos; sem pasta escolhida, continua valendo o cache de cada conta.
+  Os nomes dessas pastas mostram o número da conta e o nome da conversa no disco.
 - **Downloads mais confiáveis:** um anexo só é confirmado depois de seu
   caminho ser gravado no histórico. Arquivos temporários de downloads
   interrompidos são limpos; anexos cujo cache desapareceu voltam a oferecer
@@ -1994,7 +2001,7 @@ from the environment and honors `NO_PROXY`.
 | Account list | `~/.config/zapfast/accounts.json` | Which numbers are linked here and which one is showing |
 | Device keys | `~/.local/state/zapfast/accounts/<id>/session.db` | Owned by whatsapp-rust; deleting it unlinks that number |
 | Messages | `~/.local/state/zapfast/accounts/<id>/archive.db` | SQLCipher-encrypted SQLite, unlocked by the OS keyring; raw messages retain attachment keys |
-| Attachments, avatars | `~/.cache/zapfast/accounts/<id>/` | Safe to delete; **Settings > Files > Change…** sends new downloads to another folder, leaving earlier ones in place |
+| Attachments, avatars | `~/.cache/zapfast/accounts/<id>/` | Safe to delete; **Settings > Files > Change…** sends new downloads to another folder, leaving earlier ones in place. Optional account/chat subfolders are off by default and expose those names in local paths. |
 | Favorite stickers and packs | `~/.local/state/zapfast/accounts/<id>/stickers/` | Plain WebP files; each pack is a folder |
 | Wallpaper image | `~/.local/state/zapfast/accounts/<id>/wallpaper.jpg` | Copy of the chosen picture for that number, or `.png`, `.webp`, `.gif`; deleted by **Remove image** |
 | Per-number settings | `~/.local/state/zapfast/accounts/<id>/settings.json` | Notifications, receipts, typing, automatic downloads, the last open chat, and the wallpaper of that number |

@@ -1284,6 +1284,30 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
+    files.row_with_width(
+        translated(locale, "Organize downloads by account and chat"),
+        translated(
+            locale,
+            "Only in the chosen downloads folder. Existing files stay where they are.",
+        ),
+        56.0,
+        move |ui, app| {
+            let mut value = app.settings.organize_downloads;
+            let response = widgets::switch(ui, &palette, &mut value);
+            theme::reveal_focus(&response);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox,
+                    true,
+                    value,
+                    crate::i18n::gettext(app.locale, "Organize downloads by account and chat"),
+                )
+            });
+            if response.changed() {
+                app.actions.push(Action::SetOrganizeDownloads(value));
+            }
+        },
+    );
     files.block(
         vec![
             translated(locale, "Storage used"),

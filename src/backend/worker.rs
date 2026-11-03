@@ -48,6 +48,7 @@ mod chat_export;
 mod contact_names;
 mod device_store;
 mod disappearing;
+mod download_folders;
 mod favorite_chats;
 mod interactive;
 mod link_preview;
@@ -956,6 +957,7 @@ pub async fn run(
         group_info_retry: Vec::new(),
         presence_subscribed: HashSet::new(),
         download_folder: None,
+        organize_downloads: false,
         keep_chats_archived: true,
         online_wanted: false,
         online_changed: Instant::now(),
@@ -1427,6 +1429,7 @@ struct Worker {
     presence_subscribed: HashSet<String>,
     /// Chosen folder for new downloads, when not the cache.
     download_folder: Option<PathBuf>,
+    organize_downloads: bool,
     /// Settings' "Keep chats archived". Off, a new message unarchives its
     /// chat here, as the phone does; WhatsApp sends no mutation for it.
     keep_chats_archived: bool,
@@ -2914,7 +2917,28 @@ impl Worker {
     /// Where a new download goes: the chosen folder while it can be
     /// created, otherwise the cache, so an unplugged drive does not stop
     /// downloads.
-    fn download_dir(&self) -> PathBuf {
+    fn download_dir(&self, chat: &str) -> PathBuf {
+        if self.organize_downloads
+            && let Some(root) = &self.download_folder
+        {
+            let account =
+                download_folders::account_folder(root, &self.dirs.id, self.me_pn.as_deref());
+            let name = self
+                .archive
+                .chat(chat)
+                .ok()
+                .flatten()
+                .map(|chat| chat.name)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| chat.split('@').next().unwrap_or(chat).to_owned());
+            let folder = download_folders::chat_folder(&self.archive, &account, chat, &name);
+            return if download_folders::create_folder(root, &folder).is_ok() {
+                folder
+            } else {
+                log::warn!("the organized download folder is unavailable; using the cache");
+                self.dirs.media_cache_dir()
+            };
+        }
         match &self.download_folder {
             Some(folder) if std::fs::create_dir_all(folder).is_ok() && folder.is_dir() => {
                 folder.clone()
@@ -2924,6 +2948,17 @@ impl Worker {
                 self.dirs.media_cache_dir()
             }
             None => self.dirs.media_cache_dir(),
+        }
+    }
+
+    /// Never sweep a layout while an attachment may still be writing there.
+    fn discard_organized_staging(&self) {
+        if self.organize_downloads
+            && self.downloads.is_empty()
+            && self.sticker_posters.is_empty()
+            && let Some(root) = &self.download_folder
+        {
+            download_folders::discard_staging(root, &self.dirs.id, self.me_pn.as_deref());
         }
     }
 
@@ -7464,6 +7499,11 @@ impl Worker {
                     discard_attachment_staging(folder);
                 }
                 self.download_folder = folder;
+                self.discard_organized_staging();
+            }
+            Command::SetOrganizeDownloads(on) => {
+                self.organize_downloads = on;
+                self.discard_organized_staging();
             }
             Command::SetKeepDeletedMessages(keep) => self.keep_deleted = keep,
             Command::SetAnonymous { on, until } => {
@@ -10178,7 +10218,7 @@ impl Worker {
             }
             None
         };
-        let dir = self.download_dir();
+        let dir = self.download_dir(&chat);
         // In the reader's own folder a document keeps the name it was sent
         // with (#363); the cache keeps names unique by message.
         let own_folder = dir != self.dirs.media_cache_dir();
@@ -10295,7 +10335,7 @@ impl Worker {
             self.sticker_posters.remove(&(chat, id));
             return;
         };
-        let dir = self.download_dir();
+        let dir = self.download_dir(&chat);
         let commands = self.commands.clone();
         tokio::spawn(async move {
             let path = media_path(&dir, &chat, &format!("{id}-poster"), "image/webp", None);
@@ -17932,15 +17972,117 @@ mod tests {
         worker
             .handle_command(Command::SetDownloadFolder(Some(chosen.clone())))
             .await;
-        assert_eq!(worker.download_dir(), chosen);
+        assert_eq!(worker.download_dir("fixture@s.whatsapp.net"), chosen);
         assert!(chosen.is_dir(), "the folder is created when needed");
         // A folder that cannot exist, such as one below a file, falls back.
         std::fs::write(root.join("file"), b"").unwrap();
         worker.download_folder = Some(root.join("file/inside"));
-        assert_eq!(worker.download_dir(), worker.dirs.media_cache_dir());
+        assert_eq!(
+            worker.download_dir("fixture@s.whatsapp.net"),
+            worker.dirs.media_cache_dir()
+        );
         worker.download_folder = None;
-        assert_eq!(worker.download_dir(), worker.dirs.media_cache_dir());
+        assert_eq!(
+            worker.download_dir("fixture@s.whatsapp.net"),
+            worker.dirs.media_cache_dir()
+        );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn organized_downloads_are_opt_in_and_isolate_accounts_and_chats() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        let first = "15550002222@s.whatsapp.net";
+        let second = "15550003333@s.whatsapp.net";
+        worker.archive.ensure_chat(first, "Family").unwrap();
+        worker.archive.ensure_chat(second, "family").unwrap();
+        worker.download_folder = Some(root.path().to_path_buf());
+        assert!(!worker.organize_downloads);
+        assert_eq!(worker.download_dir(first), root.path());
+        let original = root.path().join("already-downloaded.pdf");
+        std::fs::write(&original, b"synthetic previous download").unwrap();
+        worker
+            .handle_command(Command::SetOrganizeDownloads(true))
+            .await;
+        let one = worker.download_dir(first);
+        let two = worker.download_dir(second);
+        assert_eq!(one.parent().unwrap().parent(), Some(root.path()));
+        assert_eq!(one.file_name().unwrap(), "Family");
+        assert_eq!(two.file_name().unwrap(), "family (2)");
+        assert_ne!(one, two);
+        assert!(one.is_dir() && two.is_dir());
+        assert_eq!(worker.download_dir(first), one);
+        let (mut other, _events, _commands, _wa) = receipt_tests::worker();
+        other.me_pn = Some("15550004444@s.whatsapp.net".into());
+        other.archive.ensure_chat(first, "Family").unwrap();
+        other.download_folder = Some(root.path().to_path_buf());
+        other.organize_downloads = true;
+        assert_ne!(
+            other.download_dir(first),
+            one,
+            "identical chats in different accounts have separate folders"
+        );
+        worker
+            .handle_command(Command::SetOrganizeDownloads(false))
+            .await;
+        assert_eq!(worker.download_dir(first), root.path());
+        assert_eq!(
+            std::fs::read(original).unwrap(),
+            b"synthetic previous download"
+        );
+        assert!(
+            one.is_dir(),
+            "disabling does not move or remove existing folders"
+        );
+        worker.download_folder = None;
+        worker.organize_downloads = true;
+        assert_eq!(worker.download_dir(first), worker.dirs.media_cache_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn organized_downloads_reject_symbolic_account_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.download_folder = Some(root.path().to_path_buf());
+        worker.organize_downloads = true;
+        let account =
+            download_folders::account_folder(root.path(), &worker.dirs.id, worker.me_pn.as_deref());
+        std::os::unix::fs::symlink(outside.path(), account).unwrap();
+        let chat = "15550002222@s.whatsapp.net";
+        worker.ensure_chat(chat, Some("Family"));
+        assert_eq!(worker.download_dir(chat), worker.dirs.media_cache_dir());
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn changing_organization_never_removes_an_active_download() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.download_folder = Some(root.path().to_path_buf());
+        worker.organize_downloads = true;
+        let chat = "15550002222@s.whatsapp.net";
+        worker.ensure_chat(chat, Some("Family"));
+        let folder = worker.download_dir(chat);
+        let staging = folder.join(".picture.jpg.0123456789abcdef.part");
+        std::fs::write(&staging, b"synthetic active download").unwrap();
+        worker
+            .downloads
+            .insert((chat.into(), "picture".into(), None));
+        worker
+            .handle_command(Command::SetOrganizeDownloads(true))
+            .await;
+        assert!(staging.exists());
+        worker.downloads.clear();
+        worker
+            .handle_command(Command::SetOrganizeDownloads(true))
+            .await;
+        assert!(
+            !staging.exists(),
+            "only abandoned staging is swept when no attachment is writing"
+        );
     }
 
     #[test]
@@ -20107,6 +20249,7 @@ mod receipt_tests {
             group_info_retry: Vec::new(),
             presence_subscribed: HashSet::new(),
             download_folder: None,
+            organize_downloads: false,
             keep_chats_archived: true,
             online_wanted: false,
             online_changed: Instant::now(),

@@ -6144,3 +6144,11 @@ msgstr ""
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "Go to replied message"
 msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Organize downloads by account and chat"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Only in the chosen downloads folder. Existing files stay where they are."
+msgstr ""

@@ -656,6 +656,8 @@ pub enum Command {
     },
     /// Where new downloads go; `None` is the cache.
     SetDownloadFolder(Option<std::path::PathBuf>),
+    /// Whether new downloads in the chosen folder use account/chat subfolders.
+    SetOrganizeDownloads(bool),
     SetKeepDeletedMessages(bool),
     /// Anonymous mode for this account, and when it was last turned off (see
     /// `AccountSettings::anonymous_until`).

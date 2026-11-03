@@ -2024,6 +2024,9 @@ impl App {
         backend.send(Command::SetDownloadFolder(
             self.settings.download_folder.clone(),
         ));
+        backend.send(Command::SetOrganizeDownloads(
+            self.settings.organize_downloads,
+        ));
         backend.send(Command::SetKeepDeletedMessages(
             self.settings.keep_deleted_messages,
         ));
@@ -9478,6 +9481,13 @@ impl App {
                 self.backend
                     .send(Command::SetDisappearingTimer { chat, seconds });
             }
+            Action::SetOrganizeDownloads(on) => {
+                self.settings.organize_downloads = on;
+                self.mark_settings_dirty();
+                for account in &self.accounts {
+                    account.backend.send(Command::SetOrganizeDownloads(on));
+                }
+            }
             Action::SetDownloadFolder(folder) => {
                 self.settings.download_folder = folder.clone();
                 self.mark_settings_dirty();
@@ -11511,6 +11521,7 @@ fn allowed_while_locked(action: &Action) -> bool {
             | Action::SetChatSound { .. }
             | Action::SetNotificationSound { .. }
             | Action::SetDownloadFolder(_)
+            | Action::SetOrganizeDownloads(_)
             // The call window is its own window and shows no one while locked;
             // its buttons keep working so a call can be ended or muted.
             | Action::HangupCall
@@ -13441,6 +13452,13 @@ mod tests {
                 Command::SetDownloadFolder(Some(ref chosen)) if *chosen == folder
             )),
             "the hidden account downloads there too"
+        );
+        app.apply(Action::SetOrganizeDownloads(true), &ctx);
+        assert!(app.settings.organize_downloads);
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|command| matches!(command, Command::SetOrganizeDownloads(true))),
+            "the hidden account receives the organization choice too"
         );
     }
 
