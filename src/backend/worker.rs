@@ -4190,15 +4190,15 @@ impl Worker {
                                     expiration
                                 ),
                             };
-                            self.file_timer_notice(
-                                &chat,
-                                &id,
-                                actor,
+                            self.file_timer_notice(disappearing::Notice {
+                                chat: &chat,
+                                id: &id,
+                                sender: actor,
                                 from_me,
                                 timestamp,
-                                *expiration,
-                                update.notify.as_deref(),
-                            );
+                                seconds: *expiration,
+                                push_name: update.notify.as_deref(),
+                            });
                             self.emit_chat(&chat);
                         }
                     }
@@ -4980,15 +4980,15 @@ impl Worker {
                         "protocol timer update: duration={expiration}s timestamp={timestamp} fallback_timestamp={used_fallback} accepted={accepted}"
                     );
                     if accepted {
-                        self.file_timer_notice(
-                            &chat,
-                            &format!("{}{}", crate::model::TIMER_NOTICE_PREFIX, info.id),
-                            sender.clone(),
+                        self.file_timer_notice(disappearing::Notice {
+                            chat: &chat,
+                            id: &format!("{}{}", crate::model::TIMER_NOTICE_PREFIX, info.id),
+                            sender: sender.clone(),
                             from_me,
                             timestamp,
-                            expiration,
-                            push_name.as_deref(),
-                        );
+                            seconds: expiration,
+                            push_name: push_name.as_deref(),
+                        });
                         self.emit_chat(&chat);
                     }
                 } else {

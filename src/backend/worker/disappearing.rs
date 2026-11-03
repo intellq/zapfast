@@ -46,6 +46,17 @@ pub(super) struct EarlyAck {
     at: Instant,
 }
 
+/// Identity and actor supplied by either accepted timer-change path.
+pub(super) struct Notice<'a> {
+    pub chat: &'a str,
+    pub id: &'a str,
+    pub sender: String,
+    pub from_me: bool,
+    pub timestamp: i64,
+    pub seconds: u32,
+    pub push_name: Option<&'a str>,
+}
+
 impl Worker {
     /// Changes a chat's disappearing-message timer using the direct or group
     /// WhatsApp API. A direct change is written only once the server acks it;
@@ -249,15 +260,15 @@ impl Worker {
             .set_ephemeral(&chat, pending.seconds, pending.sent_at)
             .unwrap_or(false)
         {
-            self.file_timer_notice(
-                &chat,
-                &format!("{}{}", crate::model::TIMER_NOTICE_PREFIX, id),
-                self.me(),
-                true,
-                pending.sent_at,
-                pending.seconds,
-                None,
-            );
+            self.file_timer_notice(Notice {
+                chat: &chat,
+                id: &format!("{}{}", crate::model::TIMER_NOTICE_PREFIX, id),
+                sender: self.me(),
+                from_me: true,
+                timestamp: pending.sent_at,
+                seconds: pending.seconds,
+                push_name: None,
+            });
             self.emit_chat(&chat);
         }
     }
@@ -334,17 +345,16 @@ impl Worker {
     /// Files the system row for a timer change the archive accepted. The row
     /// shares the change's stable id, so a redelivery replaces it rather than
     /// making a second notice.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn file_timer_notice(
-        &mut self,
-        chat: &str,
-        id: &str,
-        sender: String,
-        from_me: bool,
-        timestamp: i64,
-        seconds: u32,
-        push_name: Option<&str>,
-    ) {
+    pub(super) fn file_timer_notice(&mut self, notice: Notice<'_>) {
+        let Notice {
+            chat,
+            id,
+            sender,
+            from_me,
+            timestamp,
+            seconds,
+            push_name,
+        } = notice;
         // A notice removed by clearing or deleting the chat must stay gone,
         // even if the same change is delivered again.
         if self.predates_removal(chat, timestamp) {
