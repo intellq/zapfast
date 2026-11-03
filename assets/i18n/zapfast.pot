@@ -6092,3 +6092,11 @@ msgstr ""
 #: src/archive/chat_export.rs
 msgid "attachment omitted"
 msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Voice message playing in {chat}"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Stop"
+msgstr ""

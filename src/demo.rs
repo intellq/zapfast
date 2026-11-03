@@ -2002,6 +2002,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 );
                 app.conversations.get_mut(SAMPLES[0].id).unwrap().messages = vec![row];
             }
+            "voice-bar" => {
+                app.player.hold_paused("demo-voice");
+                app.play_clip_from(SAMPLES[1].id);
+            }
             "video" => video_sample(app, None),
             "video-playing" => video_sample(app, Some("demo-video")),
             "media-album" => media_album_sample(app, true),
@@ -5948,6 +5952,7 @@ mod tests {
             "motion-playing",
             "motion-preview",
             "motion-viewer",
+            "voice-bar",
             "lottie",
             "video",
             "video-playing",

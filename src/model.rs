@@ -2629,6 +2629,8 @@ pub enum Action {
         path: PathBuf,
         fraction: f32,
     },
+    ToggleVoice,
+    StopVoice,
     /// Sets the voice playback speed to one of the supported speeds.
     SetVoiceSpeed(f32),
     /// Transcribes a voice message on this computer, or shows its

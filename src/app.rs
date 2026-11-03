@@ -611,6 +611,7 @@ pub struct App {
     /// Chat whose voice messages carry on into the next unheard one when a
     /// clip ends. Leaving the chat, or playing a video, ends the run.
     voice_chat: Option<ChatId>,
+    voice_origin: Option<(crate::model::AccountId, ChatId)>,
     /// Next voice message of a run, playing once its download finishes, and
     /// when the download began. Media stays paused for a short while meanwhile.
     voice_wanted: Option<(ChatId, String, Instant)>,
@@ -1623,6 +1624,7 @@ impl App {
             sticker_posters_asked: HashSet::new(),
             batch_save: None,
             voice_chat: None,
+            voice_origin: None,
             voice_wanted: None,
             recording: None,
             voice_once: false,
@@ -8137,9 +8139,24 @@ impl App {
                 self.video.stop();
                 self.voice_wanted = None;
                 self.voice_chat = self.open_chat.clone();
+                self.voice_origin = self
+                    .open_chat
+                    .clone()
+                    .map(|chat| (self.account().id.clone(), chat));
                 if let Err(error) = self.player.seek(&message, &path, fraction) {
                     self.toast_error(error);
                 }
+            }
+            Action::ToggleVoice => {
+                if let Err(error) = self.player.toggle_current() {
+                    self.toast_error(error);
+                }
+            }
+            Action::StopVoice => {
+                self.player.stop();
+                self.voice_origin = None;
+                self.voice_chat = None;
+                self.voice_wanted = None;
             }
             Action::SetVoiceSpeed(speed) => {
                 self.settings.voice_speed = self.player.set_speed(crate::audio::allowed_speed(
@@ -10245,11 +10262,44 @@ impl App {
         self.video.stop();
         self.voice_wanted = None;
         self.voice_chat = self.open_chat.clone();
+        self.voice_origin = self
+            .open_chat
+            .clone()
+            .map(|chat| (self.account().id.clone(), chat));
         if let Err(error) = self.player.toggle(&message, &path) {
             self.toast_error(error);
             return;
         }
         self.tell_played(message);
+    }
+
+    /// The owner stays with a clip after changing chats, independently of the next-voice run.
+    pub fn voice_elsewhere(&self) -> Option<(ChatId, String)> {
+        let (owner, chat) = self.voice_origin.as_ref()?;
+        if *owner != self.account().id {
+            return None;
+        }
+        let message = self.player.current()?;
+        if self.player.status(message).state == crate::audio::State::Idle {
+            return None;
+        }
+        let visible = self.chat_view() && self.current_chat().is_some_and(|open| open.id == *chat);
+        (!visible).then(|| (chat.clone(), message.to_owned()))
+    }
+
+    pub fn voice_chat_title(&self, chat: &str) -> String {
+        match self.chat(chat) {
+            Some(known) if known.locked && !self.locked_folder_open() => {
+                crate::i18n::tr("Locked chat").into()
+            }
+            Some(known) => self.chat_title(known),
+            None => crate::i18n::tr("Voice message").into(),
+        }
+    }
+
+    #[cfg(any(test, feature = "demo"))]
+    pub fn play_clip_from(&mut self, chat: &str) {
+        self.voice_origin = Some((self.account().id.clone(), chat.to_owned()));
     }
 
     fn tell_played(&mut self, message: String) {
@@ -12684,6 +12734,34 @@ mod tests {
     }
 
     /// Export state follows its account and ignores progress from an older request.
+    #[test]
+    fn voice_bar_follows_the_clip_without_crossing_accounts_or_sending_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = two_accounts(directory.path());
+        app.active = 1;
+        app.chats
+            .push(Chat::new("voice".into(), "Voice chat".into()));
+        app.chats
+            .push(Chat::new("other".into(), "Other chat".into()));
+        app.player.hold_paused("clip");
+        app.play_clip_from("voice");
+        app.open_chat = Some("voice".into());
+        assert!(app.voice_elsewhere().is_none());
+        app.open_chat = Some("other".into());
+        assert_eq!(app.voice_elsewhere(), Some(("voice".into(), "clip".into())));
+        app.chat_mut("voice").unwrap().locked = true;
+        assert_eq!(
+            app.voice_chat_title("voice"),
+            crate::i18n::tr("Locked chat")
+        );
+        app.active = 0;
+        assert!(app.voice_elsewhere().is_none());
+        app.active = 1;
+        app.apply(Action::StopVoice, &egui::Context::default());
+        assert!(app.voice_elsewhere().is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
     #[test]
     fn chat_exports_are_account_local_and_ignore_stale_progress() {
         let directory = tempfile::tempdir().unwrap();

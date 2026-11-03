@@ -45,6 +45,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if theme::chrome_in_headers(ui.ctx()) {
             super::banner(app, ui);
         }
+        super::voice_bar::show(app, ui);
         empty(app, ui);
         return;
     };
@@ -53,6 +54,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if theme::chrome_in_headers(ui.ctx()) {
         super::banner(app, ui);
     }
+    super::voice_bar::show(app, ui);
     pin_banner(app, ui, &chat);
     composer(app, ui, &chat);
     // Attachments waiting to be sent take the history's place, as on the

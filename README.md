@@ -54,6 +54,11 @@ sozinho a partir das Releases do fork (não das do upstream).
 
 ### Mudanças
 
+- **Controles do áudio em outra conversa:** uma barra abaixo do cabeçalho permite
+  pausar, continuar ou parar a mensagem de voz e voltar à conversa de origem.
+  A barra respeita a conta do áudio e oculta o nome de conversas trancadas.
+  Prévia offline: `--demo-page voice-bar`.
+
 - **Exportação local de conversas:** no menu da conversa, **Exportar conversa…**
   salva um TXT ou um ZIP com os anexos já baixados. Inclui somente o histórico
   deste computador, sem pedir mensagens ou arquivos ao telefone. Conversas

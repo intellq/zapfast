@@ -51,3 +51,4 @@ src/ui/calls.rs
 src/ui/chat_export.rs
 src/archive/chat_export.rs
 src/backend/worker/chat_export.rs
+src/ui/voice_bar.rs
