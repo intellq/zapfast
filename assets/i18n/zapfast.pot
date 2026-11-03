@@ -6100,3 +6100,23 @@ msgstr ""
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "Stop"
 msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Connect to WhatsApp to change disappearing messages."
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Could not change disappearing messages."
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Only admins can change disappearing messages."
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "{name} turned off disappearing messages"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "{name} changed the disappearing messages setting to {duration}"
+msgstr ""

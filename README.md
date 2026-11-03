@@ -327,10 +327,10 @@ sozinho a partir das Releases do fork (não das do upstream).
 - **Ícone por tipo de arquivo.** Documentos aparecem como uma folha com a
   extensão (PDF, DOCX, XLSX, ZIP, RAR, 7Z…) numa faixa na cor do tipo, na
   conversa e na prévia de anexos, em vez de um ícone genérico.
-- **Duração das mensagens temporárias nas informações.** Em **⋯ ›
-  Informações** de um contato ou grupo com mensagens temporárias ligadas,
-  aparece por quanto tempo elas ficam (por exemplo, "Mensagens temporárias:
-  7 dias").
+- **Mensagens temporárias nas informações.** Em **⋯ › Informações**, escolha
+  desligadas, 24 horas, 7 dias ou 90 dias. A mudança só é aplicada após confirmação
+  do WhatsApp, respeita as permissões do grupo e fica indisponível no modo anônimo.
+  As mensagens continuam preservadas no arquivo local após expirarem no celular.
 - **Miniatura da foto citada.** Ao responder a uma foto ou vídeo, a citação
   mostra uma miniatura dele à direita, na mensagem e na barra de resposta,
   como no celular. Vale quando a mensagem citada está carregada na conversa.
@@ -1437,7 +1437,10 @@ de sincronizar a exclusão "para mim" com o celular é uma extensão deste fork.
   sends the deletion to your phone and linked devices. Uncheck **Also delete
   on phone** to delete only the local copy. Neither can be undone, because
   the archive here is the only local copy.
-- **Disappearing-message timers.** Outgoing messages use the chat's known
+- **Disappearing-message timers.** Chat information lets you choose Off, 24 hours,
+  7 days or 90 days, after WhatsApp confirms and subject to group permissions.
+  Changes are disabled in anonymous mode. A system row records live changes.
+  Outgoing messages use the chat's known
   timer, including replies, attachments, edits, and forwards. Forwarded copies
   use the destination chat's timer. Received messages remain in the local archive
   after they expire on the phone.

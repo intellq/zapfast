@@ -574,11 +574,23 @@ pub struct ComposerLink {
 }
 
 impl Message {
+    /// Whether WhatsApp also holds this row under an id it can be named by. A
+    /// send still pending or failed here may never have reached it, and a
+    /// disappearing-timer notice is filed under an id it never issued. Neither
+    /// may be named in a message range sent to the phone.
+    pub fn known_to_phone(&self) -> bool {
+        !timer_notice_id(&self.id)
+            && !(self.from_me && matches!(self.status, Delivery::Pending | Delivery::Failed))
+    }
+
     /// Returns a valid individual sender only for an incoming, non-revoked group message.
     pub fn private_reply_recipient(&self) -> Option<&str> {
         (!self.from_me
             && ChatKind::from_id(&self.chat) == ChatKind::Group
-            && !matches!(self.content, Content::Revoked { .. })
+            && !matches!(
+                self.content,
+                Content::Revoked { .. } | Content::DisappearingTimer { .. }
+            )
             && self.sender.split_once('@').is_some_and(|(user, server)| {
                 !user.is_empty() && matches!(server, "s.whatsapp.net" | "lid")
             }))
@@ -800,6 +812,14 @@ pub enum Content {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept: Option<Box<Content>>,
     },
+    /// A disappearing-message timer change, drawn as a centred system row
+    /// rather than a bubble. The message's `from_me` and `sender` say who
+    /// changed it.
+    #[serde(rename = "disappearing_timer")]
+    DisappearingTimer {
+        /// The new duration in seconds; `0` means the timer was turned off.
+        seconds: u32,
+    },
     /// Unsupported content with a user-facing description.
     Unsupported {
         what: String,
@@ -845,6 +865,22 @@ pub const CALL_ENTRY_PREFIX: &str = "zapfast-call-";
 /// under. No chat has it: such a call belongs to none, so its entries show on
 /// the Calls page alone, never in the chat list.
 pub const CALL_LINK_CHAT: &str = "zapfast-call-link";
+
+/// The id prefix of the disappearing-timer notices ZapFast files from live
+/// setting changes. They are local system rows, never sent anywhere.
+pub const TIMER_NOTICE_PREFIX: &str = "zapfast-timer-";
+
+/// Whether `id` is one ZapFast made up for a row of its own, which no server
+/// ever issued: a call entry, or a disappearing-timer notice. Nothing sent to
+/// WhatsApp may name such an id.
+pub fn local_message_id(id: &str) -> bool {
+    id.starts_with(CALL_ENTRY_PREFIX) || timer_notice_id(id)
+}
+
+/// Whether `id` names a disappearing-timer notice.
+pub fn timer_notice_id(id: &str) -> bool {
+    id.starts_with(TIMER_NOTICE_PREFIX)
+}
 
 /// How far apart, in seconds, two entries for one call may be: the phone's
 /// call-log message and the call's record are stamped by different clocks.
@@ -1364,6 +1400,10 @@ impl Content {
                 tr("Contact: {name}").replace("{name}", display_name)
             }
             Self::Poll { question, .. } => tr("Poll: {question}").replace("{question}", question),
+            Self::DisappearingTimer { seconds } => {
+                crate::util::disappearing_line(crate::i18n::current(), Some(*seconds))
+                    .unwrap_or_default()
+            }
             Self::Revoked { .. } => tr("This message was deleted").to_owned(),
             Self::Unsupported { what } => {
                 tr("Unsupported message ({what})").replace("{what}", &unsupported_kind(what))
@@ -3078,6 +3118,11 @@ pub enum Action {
     },
     /// Asks for an audio file for one chat's notifications.
     PickChatSound(ChatId),
+    /// Changes a chat's disappearing-message timer; `0` turns it off.
+    SetDisappearingTimer {
+        chat: ChatId,
+        seconds: u32,
+    },
     /// Asks for a folder for new downloads.
     PickDownloadFolder,
     /// Changes our display name and About text; `None` keeps the current one.

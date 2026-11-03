@@ -116,6 +116,9 @@ pub struct Account {
     pub account_privacy: crate::privacy::Snapshot,
     pub interactive_sending: HashSet<(ChatId, String)>,
     pub group_saving: HashSet<ChatId>,
+    /// Chats whose disappearing-timer change is on its way to WhatsApp. The
+    /// control stays disabled and the old timer stays visible until it lands.
+    pub timer_saving: HashSet<ChatId>,
     pub(crate) reported_online: Option<bool>,
     /// The anonymous mode the backend last heard of: from its settings at spawn, then each change.
     pub(crate) reported_anonymous: bool,
@@ -237,6 +240,7 @@ impl Account {
             account_privacy: crate::privacy::Snapshot::default(),
             interactive_sending: HashSet::new(),
             group_saving: HashSet::new(),
+            timer_saving: HashSet::new(),
             reported_online: None,
             reported_anonymous,
             pin_limit: crate::backend::PINNED_CHATS,

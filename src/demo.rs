@@ -2214,6 +2214,24 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.typing.clear();
                 app.scroll_to_bottom = true;
             }
+            "timer-notice" => {
+                let chat = app.open_chat.clone().unwrap();
+                app.conversations
+                    .get_mut(&chat)
+                    .unwrap()
+                    .messages
+                    .push(message(
+                        &chat,
+                        "zapfast-timer-demo",
+                        true,
+                        crate::util::now(),
+                        Content::DisappearingTimer { seconds: 604_800 },
+                    ));
+                app.scroll_to_bottom = true;
+            }
+            "timer-menu" => {
+                app.open_timer_menu = app.open_chat.clone();
+            }
             "disappearing-direct" => {
                 // A one-to-one chat with its own duration, so the timer shows
                 // in the contact details as well as the group's.
@@ -5965,6 +5983,8 @@ mod tests {
             "disappearing-off",
             "disappearing,group-info",
             "disappearing-direct,info",
+            "disappearing-direct,info,timer-menu",
+            "timer-notice",
             "disappearing-off,info",
             "settings",
             "settings-search=Notifications",
@@ -6968,12 +6988,10 @@ mod tests {
         }
     }
 
-    /// The timer line says what WhatsApp says: a duration for a chat with one,
-    /// "Off" for a chat the phone turned it off for, and nothing at all for a
-    /// chat nobody has mentioned a timer for, which includes a frame where the
-    /// row was drawn a moment ago and the chat changed under it.
+    /// Known timers show their duration; an editable chat with no known timer
+    /// offers the control without guessing that disappearing messages are off.
     #[test]
-    fn chat_info_says_the_timer_and_hides_what_it_does_not_know() {
+    fn chat_info_says_the_timer_without_guessing_unknown_values() {
         use crate::ui::dialogs::disappearing_timer_id;
         for (page, expected) in [
             (
@@ -6985,8 +7003,8 @@ mod tests {
                 Some("Disappearing messages: 7 days"),
             ),
             ("disappearing-off,info", Some("Disappearing messages: Off")),
-            ("group-info", None),
-            ("info", None),
+            ("group-info", Some("Disappearing messages")),
+            ("info", Some("Disappearing messages")),
         ] {
             let mut app = app();
             let ctx = egui::Context::default();
@@ -7043,8 +7061,8 @@ mod tests {
         render(&mut app, &ctx);
 
         assert!(
-            drawn(&ctx).is_none(),
-            "the previous chat's row is still marked"
+            drawn(&ctx).is_some_and(|row| row.text == "Disappearing messages"),
+            "the next chat offers a timer without reusing the previous value"
         );
     }
 

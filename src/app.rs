@@ -364,6 +364,7 @@ pub(crate) fn can_select(content: &Content) -> bool {
             | Content::PhoneOnly { .. }
             | Content::Unsupported { .. }
             | Content::Call { .. }
+            | Content::DisappearingTimer { .. }
     )
 }
 
@@ -573,6 +574,8 @@ pub struct App {
     /// Demo/test: keep the open chat's header menu open.
     #[cfg(any(test, feature = "demo"))]
     pub open_header_menu: Option<ChatId>,
+    #[cfg(any(test, feature = "demo"))]
+    pub open_timer_menu: Option<ChatId>,
     /// Emoji-grid header to scroll into view.
     pub emoji_jump: Option<&'static str>,
     /// Attachments pending in the composer.
@@ -1168,7 +1171,8 @@ impl fastframe_shell::Resident for App {
 fn anonymous_refuses(action: &Action) -> bool {
     matches!(
         action,
-        Action::StartCall { .. }
+        Action::SetDisappearingTimer { .. }
+            | Action::StartCall { .. }
             | Action::AnswerCall
             | Action::AnswerCallWithoutVideo
             | Action::DeclineCall
@@ -1607,6 +1611,8 @@ impl App {
             open_chat_menu: None,
             #[cfg(any(test, feature = "demo"))]
             open_header_menu: None,
+            #[cfg(any(test, feature = "demo"))]
+            open_timer_menu: None,
             emoji_jump: None,
             pending: Vec::new(),
             next_pending_id: 0,
@@ -4683,6 +4689,13 @@ impl App {
                     self.group_saving.remove(&chat);
                 }
             }
+            Event::TimerSaving { chat, saving } => {
+                if saving {
+                    self.timer_saving.insert(chat);
+                } else {
+                    self.timer_saving.remove(&chat);
+                }
+            }
             Event::Error(message) => {
                 self.sticker_import_pending = false;
                 // The worker sends the English catalog key. `gettext` only
@@ -4692,6 +4705,20 @@ impl App {
                     "This chat already has three pinned messages" => crate::i18n::gettext(
                         self.locale,
                         "This chat already has three pinned messages",
+                    )
+                    .into_owned(),
+                    "Connect to WhatsApp to change disappearing messages." => crate::i18n::gettext(
+                        self.locale,
+                        "Connect to WhatsApp to change disappearing messages.",
+                    )
+                    .into_owned(),
+                    "Could not change disappearing messages." => {
+                        crate::i18n::gettext(self.locale, "Could not change disappearing messages.")
+                            .into_owned()
+                    }
+                    "Only admins can change disappearing messages." => crate::i18n::gettext(
+                        self.locale,
+                        "Only admins can change disappearing messages.",
                     )
                     .into_owned(),
                     _ => message,
@@ -4803,6 +4830,10 @@ impl App {
                 self.chat_pins.clear();
                 self.account_privacy = crate::privacy::Snapshot::default();
                 self.account_receipts_off = false;
+                // A change in flight belonged to that account. Its completion
+                // is discarded, so nothing else would clear this.
+                self.group_saving.clear();
+                self.timer_saving.clear();
                 self.blocklist = None;
                 self.blocking.clear();
                 self.open_chat = None;
@@ -9296,6 +9327,10 @@ impl App {
                 self.backend.send(Command::SetChatSound { chat, sound });
             }
             Action::PickChatSound(chat) => self.backend.send(Command::PickChatSound(chat)),
+            Action::SetDisappearingTimer { chat, seconds } => {
+                self.backend
+                    .send(Command::SetDisappearingTimer { chat, seconds });
+            }
             Action::SetDownloadFolder(folder) => {
                 self.settings.download_folder = folder.clone();
                 self.mark_settings_dirty();
@@ -12212,6 +12247,19 @@ mod tests {
         app.handle_link(LinkStatus::LoggedOut, true);
         assert!(app.attachment_drafts.is_empty());
         assert!(app.pending.is_empty());
+    }
+
+    /// A group or timer change still in flight belongs to the account that
+    /// went away. Logging out drops its saving state, since the completion
+    /// that would have cleared it is discarded.
+    #[test]
+    fn logout_drops_a_change_that_was_still_saving() {
+        let mut app = app();
+        app.group_saving.insert("120363000000000001@g.us".into());
+        app.timer_saving.insert("15550000001@s.whatsapp.net".into());
+        app.handle_link(LinkStatus::LoggedOut, true);
+        assert!(app.group_saving.is_empty());
+        assert!(app.timer_saving.is_empty());
     }
 
     /// Hiding a locked conversation retains its attachment draft without exposing it in the regular list.

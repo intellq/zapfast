@@ -2509,6 +2509,7 @@ fn estimated_height(
         Content::Document { caption, .. } => 70.0 + caption_rows(caption),
         Content::Sticker { .. } => 140.0,
         Content::Audio { .. } => 60.0,
+        Content::DisappearingTimer { .. } => 0.0,
         _ => 40.0,
     };
     // Bubble padding, the sender line, and the row spacing, plus the date
@@ -2711,12 +2712,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
         .as_ref()
         .filter(|divider| divider.chat == chat.id)
         .and_then(|divider| {
-            conversation
-                .messages
-                .iter()
-                .rev()
-                .filter(|message| !message.from_me)
-                .nth(divider.count.saturating_sub(1) as usize)
+            unread_divider_message(&conversation.messages, divider.count)
                 .map(|message| (message.id.clone(), divider.count, divider.placed))
         });
     let mut divider_placed = false;
@@ -3138,16 +3134,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         let show_sender = shows_sender_pictures(chat)
                             && !message.from_me
                             && (new_day
-                                || previous.is_none_or(|previous| {
-                                    previous.sender != message.sender || previous.from_me
-                                }));
+                                || previous.is_none_or(|previous| !same_run(previous, message)));
                         // The first message of a run from one side, as the
                         // phone draws it: a little apart, with a tail.
-                        let first_in_run = new_day
-                            || previous.is_none_or(|previous| {
-                                previous.from_me != message.from_me
-                                    || (!message.from_me && previous.sender != message.sender)
-                            });
+                        let first_in_run =
+                            new_day || previous.is_none_or(|previous| !same_run(previous, message));
                         if first_in_run && !new_day && previous.is_some() {
                             ui.add_space(RUN_GAP);
                         }
@@ -4069,6 +4060,44 @@ fn reaction_affordance(
     }
 }
 
+/// The message the unread divider sits before: the `count`-th incoming row
+/// from the end. Rows ZapFast filed for itself (a call entry, a timer notice)
+/// are never counted as unread, so counting one here would put the divider on
+/// the wrong row.
+fn unread_divider_message(messages: &[Message], count: u32) -> Option<&Message> {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| !message.from_me && !crate::model::local_message_id(&message.id))
+        .nth(count.saturating_sub(1) as usize)
+}
+
+/// The system row a disappearing-message timer change leaves in the
+/// transcript: a centred chip naming who changed it and to what, as the
+/// phone shows it. It is not a message, so nothing selects or copies it.
+fn timer_notice(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    seconds: u32,
+) -> egui::Response {
+    let name = if message.from_me {
+        crate::i18n::gettext(view.locale, "You").into_owned()
+    } else {
+        (view.names_or)(&message.sender, message.sender_name.as_deref())
+    };
+    let text = crate::util::disappearing_change(view.locale, &name, seconds);
+    ui.vertical_centered(|ui| widgets::chip(ui, &view.palette, &text))
+        .inner
+}
+
+fn same_run(message: &Message, next: &Message) -> bool {
+    !matches!(message.content, Content::DisappearingTimer { .. })
+        && !matches!(next.content, Content::DisappearingTimer { .. })
+        && message.from_me == next.from_me
+        && (message.from_me || message.sender == next.sender)
+}
+
 /// Draws a message row and returns its bubble response for scrolling.
 fn bubble(
     ui: &mut egui::Ui,
@@ -4079,6 +4108,9 @@ fn bubble(
     first_in_run: bool,
     actions: &mut Vec<Action>,
 ) -> Option<egui::Response> {
+    if let Content::DisappearingTimer { seconds } = message.content {
+        return Some(timer_notice(ui, view, message, seconds));
+    }
     let own = message.from_me;
     // Greys that read on the panel can vanish on the bubble; use its own.
     let view = &View {
@@ -7190,6 +7222,11 @@ fn content(
                     );
                 },
             );
+            None
+        }
+        Content::DisappearingTimer { .. } => {
+            // Drawn as a centred system row by `bubble`, which returns before
+            // the bubble is built. This arm only keeps the match exhaustive.
             None
         }
     }
@@ -11571,6 +11608,83 @@ mod tests {
             thumbnail: None,
             history_order: None,
         }
+    }
+
+    /// The unread divider skips the rows the unread count leaves out, so the
+    /// count-th real incoming message is the right one.
+    #[test]
+    fn the_unread_divider_skips_rows_that_are_not_counted() {
+        let incoming = |id: &str, content: Content| {
+            let mut row = message(content);
+            row.id = id.into();
+            row.from_me = false;
+            row
+        };
+        let rows = vec![
+            incoming("old", Content::text("old")),
+            incoming(
+                "zapfast-timer-1",
+                Content::DisappearingTimer { seconds: 86_400 },
+            ),
+            incoming(
+                "zapfast-call-1",
+                Content::Call {
+                    video: false,
+                    status: crate::model::CallStatus::Missed,
+                    duration: 0,
+                    group: false,
+                },
+            ),
+            incoming("newest", Content::text("newest")),
+        ];
+        assert_eq!(unread_divider_message(&rows, 1).unwrap().id, "newest");
+        // Neither local row is counted, so the second real message is chosen.
+        assert_eq!(unread_divider_message(&rows, 2).unwrap().id, "old");
+    }
+
+    #[test]
+    fn timer_notices_break_message_runs_on_both_sides() {
+        for from_me in [false, true] {
+            let text = Message {
+                from_me,
+                ..message(Content::text("Hello"))
+            };
+            let notice = Message {
+                content: Content::DisappearingTimer { seconds: 86_400 },
+                ..text.clone()
+            };
+            assert!(same_run(&text, &text));
+            assert!(!same_run(&text, &notice));
+            assert!(!same_run(&notice, &text));
+            assert!(!same_run(&notice, &notice));
+        }
+    }
+
+    #[test]
+    fn timer_notices_return_a_navigation_response_without_selection() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        with_still_view(|view| {
+            let notice = message(Content::DisappearingTimer { seconds: 86_400 });
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = bubble(ui, view, &notice, None, false, false, &mut actions)
+                        .expect("the notice needs a response for scroll and focus handling");
+                    assert!(response.rect.is_positive());
+                    assert!(!response.sense.senses_click());
+                    assert!(!response.sense.senses_drag());
+                },
+            );
+            output.textures_delta.clear();
+            assert!(!crate::app::can_select(&notice.content));
+            assert!(actions.is_empty());
+            assert!(view.copy_rows.unwrap().lock().unwrap().is_empty());
+        });
     }
 
     /// The menu offers the viewer for a message the album takes and a file

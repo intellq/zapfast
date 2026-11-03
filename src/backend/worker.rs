@@ -47,6 +47,7 @@ mod channel_pictures;
 mod chat_export;
 mod contact_names;
 mod device_store;
+mod disappearing;
 mod favorite_chats;
 mod interactive;
 mod link_preview;
@@ -914,6 +915,9 @@ pub async fn run(
         privacy_retry: Instant::now(),
         star_generation: HashMap::new(),
         star_session: 0,
+        account_session: 0,
+        early_acks: HashMap::new(),
+        awaiting_ack: HashMap::new(),
         pin_generation: HashMap::new(),
         withheld_pages: Vec::new(),
         dirs,
@@ -1090,7 +1094,7 @@ pub async fn run(
                 }
             }
             Some(event) = wa_events.recv() => match event {
-                RuntimeEvent::WhatsApp(event) => worker.handle_wa_event(event).await,
+                RuntimeEvent::WhatsApp { session, event } => worker.whatsapp_event(session, event).await,
                 RuntimeEvent::PreferencesRecovered {
                     generation,
                     locks,
@@ -1144,6 +1148,7 @@ pub async fn run(
                 worker.pump_poll_votes();
                 worker.pump_poll_history();
                 worker.pump_prefetch();
+                worker.expire_timer_acks();
                 worker.prune_waiting_receipts();
                 worker.reconcile_call().await;
             }
@@ -1155,7 +1160,10 @@ pub async fn run(
 }
 
 enum RuntimeEvent {
-    WhatsApp(Arc<wa_events::Event>),
+    WhatsApp {
+        session: u64,
+        event: Arc<wa_events::Event>,
+    },
     PresenceSent {
         generation: u64,
         online: bool,
@@ -1167,10 +1175,7 @@ enum RuntimeEvent {
         complete: bool,
     },
     /// The one-time read of the phone's favorite chats finished.
-    FavoriteChatsRead {
-        generation: u64,
-        complete: bool,
-    },
+    FavoriteChatsRead { generation: u64, complete: bool },
 }
 
 /// Renames an archive whose key is gone, with its SQLite side files, and
@@ -1253,11 +1258,17 @@ fn privacy_backoff(attempts: u32) -> Duration {
         .min(Duration::from_secs(15 * 60))
 }
 
-struct UiEvents(mpsc::UnboundedSender<RuntimeEvent>);
+struct UiEvents {
+    sender: mpsc::UnboundedSender<RuntimeEvent>,
+    session: u64,
+}
 
 impl wa_events::EventHandler for UiEvents {
     fn handle_event(&self, event: Arc<wa_events::Event>) {
-        let _ = self.0.send(RuntimeEvent::WhatsApp(event));
+        let _ = self.sender.send(RuntimeEvent::WhatsApp {
+            session: self.session,
+            event,
+        });
     }
 }
 
@@ -1394,6 +1405,14 @@ struct Worker {
     /// accepted one shows at once rather than after a lookup the server may
     /// still answer with the old picture.
     group_pictures_sent: HashMap<ChatId, Vec<u8>>,
+    /// Message acks seen before their `TimerSet`, by message id and bounded in
+    /// time and count.
+    early_acks: HashMap<String, disappearing::EarlyAck>,
+    awaiting_ack: HashMap<String, disappearing::TimerAck>,
+    /// Bumped when the account unlinks, so a late completion (a timer's or a
+    /// group edit's) or ack from the old session is ignored rather than
+    /// written to the next one.
+    account_session: u64,
     /// Description notices must outlive metadata requested before they arrived.
     description_generation: HashMap<String, u64>,
     /// Superseded metadata operations cannot update the archive or retry queue.
@@ -2868,7 +2887,10 @@ impl Worker {
                     .with_version(app_version())
                     .with_platform_type(wa::device_props::PlatformType::DESKTOP),
             )
-            .with_event_handler(UiEvents(sender))
+            .with_event_handler(UiEvents {
+                sender,
+                session: self.account_session,
+            })
             .build()
             .await;
         match bot {
@@ -3151,6 +3173,9 @@ impl Worker {
     }
 
     async fn stop_bot(&mut self) {
+        self.clear_timer_saving();
+        self.awaiting_ack.clear();
+        self.early_acks.clear();
         self.client = None;
         // A batch still going belongs to the session that was sending it, and
         // every send is its own task: one can report its tick after this
@@ -3774,9 +3799,27 @@ impl Worker {
 
     // --- WhatsApp events -------------------------------------------------
 
+    async fn whatsapp_event(&mut self, session: u64, event: Arc<wa_events::Event>) {
+        if session == self.account_session {
+            self.handle_wa_event(event).await;
+        }
+    }
+
+    fn server_ack(&mut self, ack: &wa_events::ServerAck) {
+        if ack.class.as_deref() != Some("message") {
+            return;
+        }
+        if self.awaiting_ack.contains_key(&ack.id) {
+            self.settle_timer_ack(ack);
+        } else {
+            self.hold_early_ack(ack);
+        }
+    }
+
     async fn handle_wa_event(&mut self, event: Arc<wa_events::Event>) {
         use wa_events::Event as E;
         match &*event {
+            E::ServerAck(ack) => self.server_ack(ack),
             // Call signaling. An `<offer>` that should ring, and the `accept`/`reject`/`terminate`
             // that decide the call this worker already owns: the peer's answer is the only thing
             // that moves a call out of dialing, never the fact that dialing started.
@@ -4051,18 +4094,78 @@ impl Worker {
                     }
                 }
                 if let GroupNotificationAction::Ephemeral { expiration, .. } = &*update.action {
-                    self.ensure_chat(&chat, None);
                     let timestamp = update.timestamp.timestamp();
-                    let accepted = self
-                        .archive
-                        .set_ephemeral(&chat, *expiration, timestamp)
-                        .unwrap_or(false);
-                    log::debug!(
-                        target: "zapfast::disappearing",
-                        "group timer update: duration={expiration}s timestamp={timestamp} accepted={accepted}"
-                    );
-                    if accepted {
-                        self.emit_chat(&chat);
+                    // Message removal does not order a timer setting, so a
+                    // newer setting that predates a clear still applies. Only
+                    // a chat removed outright is not brought back by one.
+                    let deleted = self.archive.chat(&chat).ok().flatten().is_none()
+                        && self.predates_removal(&chat, timestamp);
+                    if !deleted {
+                        self.ensure_chat(&chat, None);
+                        let accepted = self
+                            .archive
+                            .set_ephemeral(&chat, *expiration, timestamp)
+                            .unwrap_or(false);
+                        log::debug!(
+                            target: "zapfast::disappearing",
+                            "group timer update: duration={expiration}s timestamp={timestamp} accepted={accepted}"
+                        );
+                        if accepted {
+                            // The actor may arrive as a LID or a phone number.
+                            // With neither, the notice names nobody rather than
+                            // claiming we made a change we did not.
+                            // A notice may name the actor only by a privacy
+                            // id. The notification carries the phone number
+                            // beside it, so learn the pair and name the
+                            // contact rather than "Unknown".
+                            if let (Some(lid), Some(pn)) =
+                                (&update.participant, &update.participant_pn)
+                            {
+                                self.learn_pair(lid, pn);
+                            }
+                            let raw_actor = update
+                                .participant_pn
+                                .as_ref()
+                                .or(update.participant.as_ref());
+                            let actor =
+                                raw_actor.map(|jid| self.canonical(jid)).unwrap_or_default();
+                            let from_me = !actor.is_empty() && actor == self.me();
+                            // Two notifications without an id must not share a
+                            // key: the fallback carries the timestamp, action,
+                            // actor and duration that tell them apart. The key
+                            // uses the server's own actor id, not the resolved
+                            // name, so learning a privacy-id mapping cannot
+                            // change it and duplicate the notice on redelivery.
+                            let key_actor = raw_actor
+                                .map(|jid| jid.to_string())
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            let id = match update.notification_id.as_deref() {
+                                Some(notification) => format!(
+                                    "{}{}-{}",
+                                    crate::model::TIMER_NOTICE_PREFIX,
+                                    notification,
+                                    update.action_index
+                                ),
+                                None => format!(
+                                    "{}{}-{}-{}-{}",
+                                    crate::model::TIMER_NOTICE_PREFIX,
+                                    timestamp,
+                                    update.action_index,
+                                    key_actor,
+                                    expiration
+                                ),
+                            };
+                            self.file_timer_notice(
+                                &chat,
+                                &id,
+                                actor,
+                                from_me,
+                                timestamp,
+                                *expiration,
+                                update.notify.as_deref(),
+                            );
+                            self.emit_chat(&chat);
+                        }
                     }
                 }
                 // Who may edit the group's info changes at once; the refresh
@@ -4385,6 +4488,14 @@ impl Worker {
         self.pin_generation.clear();
         // Pin answers carry the same session as star answers.
         self.star_session = self.star_session.wrapping_add(1);
+        // A change or ack sent under the old account belongs to that account:
+        // the next one must not inherit it, and a completion it discarded
+        // cannot clear the saving state itself, so the interface drops that
+        // with the rest of the account's state on logout.
+        self.awaiting_ack.clear();
+        self.early_acks.clear();
+        self.account_session = self.account_session.wrapping_add(1);
+        self.group_pictures_sent.clear();
         self.me_pn = None;
         self.me_lid = None;
         self.me_name = None;
@@ -4816,6 +4927,14 @@ impl Worker {
                         .ephemeral_setting_timestamp
                         .unwrap_or_else(|| info.timestamp.timestamp());
                     let used_fallback = protocol.ephemeral_setting_timestamp.is_none();
+                    // Message removal does not order a timer setting, so a
+                    // newer setting that predates a clear still applies. Only
+                    // a chat removed outright is not brought back by one.
+                    if self.archive.chat(&chat).ok().flatten().is_none()
+                        && self.predates_removal(&chat, timestamp)
+                    {
+                        return;
+                    }
                     self.ensure_chat(&chat, push_name.as_deref());
                     let accepted = self
                         .archive
@@ -4826,6 +4945,15 @@ impl Worker {
                         "protocol timer update: duration={expiration}s timestamp={timestamp} fallback_timestamp={used_fallback} accepted={accepted}"
                     );
                     if accepted {
+                        self.file_timer_notice(
+                            &chat,
+                            &format!("{}{}", crate::model::TIMER_NOTICE_PREFIX, info.id),
+                            sender.clone(),
+                            from_me,
+                            timestamp,
+                            expiration,
+                            push_name.as_deref(),
+                        );
                         self.emit_chat(&chat);
                     }
                 } else {
@@ -6273,7 +6401,9 @@ impl Worker {
                 && let Some(snapshot_unread) = chat.unread
             {
                 if snapshot_unread == 0 {
-                    let _ = self.archive.mark_read_through(&id, chat.last_activity);
+                    let _ = self
+                        .archive
+                        .mark_history_read_through(&id, chat.last_activity);
                 } else {
                     let unread = self
                         .archive
@@ -7490,7 +7620,25 @@ impl Worker {
                 });
             }
             Command::SetGroupPicture { chat, jpeg } => self.set_group_picture(chat, jpeg),
-            Command::GroupEdited { chat, edit, result } => self.group_edited(chat, edit, result),
+            Command::GroupEdited {
+                chat,
+                edit,
+                session,
+                result,
+            } => {
+                if session == self.account_session {
+                    self.group_edited(chat, edit, result);
+                }
+            }
+            Command::SetDisappearingTimer { chat, seconds } => {
+                self.set_disappearing_timer(chat, seconds)
+            }
+            Command::TimerSet {
+                chat,
+                session,
+                seconds,
+                result,
+            } => self.timer_set(chat, session, seconds, result),
             Command::ProfileSaved {
                 name,
                 about,
@@ -8315,11 +8463,7 @@ impl Worker {
                     ));
                     return;
                 };
-                let through = self
-                    .archive
-                    .messages(&chat, None, 1)
-                    .ok()
-                    .and_then(|page| page.last().map(|message| message.timestamp))
+                let through = clear_boundary(self.archive.messages(&chat, None, 1))
                     .unwrap_or_else(crate::util::now);
                 let commands = self.commands.clone();
                 tokio::spawn(async move {
@@ -8858,6 +9002,7 @@ impl Worker {
             chat: chat.clone(),
             saving: true,
         });
+        let session = self.account_session;
         let commands = self.commands.clone();
         let waker = self.waker.clone();
         tokio::spawn(async move {
@@ -8869,6 +9014,7 @@ impl Worker {
             let _ = commands.send(Command::GroupEdited {
                 chat,
                 edit: GroupEdit::Name(name),
+                session,
                 result,
             });
             waker.wake();
@@ -8894,6 +9040,7 @@ impl Worker {
             Some(jpeg) => self.group_pictures_sent.insert(chat.clone(), jpeg.clone()),
             None => self.group_pictures_sent.remove(&chat),
         };
+        let session = self.account_session;
         let commands = self.commands.clone();
         let waker = self.waker.clone();
         tokio::spawn(async move {
@@ -8907,6 +9054,7 @@ impl Worker {
             let _ = commands.send(Command::GroupEdited {
                 chat,
                 edit: GroupEdit::Picture { removed },
+                session,
                 result,
             });
             waker.wake();
@@ -8915,13 +9063,17 @@ impl Worker {
 
     /// Applies WhatsApp's answer to a group name or photo change.
     fn group_edited(&mut self, chat: ChatId, edit: GroupEdit, result: Result<(), String>) {
-        self.emit(Event::GroupSaving {
-            chat: chat.clone(),
-            saving: false,
-        });
+        if matches!(edit, GroupEdit::Timer(_)) {
+            self.timer_saving(&chat, false);
+        } else {
+            self.emit(Event::GroupSaving {
+                chat: chat.clone(),
+                saving: false,
+            });
+        }
         let sent_picture = match edit {
             GroupEdit::Picture { .. } => self.group_pictures_sent.remove(&chat),
-            GroupEdit::Name(_) => None,
+            GroupEdit::Name(_) | GroupEdit::Timer(_) => None,
         };
         match (result, edit) {
             (Ok(()), GroupEdit::Name(name)) => {
@@ -8934,6 +9086,7 @@ impl Worker {
                 self.show_sent_picture(chat, sent_picture.unwrap_or_default());
             }
             (Ok(()), GroupEdit::Picture { removed }) => self.refresh_avatar(chat, removed),
+            (Ok(()), GroupEdit::Timer(_)) => self.request_group_info(&chat, true),
             (Err(error), edit) => {
                 let refused = group_edit_refused(&error);
                 log::warn!(
@@ -8941,10 +9094,16 @@ impl Worker {
                     if refused { "refused" } else { "failed" }
                 );
                 self.emit(Event::Error(if refused {
-                    tr(GROUP_EDIT_REFUSED).to_owned()
+                    tr(if matches!(edit, GroupEdit::Timer(_)) {
+                        "Only admins can change disappearing messages."
+                    } else {
+                        GROUP_EDIT_REFUSED
+                    })
+                    .to_owned()
                 } else {
                     match edit {
                         GroupEdit::Name(_) => tr("Could not rename the group."),
+                        GroupEdit::Timer(_) => tr("Could not change disappearing messages."),
                         GroupEdit::Picture { removed: false } => {
                             tr("Could not change the group's photo.")
                         }
@@ -9510,6 +9669,7 @@ impl Worker {
                 | Content::PhoneOnly { .. }
                 | Content::Poll { .. }
                 | Content::Interactive { .. }
+                | Content::DisappearingTimer { .. }
         ) {
             self.emit(Event::Error(
                 tr("This message cannot be forwarded").to_owned(),
@@ -14738,10 +14898,12 @@ fn ensure_message_secret(raw: Vec<u8>, secret: Option<&[u8]>) -> Vec<u8> {
     message.encode_to_vec()
 }
 
-/// The newest message the archive holds for a chat: the boundary the phone is
-/// asked to clear through. An archive that cannot be read yields no boundary at
-/// all, because a guessed one would clear the phone past messages this device
-/// never saw, and the dialog would say both sides matched.
+/// The newest row the archive holds for a chat: the point the phone is asked to
+/// clear or delete through. Its range carries that time and no message id, so a
+/// timer notice's own time is as good as a message's, and running to it keeps
+/// nothing ZapFast filed for itself behind. An archive that cannot be read
+/// yields no boundary at all, because a guessed one would clear the phone past
+/// messages this device never saw, and the dialog would say both sides matched.
 fn clear_boundary(read: crate::archive::Result<Vec<Message>>) -> Option<i64> {
     read.ok().map(|page| {
         page.last()
@@ -14778,7 +14940,8 @@ fn free_path(folder: &Path, name: &str) -> PathBuf {
 fn anonymous_refuses(command: &Command) -> bool {
     matches!(
         command,
-        Command::CreatePoll { .. }
+        Command::SetDisappearingTimer { .. }
+            | Command::CreatePoll { .. }
             | Command::VotePoll { .. }
             | Command::SendText { .. }
             | Command::ReplyInteractive { .. }
@@ -19377,7 +19540,7 @@ mod receipt_tests {
             .try_iter()
             .filter_map(|event| match event {
                 Event::Error(message) => Some(message),
-                Event::GroupSaving { .. } => Some("saving".into()),
+                Event::GroupSaving { .. } | Event::TimerSaving { .. } => Some("saving".into()),
                 _ => None,
             })
             .collect()
@@ -19464,6 +19627,7 @@ mod receipt_tests {
             .handle_command(Command::GroupEdited {
                 chat: chat.into(),
                 edit: GroupEdit::Name("Trip".into()),
+                session: 0,
                 result: Ok(()),
             })
             .await;
@@ -19497,6 +19661,7 @@ mod receipt_tests {
             .handle_command(Command::GroupEdited {
                 chat: chat.into(),
                 edit: GroupEdit::Name("Trip".into()),
+                session: 0,
                 result: Err("received a server error response: code=403, text='forbidden'".into()),
             })
             .await;
@@ -19507,6 +19672,30 @@ mod receipt_tests {
         assert_eq!(
             worker.archive.chat(chat).unwrap().unwrap().name,
             "Weekend plans"
+        );
+        assert_eq!(
+            worker.group_info_queue.front().map(String::as_str),
+            Some(chat)
+        );
+
+        // A refused timer names the timer, not the group's name and photo,
+        // and relearns the rights the same way.
+        worker.group_info_queue.clear();
+        worker.group_info_requested.clear();
+        worker
+            .handle_command(Command::GroupEdited {
+                chat: chat.into(),
+                edit: GroupEdit::Timer(604_800),
+                session: 0,
+                result: Err("received a server error response: code=403, text='forbidden'".into()),
+            })
+            .await;
+        assert_eq!(
+            errors(&events),
+            vec![
+                "saving".to_owned(),
+                "Only admins can change disappearing messages.".to_owned()
+            ]
         );
         assert_eq!(
             worker.group_info_queue.front().map(String::as_str),
@@ -19528,11 +19717,16 @@ mod receipt_tests {
                 GroupEdit::Picture { removed: true },
                 "Could not remove the group's photo.",
             ),
+            (
+                GroupEdit::Timer(604_800),
+                "Could not change disappearing messages.",
+            ),
         ] {
             worker
                 .handle_command(Command::GroupEdited {
                     chat: chat.into(),
                     edit,
+                    session: 0,
                     result: Err("IQ request timed out".into()),
                 })
                 .await;
@@ -19553,6 +19747,7 @@ mod receipt_tests {
             .handle_command(Command::GroupEdited {
                 chat: chat.into(),
                 edit: GroupEdit::Picture { removed: true },
+                session: 0,
                 result: Ok(()),
             })
             .await;
@@ -19583,6 +19778,7 @@ mod receipt_tests {
             .handle_command(Command::GroupEdited {
                 chat: chat.into(),
                 edit: GroupEdit::Picture { removed: false },
+                session: 0,
                 result: Ok(()),
             })
             .await;
@@ -19611,6 +19807,7 @@ mod receipt_tests {
             .handle_command(Command::GroupEdited {
                 chat: chat.into(),
                 edit: GroupEdit::Picture { removed: false },
+                session: 0,
                 result: Err("IQ request timed out".into()),
             })
             .await;
@@ -19854,6 +20051,9 @@ mod receipt_tests {
             privacy_retry: Instant::now(),
             star_generation: HashMap::new(),
             star_session: 0,
+            account_session: 0,
+            early_acks: HashMap::new(),
+            awaiting_ack: HashMap::new(),
             pin_generation: HashMap::new(),
             withheld_pages: Vec::new(),
             dirs: crate::paths::AppDirs::under(&root).as_account(),
@@ -22929,6 +23129,54 @@ mod receipt_tests {
         );
         worker.on_receipt(&receipt(PEER, &["third"], ReceiptType::ReadSelf));
         assert_eq!(unread(&worker), 0);
+    }
+
+    #[test]
+    fn a_timer_protocol_timestamp_does_not_hide_a_later_delivered_message() {
+        let (mut worker, _events, _inbox, _wa) = worker();
+        worker.store_message(incoming("before-timer", 100), None, None);
+        let mut notice = incoming("zapfast-timer-setting", 400);
+        notice.content = Content::DisappearingTimer { seconds: 86_400 };
+        worker
+            .archive
+            .insert_message(&notice, None)
+            .expect("timer notice");
+
+        // A phone snapshot can carry the timestamp of a protocol-only timer
+        // setting even though it reports no unread real messages.
+        let mut snapshot = history(0);
+        snapshot.chats[0].last_activity = 400;
+        worker.apply_history(snapshot, true);
+        assert_eq!(worker.archive.read_through(PEER).unwrap(), Some(100));
+
+        worker.store_message(incoming("late-delivery", 300), None, None);
+        assert_eq!(
+            unread(&worker),
+            1,
+            "the real message is newer than the read position"
+        );
+    }
+
+    #[test]
+    fn a_chat_read_does_not_use_a_timer_notice_as_its_read_position() {
+        let (mut worker, _events, _inbox, _wa) = worker();
+        worker.store_message(incoming("before-timer", 100), None, None);
+        let mut notice = incoming("zapfast-timer-setting", 400);
+        notice.content = Content::DisappearingTimer { seconds: 86_400 };
+        worker
+            .archive
+            .insert_message(&notice, None)
+            .expect("timer notice");
+
+        worker.mark_read(PEER.into(), false);
+        assert_eq!(worker.archive.read_through(PEER).unwrap(), Some(100));
+
+        worker.store_message(incoming("late-delivery", 300), None, None);
+        assert_eq!(
+            unread(&worker),
+            1,
+            "the real message is newer than the read position"
+        );
     }
 
     #[test]
