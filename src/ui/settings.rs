@@ -686,7 +686,7 @@ fn sections(app: &App) -> Vec<Section> {
         translated(locale, "Download size limit"),
         translated(
             locale,
-            "Maximum size for automatic downloads. Downloads you start have no limit.",
+            "Maximum size for automatic downloads. Manual downloads are limited to 64 MiB.",
         ),
         |ui, app| {
             let mut value = app.settings.attachment_limit_mib.clamp(1, 64);

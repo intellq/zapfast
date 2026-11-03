@@ -6324,3 +6324,7 @@ msgstr "Separar downloads por conta e conversa"
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "Only in the chosen downloads folder. Existing files stay where they are."
 msgstr "Somente na pasta de downloads escolhida. Os arquivos existentes permanecem onde estão."
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Maximum size for automatic downloads. Manual downloads are limited to 64 MiB."
+msgstr "Tamanho máximo para downloads automáticos. Downloads manuais têm limite de 64 MiB."
