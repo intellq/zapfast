@@ -11,7 +11,11 @@ nav_order: 3
 Enter sends and Shift+Enter adds a line. Turn off **Enter sends** in Settings
 to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 `*bold*`, `_italic_`, `~strike~`, and ```` ```monospace ```` ```` format
-like WhatsApp, and a message of nothing but emoji shows large.
+like WhatsApp, and a message of nothing but emoji shows large. Select text in
+the composer and right-click for **Bold**, **Italic**, **Strikethrough**, or
+**Monospace**. Spaces at the edges of the selection stay outside the markers,
+and bold, italic and strikethrough mark each selected line. Formatting keeps
+the text selected and can be undone.
 Mentions in a group are written with `@`. Choose **all** to mention
 everyone when the group's member list is available: the message shows `@all`,
 highlighted like any other mention.

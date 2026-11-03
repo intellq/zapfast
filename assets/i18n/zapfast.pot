@@ -6158,6 +6158,22 @@ msgid "Maximum size for automatic downloads. Manual downloads are limited to 64 
 msgstr ""
 
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Bold"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Italic"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Strikethrough"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Monospace"
+msgstr ""
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "Connect to WhatsApp to archive this chat"
 msgstr ""
 

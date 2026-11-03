@@ -1689,8 +1689,22 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                 let learn = crate::i18n::gettext(app.locale, "Add to dictionary");
                                 let ignore = crate::i18n::gettext(app.locale, "Ignore");
                                 let none = crate::i18n::gettext(app.locale, "No suggestions");
+                                let bold = crate::i18n::gettext(app.locale, "Bold");
+                                let italic = crate::i18n::gettext(app.locale, "Italic");
+                                let strikethrough =
+                                    crate::i18n::gettext(app.locale, "Strikethrough");
+                                let monospace = crate::i18n::gettext(app.locale, "Monospace");
                                 let spell_menu = app.spell_menu.clone();
-                                let mut labels: Vec<&str> = vec![&cut, &copy, &paste, &select_all];
+                                let mut labels: Vec<&str> = vec![
+                                    &bold,
+                                    &italic,
+                                    &strikethrough,
+                                    &monospace,
+                                    &cut,
+                                    &copy,
+                                    &paste,
+                                    &select_all,
+                                ];
                                 if let Some((_, _, _, suggestions)) = &spell_menu {
                                     labels.extend([learn.as_ref(), ignore.as_ref(), none.as_ref()]);
                                     labels.extend(suggestions.iter().map(String::as_str));
@@ -1702,6 +1716,34 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     .width(menu_width)
                                     .frame(widgets::menu_frame(&palette))
                                     .show(|ui| {
+                                        use crate::model::ComposerFormat;
+                                        let format_span = app.composer_menu_selection.as_ref().map(
+                                            |range| {
+                                                let sorted = range.as_sorted_char_range();
+                                                (sorted.start.0, sorted.end.0)
+                                            },
+                                        );
+                                        for (format, label) in [
+                                            (ComposerFormat::Bold, bold.as_ref()),
+                                            (ComposerFormat::Italic, italic.as_ref()),
+                                            (
+                                                ComposerFormat::Strikethrough,
+                                                strikethrough.as_ref(),
+                                            ),
+                                            (ComposerFormat::Monospace, monospace.as_ref()),
+                                        ] {
+                                            if widgets::menu_item_enabled(
+                                                ui, &palette, None, label, selected,
+                                            ) && let Some((start, end)) = format_span
+                                            {
+                                                app.actions.push(Action::FormatComposer {
+                                                    format,
+                                                    start,
+                                                    end,
+                                                });
+                                            }
+                                        }
+                                        widgets::menu_separator(ui, &palette);
                                         if let Some((start, end, word, suggestions)) = &spell_menu {
                                             for suggestion in suggestions {
                                                 if widgets::menu_item(ui, &palette, None, suggestion) {

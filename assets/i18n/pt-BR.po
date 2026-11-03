@@ -6330,6 +6330,22 @@ msgid "Maximum size for automatic downloads. Manual downloads are limited to 64 
 msgstr "Tamanho máximo para downloads automáticos. Downloads manuais têm limite de 64 MiB."
 
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Bold"
+msgstr "Negrito"
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Italic"
+msgstr "Itálico"
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Strikethrough"
+msgstr "Tachado"
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
+msgid "Monospace"
+msgstr "Monoespaçado"
+
+#: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "Connect to WhatsApp to archive this chat"
 msgstr "Conecte-se ao WhatsApp para arquivar esta conversa"
 
