@@ -11,6 +11,8 @@ use crate::model::{Delivery, Recipient};
 /// The recipient under which an early read from our own devices waits. No
 /// WhatsApp address looks like it.
 const SELF_READ: &str = "self-read";
+/// The recipient under which an early play from our own devices waits.
+const SELF_PLAYED: &str = "self-played";
 
 impl Archive {
     /// Called once for a newly filed outgoing message, before sending it.
@@ -221,6 +223,23 @@ impl Archive {
         Ok(self.connection.execute(
             "DELETE FROM group_receipts WHERE chat = ?1 AND id = ?2 AND recipient = ?3",
             params![chat, id, SELF_READ],
+        )? > 0)
+    }
+
+    /// A play on the phone or another of our devices that names an incoming
+    /// message not archived yet. It waits beside a read filed for the same
+    /// message, and taking either keeps a play from any of them.
+    pub fn file_self_played(&self, chat: &str, id: &str) -> Result<()> {
+        self.file_receipt(chat, id, SELF_PLAYED, Delivery::Played, crate::util::now())
+            .map(|_| ())
+    }
+
+    /// Whether another of our devices already played `id`, which has just
+    /// arrived, forgetting the waiting play.
+    pub fn take_self_played(&self, chat: &str, id: &str) -> Result<bool> {
+        Ok(self.connection.execute(
+            "DELETE FROM group_receipts WHERE chat = ?1 AND id = ?2 AND recipient = ?3",
+            params![chat, id, SELF_PLAYED],
         )? > 0)
     }
 

@@ -640,18 +640,23 @@ pub fn populate(app: &mut App) {
                 pages: Some(12),
             },
         ),
-        message(
-            ada,
-            "ada-voice",
-            false,
-            base + 90,
-            Content::Audio {
-                media: media("audio/ogg; codecs=opus", 71_002, None, None),
-                seconds: Some(42),
-                voice_note: true,
-                waveform: demo_waveform(),
-            },
-        ),
+        {
+            let mut row = message(
+                ada,
+                "ada-voice",
+                false,
+                base + 90,
+                Content::Audio {
+                    media: media("audio/ogg; codecs=opus", 71_002, None, None),
+                    seconds: Some(42),
+                    voice_note: true,
+                    waveform: demo_waveform(),
+                },
+            );
+            // The reply below says it was heard.
+            row.status = Delivery::Played;
+            row
+        },
         message(
             ada,
             "you-voice",
@@ -6067,6 +6072,38 @@ mod tests {
             )],
         );
         assert_eq!(app.composer, "Hi *👋 café*!");
+    }
+
+    #[test]
+    fn an_unheard_voice_message_has_a_dot() {
+        for (from_me, status, dot) in [
+            (false, Delivery::None, true),
+            (false, Delivery::Played, false),
+            (true, Delivery::Read, false),
+        ] {
+            let mut app = app();
+            apply_flags(&mut app, Some("audio-types"));
+            let chat = app.open_chat.clone().unwrap();
+            for row in &mut app.conversations.get_mut(&chat).unwrap().messages {
+                row.from_me = from_me;
+                row.status = status;
+            }
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            let bubble = crate::ui::conversation::bubble_id(&chat, "audio-original");
+            let shown = ctx.data(|data| data.get_temp::<egui::Rect>(bubble.with("unheard")));
+            assert_eq!(shown.is_some(), dot, "from me: {from_me}, {status:?}");
+            assert!(
+                ctx.data(|data| {
+                    data.get_temp::<egui::Rect>(
+                        crate::ui::conversation::bubble_id(&chat, "audio-file").with("unheard"),
+                    )
+                })
+                .is_none(),
+                "an audio file has no dot"
+            );
+        }
     }
 
     #[test]
