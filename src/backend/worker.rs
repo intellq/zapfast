@@ -3257,6 +3257,27 @@ impl Worker {
 
     // --- ids -------------------------------------------------------------
 
+    /// The privacy ids a group's metadata names a phone number for, as
+    /// (privacy id, number). A member's number is otherwise only learned
+    /// from their messages, and until then they show as WhatsApp's masked
+    /// label.
+    fn known_numbers(
+        participants: &[whatsapp_rust::features::GroupParticipant],
+    ) -> Vec<(String, String)> {
+        participants
+            .iter()
+            .filter_map(|participant| {
+                let phone = participant.phone_number.as_ref()?;
+                let lid = participant
+                    .lid
+                    .as_ref()
+                    .or(Some(&participant.jid))
+                    .filter(|jid| jid.is_lid())?;
+                Some((lid.user_base().to_owned(), phone.user_base().to_owned()))
+            })
+            .collect()
+    }
+
     fn learn_lid(&mut self, lid: &str, pn: &str) {
         if lid.is_empty() || pn.is_empty() {
             return;
@@ -3818,6 +3839,10 @@ impl Worker {
                             admin = true;
                         }
                         participants.push(id);
+                    }
+                    let numbers = Self::known_numbers(&metadata.participants);
+                    if !numbers.is_empty() {
+                        let _ = commands.send(Command::LearnNumbers(numbers));
                     }
                     let _ = commands.send(Command::GroupInfo {
                         leave_generation,
@@ -9001,6 +9026,11 @@ impl Worker {
             }
             Command::AvatarFailed { id, full } => {
                 *self.pending_avatars.entry((id, full)).or_insert(0) += 1;
+            }
+            Command::LearnNumbers(numbers) => {
+                for (lid, pn) in numbers {
+                    self.learn_lid(&lid, &pn);
+                }
             }
             Command::GroupRecipients {
                 chat,
@@ -15116,6 +15146,25 @@ fn anonymous_refuses(command: &Command) -> bool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_groups_metadata_teaches_the_numbers_it_names() {
+        use whatsapp_rust::features::GroupParticipant;
+        let mut named = GroupParticipant::new("100@lid".parse().unwrap());
+        named.phone_number = Some("233201234542@s.whatsapp.net".parse().unwrap());
+        let mut addressed_by_phone =
+            GroupParticipant::new("393331234567@s.whatsapp.net".parse().unwrap());
+        addressed_by_phone.phone_number = Some("393331234567@s.whatsapp.net".parse().unwrap());
+        addressed_by_phone.lid = Some("200@lid".parse().unwrap());
+        let hidden = GroupParticipant::new("300@lid".parse().unwrap());
+        assert_eq!(
+            Worker::known_numbers(&[named, addressed_by_phone, hidden]),
+            [
+                ("100".to_owned(), "233201234542".to_owned()),
+                ("200".to_owned(), "393331234567".to_owned())
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn a_lost_socket_without_a_disconnect_event_starts_reconnecting() {
