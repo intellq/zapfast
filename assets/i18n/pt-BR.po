@@ -6380,3 +6380,9 @@ msgstr "Não foi possível confirmar o desarquivamento no WhatsApp. Tente de nov
 #: src/app.rs src/ui/voice_bar.rs src/ui/info.rs src/ui/keys.rs src/ui/settings.rs src/backend/worker.rs
 msgid "WhatsApp updated this chat, but ZapFast could not save the change"
 msgstr "O WhatsApp atualizou esta conversa, mas o ZapFast não conseguiu salvar a mudança"
+
+#: src/ui/info.rs
+msgid "{} group in common"
+msgid_plural "{} groups in common"
+msgstr[0] "{} grupo em comum"
+msgstr[1] "{} grupos em comum"

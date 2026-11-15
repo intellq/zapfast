@@ -1188,8 +1188,9 @@ de sincronizar a exclusão "para mim" com o celular é uma extensão deste fork.
 - **Chats.** See pinned, unread, muted, and archived chats, typing indicators,
   and message status. Incoming text uses the available conversation width
   before wrapping, while outgoing bubbles stay compact. Search chats, saved
-  messages, and contacts. The
-  **Search** icon in a chat's header (or **Ctrl+F**) opens a pane beside the
+  messages, and contacts, matching names by word starts. In New chat, Enter
+  opens the first matching contact. A person's details list groups in common,
+  excluding locked groups. The **Search** icon in a chat's header (or **Ctrl+F**) opens a pane beside the
   chat, as in WhatsApp Desktop, listing its matches newest first with the time
   and the line that matched. The calendar narrows them to one day, or lists
   that day's messages when the field is empty. Clicking a result, or reaching

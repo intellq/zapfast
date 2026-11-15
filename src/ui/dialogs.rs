@@ -420,10 +420,14 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let width = ui.available_width();
+    let field = egui::Id::new("new-chat-search");
+    let open_first = !app.new_chat_search.trim().is_empty()
+        && ui.memory(|memory| memory.has_focus(field))
+        && ui.input_mut(|input| super::keys::take_plain(input, egui::Key::Enter));
     let search = super::widgets::search_field(
         ui,
         &palette,
-        egui::Id::new("new-chat-search"),
+        field,
         &mut app.new_chat_search,
         tr("Search contacts"),
         width,
@@ -433,16 +437,32 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     }
     let needle = crate::util::search_key(app.new_chat_search.trim());
     let contacts = contact_choices(app, &needle);
+    let offer_self = app.offers_self(&needle);
+    if let Some(contact) = contacts
+        .first()
+        .filter(|_| open_first && !needle.is_empty())
+    {
+        app.actions.push(Action::StartChat {
+            id: contact.id.clone(),
+            name: app.display_name(&contact.id),
+            dismiss_dialog: true,
+        });
+    }
+    let rows = (contacts.len() + usize::from(offer_self)).max(1);
+    let content_height =
+        rows as f32 * theme::ROW_HEIGHT + (rows - 1) as f32 * ui.spacing().item_spacing.y;
+    let room = (ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0);
     egui::ScrollArea::vertical()
         .id_salt("new-chat-contacts")
-        .max_height((ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0))
+        .max_height(content_height.min(room))
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            let offer_self = app.offers_self(&needle);
             if offer_self {
                 super::chats::self_row(app, ui);
             }
             if contacts.is_empty() && !offer_self {
+                ui.ctx()
+                    .data_mut(|data| data.remove::<String>(super::chats::revealed_row_id()));
                 theme::text(
                     ui,
                     tr("No matching contacts"),
@@ -450,9 +470,10 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
                     palette.secondary,
                 );
             }
-            for contact in contacts {
+            for (index, contact) in contacts.into_iter().enumerate() {
+                let selected = index == 0 && !needle.is_empty();
                 ui.push_id(&contact.id, |ui| {
-                    super::chats::contact_row(app, ui, &contact)
+                    super::chats::contact_row(app, ui, &contact, selected)
                 });
             }
         });
