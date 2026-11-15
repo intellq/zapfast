@@ -10,14 +10,16 @@ Mudanças de comportamento:
 executáveis do usuário (`$XDG_BIN_HOME` ou `~/.local/bin`), fora de pacotes do
 sistema, atualiza-se sozinho sem o arquivo `zapfast-portable.txt`. É onde o
 `install.sh` do pacote Linux do fork o instala.
-- Limpeza das pastas de preparo `.zapfast-update-<16 hex>`, que o original
-  nunca apaga (cada uma guarda `helper` e `previous`, cerca de 160 MB):
+- Limpeza adicional das pastas de preparo `.zapfast-update-<16 hex>` ao
+  confirmar e iniciar o app (cada uma pode guardar `helper` e `previous`):
   `Receipt::clean_up` (`src/startup.rs`), chamado pelo app depois do
   `acknowledge`, espera o `result.txt` do helper por até dois minutos e apaga
   a pasta se a atualização deu certo; `stage::sweep_beside` (`src/stage.rs`; a `stage::sweep` de outra assinatura é do upstream), chamado
   pelo `intercept` a cada abertura, apaga ao lado do executável as pastas de
   atualizações bem-sucedidas e, uma semana depois da última alteração, as
-  demais (falhas, downloads não instalados). `stage::UPDATED` passou a ser o
+  demais (falhas, downloads não instalados). A limpeza própria da v0.16.1
+  continua disponível nas operações de preparo; os hooks locais acima são
+  preservados. `stage::UPDATED` passou a ser o
   começo do `result.txt` de sucesso escrito em `src/helper.rs`.
 
 O manifesto troca os campos herdados do workspace pelos valores da v0.16.1. A dependência

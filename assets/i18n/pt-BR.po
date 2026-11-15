@@ -6386,3 +6386,11 @@ msgid "{} group in common"
 msgid_plural "{} groups in common"
 msgstr[0] "{} grupo em comum"
 msgstr[1] "{} grupos em comum"
+
+#: src/ui/settings.rs
+msgid "Show in the menu bar"
+msgstr "Mostrar na barra de menus"
+
+#: src/ui/settings.rs
+msgid "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q."
+msgstr "Fechar a janela mantém o ZapFast no Dock. Saia com Ctrl+Q."

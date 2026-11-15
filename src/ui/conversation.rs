@@ -304,8 +304,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 } else if app.settings.rail_layout
                     && app.sidebar_mode() == crate::model::SidebarDisplayMode::CollapsedIconsOnly
                     && app.page == crate::model::Page::Chats
+                    && !super::macos_title_strip(app, ui.ctx())
                 {
-                    // Beside the rail alone, the lights reach over this header.
+                    // Beside the rail alone, the lights reach over this header,
+                    // unless they have the strip above it.
                     ui.add_space(super::rail::lights_overhang(ui.ctx()));
                 }
                 ui.add_space(room.left);

@@ -1600,7 +1600,9 @@ de sincronizar a exclusão "para mim" com o celular é uma extensão deste fork.
   looks open but no longer delivers.
 - **Runs in the background.** Closing the window keeps ZapFast linked in the
   system tray. Reopen it from the tray or by launching it again. Quit from the
-  tray or with `Ctrl+Q`, or disable this behavior in Settings. The window
+  tray or with `Ctrl+Q`, or disable this behavior in Settings. On macOS, a closed
+  window remains available from the Dock; Settings controls whether a menu-bar
+  item is also shown. The window
   reopens where you left it; on Windows and X11, one that would open on no
   connected monitor (for example on a display that is now unplugged) moves to
   the middle of the primary monitor.
@@ -1739,8 +1741,9 @@ short, Windows shows a message saying so instead of starting.
 
 On macOS, the rounded Dock icon matches the app bundle. Native menus provide
 Settings, editing, search, view controls, and window commands. The traffic
-lights share the chat header, leaving more room for conversations in a normal
-window. Settings is also available with `⌘,`.
+lights share the chat header when the chat list is shown. With only the narrow
+rail visible, they get a strip above it so the controls do not overlap.
+Settings is also available with `⌘,`.
 
 The macOS release process signs the app with Developer ID, submits the DMG
 to Apple's notarization service, and staples and validates its ticket before
@@ -1988,10 +1991,11 @@ English. `Ctrl+F` on the Settings page focuses the field, and `Esc` clears it.
 **Settings > Appearance > Language** chooses the interface language. **Auto**
 follows the first of the operating system's preferred languages that ZapFast
 has a translation for, and falls back to English when it has none. Brazilian
-Portuguese, German, Spanish, Italian, French, Russian, and Simplified Chinese
+Portuguese, German, Spanish, Italian, French, Russian, Simplified Chinese, and Dutch
 cover the chat list, search, composer, shortcut hints, Settings, and dates.
 Translations are compiled from gettext PO
-files at build time, with no runtime parsing or network access. Message
+files at build time, with no runtime parsing or network access. Dutch is shown
+as **Nederlands**; `nl-NL` and `nl-BE` select it automatically. Message
 contents, contact names, logs, and protocol errors are never translated, and
 copied messages keep WhatsApp's `[time, date] Name:` format.
 

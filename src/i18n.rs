@@ -30,11 +30,13 @@ pub enum Locale {
     Russian,
     #[serde(rename = "zh-Hans")]
     ChineseSimplified,
+    #[serde(rename = "nl")]
+    Dutch,
 }
 
 impl Locale {
     /// Every locale shown in the language picker, in a stable order.
-    pub const ALL: [Locale; 8] = [
+    pub const ALL: [Locale; 9] = [
         Self::English,
         Self::PortugueseBrazil,
         Self::German,
@@ -43,6 +45,7 @@ impl Locale {
         Self::French,
         Self::Russian,
         Self::ChineseSimplified,
+        Self::Dutch,
     ];
 
     /// The language's own name, for the picker.
@@ -56,6 +59,7 @@ impl Locale {
             Self::French => "Français",
             Self::Russian => "Русский",
             Self::ChineseSimplified => "简体中文",
+            Self::Dutch => "Nederlands",
         }
     }
 
@@ -76,6 +80,7 @@ impl Locale {
             "it" => Self::Italian,
             "fr" => Self::French,
             "ru" => Self::Russian,
+            "nl" => Self::Dutch,
             "zh" => match (tag.script.as_deref(), tag.region.as_deref()) {
                 // An explicit script decides on its own: a tag that asks for
                 // Simplified and names a region where Traditional is the
@@ -103,6 +108,7 @@ impl fastframe_i18n::Locale for Locale {
             Self::Italian => Some(&it::Translator),
             Self::Russian => Some(&ru::Translator),
             Self::ChineseSimplified => Some(&zh_hans::Translator),
+            Self::Dutch => Some(&nl::Translator),
             Self::English => None,
         }
     }
@@ -161,6 +167,43 @@ pub const fn n_(source: &'static str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dutch_is_detected_and_preserved_as_a_language_choice() {
+        for identifier in ["nl", "nl-NL", "nl-BE", "nl_NL.UTF-8", "nl_BE.UTF-8"] {
+            assert_eq!(Locale::from_system(identifier), Some(Locale::Dutch));
+        }
+        assert!(Locale::ALL.contains(&Locale::Dutch));
+        assert_eq!(Locale::Dutch.label(), "Nederlands");
+        assert_eq!(serde_json::to_string(&Locale::Dutch).unwrap(), "\"nl\"");
+        assert_eq!(
+            serde_json::from_str::<Locale>("\"nl\"").unwrap(),
+            Locale::Dutch
+        );
+        assert_eq!(resolve(Some(Locale::Dutch)), Locale::Dutch);
+    }
+
+    #[test]
+    fn dutch_catalog_translates_plain_contextual_and_plural_messages() {
+        assert_eq!(gettext(Locale::Dutch, "Search"), "Zoeken");
+        assert_eq!(gettext(Locale::Dutch, "Settings"), "Instellingen");
+        assert_eq!(gettext(Locale::Dutch, "About"), "Over");
+        assert_eq!(pgettext(Locale::Dutch, "profile", "About"), "Info");
+        assert_eq!(pgettext(Locale::Dutch, "mention", "all"), "iedereen");
+        let missing = "A string nobody has translated";
+        assert_eq!(gettext(Locale::Dutch, missing), missing);
+        for (count, expected) in [
+            (0, "{} leden"),
+            (1, "{} lid"),
+            (2, "{} leden"),
+            (21, "{} leden"),
+        ] {
+            assert_eq!(
+                ngettext(Locale::Dutch, "{} member", "{} members", count),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn system_locales_map_to_the_right_catalog() {

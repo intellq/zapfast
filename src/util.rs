@@ -468,6 +468,7 @@ fn system_date_pattern(locale: Locale) -> DatePattern {
                 Locale::French => ("fr", "FR"),
                 Locale::Russian => ("ru", "RU"),
                 Locale::ChineseSimplified => ("zh", "CN"),
+                Locale::Dutch => ("nl", "NL"),
             };
             date_pattern(language, region)
         }

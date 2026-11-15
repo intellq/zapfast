@@ -132,4 +132,17 @@ libclang-dev` on Debian/Ubuntu; `libpipewire clang` on Arch). Linux binaries
 link `libpipewire-0.3.so.0`, in addition to ALSA. The fork release container is
 Debian 12, matching the audio backend's supported PipeWire baseline; future
 Linux releases therefore require glibc 2.36 or newer and the PipeWire library.
-The custom call UI and the fork's updater remain unchanged.
+The custom call UI and the fork's updater patches are preserved.
+
+## Source RPM for the fork
+
+`packaging/rpm/zapfast.spec` builds the intellq fork from a published source
+tag, preserving its vendored protocol, winit and updater patches. It is
+adapted from upstream commit `35624b3` by Carmine Paolino. Set `@VERSION@`
+and `@DATE@` (RPM changelog form, for example `Sun Nov 15 2026`) before
+using `rpmbuild -bs` and building in a matching Fedora/openSUSE environment.
+Cargo needs network access to fetch the locked dependencies during the build.
+The spec requires Rust 1.98 or newer, PipeWire and ALSA development libraries.
+This template does not publish packages or submit anything to the upstream
+maintainer's COPR/OBS projects. Use a project owned by the fork's maintainer.
+The binary RPM packaging in `native-packages.yaml` remains available.

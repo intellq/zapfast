@@ -872,6 +872,10 @@ pub struct App {
     /// Cross-thread window repaint handle.
     waker: Waker,
     tray: Option<fastframe_tray::Tray>,
+    /// Whether this run permits a tray item, including after a settings change.
+    tray_allowed: bool,
+    /// Dock clicks reopen a closed macOS window without a menu-bar item.
+    dock: Option<fastframe_tray::Dock>,
     /// Sleep and wake as the system reports them. Tests and demo runs get a
     /// fixed one that reads nothing from the machine.
     power: fastframe_power::Power,
@@ -1437,7 +1441,12 @@ impl App {
                 appearance_waker.wake()
             }));
         }
-        if options.tray {
+        app.tray_allowed = options.tray;
+        if cfg!(target_os = "macos") && app.tray_allowed {
+            let dock_waker = waker.clone();
+            app.dock = Some(fastframe_tray::Dock::spawn(move || dock_waker.wake()));
+        }
+        if options.tray && (!cfg!(target_os = "macos") || app.settings.keep_running_in_background) {
             let waker = waker.clone();
             let lockable = app.settings.app_lock_hash.is_some();
             app.tray = fastframe_tray::Tray::spawn(tray_config(lockable), move || waker.wake());
@@ -1777,6 +1786,8 @@ impl App {
             login_item: Default::default(),
             waker,
             tray: None,
+            tray_allowed: false,
+            dock: None,
             power: fastframe_power::Power::fixed(Default::default()),
             #[cfg(target_os = "linux")]
             system_appearance: None,
@@ -2193,9 +2204,9 @@ impl App {
         }
     }
 
-    /// Whether window close keeps the app in the tray.
-    pub fn hides_to_tray(&self) -> bool {
-        self.tray_shown() && self.settings.keep_running_in_background
+    /// Whether closing the window keeps the app running and recoverable.
+    pub fn keeps_running_on_close(&self) -> bool {
+        self.dock.is_some() || (self.tray_shown() && self.settings.keep_running_in_background)
     }
 
     /// Asks the compositor to bring the existing window forward, which niri
@@ -2247,6 +2258,15 @@ impl App {
     }
 
     fn handle_tray(&mut self) {
+        // The Dock remains available independently of the optional menu-bar item.
+        if let Some(dock) = &self.dock {
+            self.actions
+                .extend(dock.events().into_iter().filter_map(|event| {
+                    (event == fastframe_tray::Event::Show).then_some(Action::ShowWindow)
+                }));
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_menu_bar();
         let Some(events) = self.tray.as_ref().map(fastframe_tray::Tray::events) else {
             return;
         };
@@ -2277,6 +2297,26 @@ impl App {
                 })
             );
             self.actions.extend(action);
+        }
+    }
+
+    /// Applies the menu-bar preference without changing Linux or Windows tray behaviour.
+    #[cfg(target_os = "macos")]
+    fn sync_menu_bar(&mut self) {
+        if !self.tray_allowed || !self.settings.keep_running_in_background {
+            self.tray = None;
+            if let Some(dock) = &mut self.dock {
+                dock.attach();
+            }
+        } else if self.tray.is_none() {
+            let waker = self.waker.clone();
+            self.tray = fastframe_tray::Tray::spawn(
+                tray_config(self.settings.app_lock_hash.is_some()),
+                move || waker.wake(),
+            );
+            if let Some(tray) = &mut self.tray {
+                tray.attach();
+            }
         }
     }
 
@@ -2654,6 +2694,9 @@ impl App {
         // Ours hands the tray its own events (#215).
         #[cfg(target_os = "macos")]
         crate::macos::attach(ctx);
+        if let Some(dock) = &mut self.dock {
+            dock.attach();
+        }
         if let Some(tray) = &mut self.tray {
             tray.attach();
         }
@@ -6859,7 +6902,7 @@ impl App {
         // gives back to this window.
         if ctx.input(|input| input.viewport().close_requested())
             && !self.quit_requested
-            && self.hides_to_tray()
+            && self.keeps_running_on_close()
         {
             self.hide_intent = true;
         }
@@ -6880,7 +6923,7 @@ impl App {
             && !self.quit_requested
             && !self.hide_intent
             && !self.reopen
-            && self.hides_to_tray()
+            && self.keeps_running_on_close()
         {
             log::info!("[WINDOW] the main window is not drawn during a call: to the tray");
             self.hide_intent = true;
@@ -9708,7 +9751,7 @@ impl App {
                 }
             }
             Action::HideWindow => {
-                if self.tray_shown() {
+                if self.tray_shown() || self.dock.is_some() {
                     // A live call goes on in the call window alone, which the
                     // shell opens once this one is gone.
                     self.hide_intent = true;
@@ -16200,12 +16243,12 @@ mod tests {
         let mut app = app();
         assert!(app.settings.keep_running_in_background);
         app.test_tray_shown = Some(false);
-        assert!(!app.hides_to_tray());
+        assert!(!app.keeps_running_on_close());
         app.apply(Action::HideWindow, &ctx);
         assert!(!app.hide_intent);
 
         app.test_tray_shown = Some(true);
-        assert!(app.hides_to_tray());
+        assert!(app.keeps_running_on_close());
         app.apply(Action::HideWindow, &ctx);
         assert!(app.hide_intent);
         app.hide_intent = false;
@@ -16213,8 +16256,37 @@ mod tests {
         assert!(app.hide_intent);
 
         app.settings.keep_running_in_background = false;
-        assert!(!app.hides_to_tray(), "the setting still decides");
+        assert!(!app.keeps_running_on_close(), "the setting still decides");
         assert!(!Resident::start_hidden(&mut app));
+    }
+
+    /// On macOS the Dock brings a closed window back, so closing it keeps
+    /// ZapFast running with or without a menu-bar item, and the setting
+    /// decides only the item. A hidden start still needs the item: the
+    /// Dock's reopen handler needs a window made first.
+    #[test]
+    fn the_dock_keeps_a_closed_app_running_without_a_menu_bar_item() {
+        use fastframe_shell::{Closed, Resident};
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.dock = Some(fastframe_tray::Dock::spawn(|| {}));
+        app.settings.keep_running_in_background = false;
+        app.test_tray_shown = Some(false);
+        let mut input = egui::RawInput::default();
+        let info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        info.events.push(egui::ViewportEvent::Close);
+        let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.closed(), Closed::Hide);
+
+        app.hide_intent = false;
+        assert!(
+            !Resident::start_hidden(&mut app),
+            "no item, no hidden start"
+        );
+        app.settings.keep_running_in_background = true;
+        assert!(app.keeps_running_on_close());
+        assert!(Resident::start_hidden(&mut app));
     }
 
     /// At login on GNOME the tray watcher comes up after ZapFast (#429): a
