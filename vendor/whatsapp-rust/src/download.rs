@@ -497,7 +497,7 @@ impl DownloadRequestError {
         .into_error(context)
     }
 
-    /// For failures with no HTTP status at all — a socket that never connected,
+    /// For failures with no HTTP status at all - a socket that never connected,
     /// a body that would not decrypt. `http_status()` reports `None` for these,
     /// which is how a caller tells our bug from the CDN's.
     fn other(err: impl Into<anyhow::Error>) -> Self {
@@ -1170,9 +1170,14 @@ impl Client {
             force_refresh,
             source,
         };
-        let route = if downloadable.static_url().is_some() {
-            MediaRoute::new(Vec::new())
-        } else if !force_refresh
+        if downloadable.static_url().is_some() {
+            return DownloadUtils::prepare_download_requests_with_hosts(
+                downloadable,
+                &self.additional_static_media_hosts,
+            )
+            .map_err(DownloadRequestError::Prepare);
+        }
+        let route = if !force_refresh
             && let Some(route) = self.cached_download_route().await.map_err(session_error)?
         {
             route
@@ -1373,8 +1378,8 @@ fn finish_verified_write<W: DownloadWriter>(
 
 /// Empty a writer whose download is not coming back.
 ///
-/// Runs on the blocking pool because it can reach a filesystem — or a
-/// third-party [`DownloadWriter`] — and this is the async retry future, which
+/// Runs on the blocking pool because it can reach a filesystem - or a
+/// third-party [`DownloadWriter`] - and this is the async retry future, which
 /// shares its runtime with the read loop.
 ///
 /// Retain both failures if cleanup itself is rejected by the sink. The original
@@ -1684,6 +1689,64 @@ mod tests {
     use std::sync::Arc;
     use wacore::time::Instant;
     use waproto::whatsapp as wa;
+
+    #[tokio::test]
+    async fn static_media_preparation_borrows_configured_host_storage() {
+        use futures::FutureExt;
+
+        async fn client(hosts: Vec<MediaHost>, http: Arc<RoutedHttpClient>) -> Arc<Client> {
+            crate::ClientBuilder::new()
+                .with_runtime(crate::TokioRuntime)
+                .with_persistence_manager(Arc::new(
+                    crate::store::persistence_manager::PersistenceManager::new(
+                        crate::test_utils::create_test_backend().await,
+                    )
+                    .await
+                    .unwrap(),
+                ))
+                .with_transport_factory(crate::transport::mock::MockTransportFactory::new())
+                .with_http_client_arc(http)
+                .with_options(crate::ClientOptions {
+                    additional_static_media_hosts: hosts,
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap()
+                .into_client()
+        }
+        let http = RoutedHttpClient::new(Vec::new(), (200, Vec::new()));
+        let host = || MediaHost::new("127.0.0.1:8443");
+        let one = client(vec![host()], http.clone()).await;
+        let mut hosts = vec![host()];
+        hosts.extend((0..100).map(|i| MediaHost::new(format!("unused-{i}.example"))));
+        let many = client(hosts, http.clone()).await;
+        let mut image = wa::message::ImageMessage::default();
+        image.static_url = Some("https://127.0.0.1:8443/fixture".into());
+        image.file_sha256 = Some(vec![0; 32]);
+        let sample = |client: &Client| {
+            crate::test_alloc::heap_sample(|| {
+                client
+                    .prepare_requests(&image, false)
+                    .now_or_never()
+                    .expect("static preparation needs no I/O")
+                    .unwrap()
+            })
+        };
+        let (one_heap, one_requests) = sample(&one);
+        let (many_heap, many_requests) = sample(&many);
+        assert_eq!(one_requests[0].url, image.static_url.as_deref().unwrap());
+        assert_eq!(many_requests[0].url, one_requests[0].url);
+        assert_eq!(
+            one_heap.allocations, many_heap.allocations,
+            "unused policy hosts must not be cloned during preparation"
+        );
+        assert_eq!(one_heap.peak, many_heap.peak);
+        assert_eq!(one_heap.retained, many_heap.retained);
+        assert!(http.urls().is_empty());
+        one.signal_shutdown_sync();
+        many.signal_shutdown_sync();
+    }
 
     #[cfg(feature = "tracing")]
     mod diagnostics {
@@ -2098,7 +2161,7 @@ mod tests {
     }
 
     // Regression (#1185): `validate_download_status` was unit-tested while being
-    // unreachable — the HTTP client turned every non-2xx into a transport error,
+    // unreachable - the HTTP client turned every non-2xx into a transport error,
     // so a stale-auth 403 classified as `Other` and the whole host list was
     // retried with the same dead token instead of refreshing the media conn.
     // These two drive the real HTTP client against a real socket, so nothing
@@ -2224,7 +2287,7 @@ mod tests {
     }
 
     /// Regression (#1193): the retry loop classified the CDN status correctly
-    /// and then dropped the classification on the way out — `into_anyhow`
+    /// and then dropped the classification on the way out - `into_anyhow`
     /// unwrapped every variant to the same bare message, so a consumer of the
     /// public path could only recover the status by parsing `Display`.
     ///
@@ -2517,7 +2580,7 @@ mod tests {
     }
 
     // A generic (non-auth, non-404) error on one host must fall through to the
-    // next host within the SAME attempt — no media-conn refresh — and succeed.
+    // next host within the SAME attempt - no media-conn refresh - and succeed.
     #[tokio::test]
     async fn download_fails_over_to_next_host_without_refresh() {
         let body = b"failover me".to_vec();
@@ -2843,6 +2906,48 @@ mod tests {
             Arc::new(crate::TokioRuntime),
             MediaRoute::new(hosts.iter().copied().map(MediaHost::new).collect()),
         )
+    }
+
+    #[tokio::test]
+    async fn static_media_configuration_is_per_client_and_rejects_before_http() {
+        let mut image = wa::message::ImageMessage::default();
+        image.static_url = Some("https://127.0.0.1:8443/fixture".into());
+        image.file_sha256 = Some(vec![0; 32]);
+        let http = RoutedHttpClient::new(Vec::new(), (200, Vec::new()));
+        let strict =
+            crate::test_utils::create_test_client_with_http("strict-origin", http.clone()).await;
+        assert!(strict.prepare_requests(&image, false).await.is_err());
+        assert!(http.urls().is_empty());
+
+        let options = crate::ClientOptions {
+            additional_static_media_hosts: vec![MediaHost::new("127.0.0.1:8443")],
+            ..Default::default()
+        };
+        let configured = crate::client::ClientBuilder::new()
+            .with_runtime(crate::TokioRuntime)
+            .with_persistence_manager(Arc::new(
+                crate::store::persistence_manager::PersistenceManager::new(
+                    crate::test_utils::create_test_backend().await,
+                )
+                .await
+                .unwrap(),
+            ))
+            .with_transport_factory(crate::transport::mock::MockTransportFactory::new())
+            .with_http_client_arc(http.clone())
+            .with_options(options)
+            .build()
+            .await
+            .unwrap()
+            .into_client();
+        let requests = configured.prepare_requests(&image, false).await.unwrap();
+        assert_eq!(requests[0].url, image.static_url.as_deref().unwrap());
+        image.static_url = Some("https://127.0.0.1:8444/fixture".into());
+        assert!(configured.prepare_requests(&image, false).await.is_err());
+        image.static_url = Some("http://127.0.0.1:8443/fixture".into());
+        assert!(configured.prepare_requests(&image, false).await.is_err());
+        assert!(http.urls().is_empty());
+        strict.signal_shutdown_sync();
+        configured.signal_shutdown_sync();
     }
 
     fn encrypted_params(data: &[u8]) -> (DownloadParams, Vec<u8>) {
@@ -3849,7 +3954,7 @@ mod tests {
                         proto_fixture.file_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
                         proto_fixture.file_sha256 = Some(enc.file_sha256.to_vec());
                         proto_fixture.static_url =
-                            Some("https://cdn.example.com/p1-fixture".to_owned());
+                            Some("https://mmg.whatsapp.net/p1-fixture".to_owned());
                         proto_fixture
                     };
                     if corrupt_encrypted_hash {
@@ -3937,7 +4042,7 @@ mod tests {
     }
 
     /// A body encrypted under `media_key` that decrypts to `plaintext` and only
-    /// then fails its MAC — the shape a CDN error page takes on the wire once the
+    /// then fails its MAC - the shape a CDN error page takes on the wire once the
     /// reference's key is applied to it.
     fn forged_body(plaintext: &[u8], media_key: &[u8; 32]) -> Vec<u8> {
         let mut body =
@@ -4027,7 +4132,7 @@ mod tests {
     /// A file opened for appending writes at the end no matter where it was
     /// seeked, so rewinding alone would leave the media behind whatever the file
     /// already held. Emptying the sink is what puts an append-mode write at the
-    /// start, and a real `File` is the only way to prove it — `Cursor` honours
+    /// start, and a real `File` is the only way to prove it - `Cursor` honours
     /// seeks and cannot express the mode.
     #[tokio::test]
     async fn an_append_mode_file_still_ends_up_holding_only_the_media() {
@@ -4412,7 +4517,7 @@ mod tests {
         let optional = {
             let mut proto_fixture = wa::message::ImageMessage::default();
             proto_fixture.static_url =
-                Some("https://cdn.example/static?signature=unchanged#part".into());
+                Some("https://mmg.whatsapp.net/static?signature=unchanged#part".into());
             proto_fixture.media_key = Some(vec![1; 16]);
             proto_fixture
         };
@@ -4429,8 +4534,7 @@ mod tests {
 
         let with_static_url = {
             let mut proto_fixture = wa::message::ImageMessage::default();
-            proto_fixture.static_url =
-                Some("https://static.cdn.example.com/media/abc123".to_string());
+            proto_fixture.static_url = Some("https://static.whatsapp.net/media/abc123".to_string());
             proto_fixture.direct_path = Some("/v/t62.7118-24/unused".to_string());
             proto_fixture.file_sha256 = Some(vec![7u8; 32]);
             proto_fixture
@@ -4440,10 +4544,7 @@ mod tests {
             .await
             .expect("a static URL needs no hosts, so it must not need a session");
         assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].url,
-            "https://static.cdn.example.com/media/abc123"
-        );
+        assert_eq!(requests[0].url, "https://static.whatsapp.net/media/abc123");
 
         // The same client still asks the server for hosts when there is no
         // static URL, which is what makes the assertion above meaningful.
@@ -4524,7 +4625,7 @@ mod tests {
     async fn client_static_rejection_is_final_without_invalidating_a_session() {
         let message = {
             let mut proto_fixture = wa::message::ImageMessage::default();
-            proto_fixture.static_url = Some("https://cdn.example.com/static".into());
+            proto_fixture.static_url = Some("https://mmg.whatsapp.net/static".into());
             proto_fixture.file_sha256 = Some(vec![0; 32]);
             proto_fixture
         };

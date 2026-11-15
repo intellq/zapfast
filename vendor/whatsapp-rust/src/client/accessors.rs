@@ -4,7 +4,7 @@ use super::*;
 use crate::client::interceptor::{InterceptorHandle, Registration, StanzaInterceptor};
 use crate::features::PresencePolicy;
 
-/// Identity for span/error tagging. Named fields, not a tuple — LID/PN transposition would
+/// Identity for span/error tagging. Named fields, not a tuple - LID/PN transposition would
 /// otherwise be a silent, unchecked bug at call sites.
 #[cfg(feature = "tracing")]
 #[derive(Debug, Clone, Default)]
@@ -139,7 +139,7 @@ impl Client {
     ///
     /// Separate from
     /// [`acquire_decrypted_payload_forwarding`](Self::acquire_decrypted_payload_forwarding)
-    /// on purpose — a consumer that wants both halves of a stanza's decryption
+    /// on purpose - a consumer that wants both halves of a stanza's decryption
     /// holds both leases, and one that wants only failures does not make the
     /// success path clone plaintext.
     ///
@@ -234,7 +234,7 @@ impl Client {
 
     /// The current interceptors.
     ///
-    /// A refcount bump, not a copy — and the snapshot is released before any
+    /// A refcount bump, not a copy - and the snapshot is released before any
     /// interceptor runs, so one that registers another cannot deadlock.
     pub(crate) fn stanza_interceptors(&self) -> Arc<Vec<Registration>> {
         Arc::clone(
@@ -340,7 +340,7 @@ impl Client {
     /// account's own devices are unchanged.
     pub fn set_withhold_receipts(&self, on: bool) {
         self.withhold_receipts
-            .store(on, std::sync::atomic::Ordering::Release);
+            .store(on, Ordering::Release);
     }
 
     /// Cumulative wire I/O and activity counters for this client session.
@@ -683,15 +683,15 @@ impl Client {
 
     /// Unified per-session resource estimate: the client's own collections
     /// ([`Client::memory_report`]) **plus** the components that live outside the
-    /// `Client` and dominate real per-session RAM — the storage backend's page
+    /// `Client` and dominate real per-session RAM - the storage backend's page
     /// cache, the transport's buffers + TLS/noise state, the HTTP client's pool
-    /// — and, when a [`AllocMeter`](wacore::stats::AllocMeter) is installed
+    /// - and, when a [`AllocMeter`](wacore::stats::AllocMeter) is installed
     /// (`with_alloc_meter`), an allocation-churn snapshot.
     ///
     /// On-demand only, no hot-path cost. Each out-of-client figure is best
     /// effort: a component reports only what it can introspect, so
     /// [`ResourceReport::total_estimated_bytes`] is a **lower bound** (see its
-    /// docs for which parts are exact vs. estimated). No PII — sizes and counts
+    /// docs for which parts are exact vs. estimated). No PII - sizes and counts
     /// only. `Send`, so multi-session consumers can await it off a worker.
     pub async fn resource_report(&self) -> ResourceReport {
         let client = self.memory_report().await;
@@ -765,7 +765,7 @@ impl Client {
     }
 
     /// Snapshot-consistent identity for span/error tagging (redacted PN, raw LID). Named
-    /// fields, not a tuple — LID/PN transposition would otherwise be a silent, unchecked bug.
+    /// fields, not a tuple - LID/PN transposition would otherwise be a silent, unchecked bug.
     #[cfg(feature = "tracing")]
     pub fn identity_tags(&self) -> IdentityTags {
         let snapshot = self.persistence_manager.get_device_snapshot();
@@ -812,7 +812,7 @@ impl Client {
         }
     }
 
-    /// Shared so every identity-tagged span leaves a field absent (not `""`) when unknown —
+    /// Shared so every identity-tagged span leaves a field absent (not `""`) when unknown -
     /// duplicating this per call site would drift out of sync. Skips the snapshot read when
     /// the span is disabled.
     ///
@@ -1068,7 +1068,7 @@ mod send_checks {
         assert_send(&c.memory_report());
     }
 
-    /// Same guard for `resource_report()` — it awaits the backend's async report
+    /// Same guard for `resource_report()` - it awaits the backend's async report
     /// and locks the transport, so a `!Send` future here would break the same
     /// multi-threaded consumers (per #964).
     #[allow(dead_code)]

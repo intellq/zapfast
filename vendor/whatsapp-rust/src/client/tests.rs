@@ -426,7 +426,7 @@ async fn test_ack_dispatches_server_ack_event() {
     );
 
     // The headline guarantee: with a waiter registered for the same id, the
-    // event STILL fires and the waiter STILL resolves — dispatch and waiter
+    // event STILL fires and the waiter STILL resolves - dispatch and waiter
     // resolution are independent.
     let (tx, rx) = oneshot::channel();
     client
@@ -1245,7 +1245,7 @@ async fn ensure_sessions_warm_cache_short_circuits() {
     let jid: Jid = "15550005555@s.whatsapp.net".parse().unwrap();
 
     // Cold cache and disconnected: the probe misses, so the fetch runs and
-    // fails — proves the pre-filter does not silently skip unknown sessions.
+    // fails - proves the pre-filter does not silently skip unknown sessions.
     assert!(
         client
             .ensure_e2e_sessions_resolved(std::slice::from_ref(&jid))
@@ -1269,7 +1269,7 @@ async fn ensure_sessions_warm_cache_short_circuits() {
         .expect("cached session must satisfy ensure without network");
 }
 
-/// Integration test: the primary-phone probe answers from local state alone —
+/// Integration test: the primary-phone probe answers from local state alone -
 /// it never blocks on the offline drain, which is what would make it unsafe to
 /// run at login at all.
 #[tokio::test]
@@ -1348,7 +1348,7 @@ async fn test_primary_phone_session_probe_does_not_wait_for_offline_sync() {
 /// Integration test: the probe reports an existing session and touches nothing.
 ///
 /// It once called `process_prekey_bundle()` unconditionally, replacing a live
-/// session with a fresh one while the remote device kept using the old state —
+/// session with a fresh one while the remote device kept using the old state -
 /// which is how MAC verification started failing. It must stay read-only.
 #[tokio::test]
 async fn test_primary_phone_session_probe_leaves_an_existing_session_alone() {
@@ -1891,7 +1891,7 @@ async fn connect_failure_403_dispatches_account_locked_logout() {
 /// An account lock states its enforcement data exactly once: the appeal token is
 /// the only route to contest the lock, and `violation_reason` / `vt` are the
 /// only description of it. WA Web ignores those attributes (its appeal flow is
-/// native), so nothing parses them here either — but dropping them makes them
+/// native), so nothing parses them here either - but dropping them makes them
 /// unrecoverable, so the whole stanza rides on the event.
 #[tokio::test]
 async fn account_lock_logout_preserves_enforcement_attributes() {
@@ -1947,7 +1947,7 @@ async fn account_lock_logout_preserves_enforcement_attributes() {
     }
 }
 
-/// WA Web hands `code`, `expire`, `message` and `url` to its temporary-ban UI —
+/// WA Web hands `code`, `expire`, `message` and `url` to its temporary-ban UI -
 /// `url` is the link it opens. All four must survive the dispatch.
 #[tokio::test]
 async fn temporary_ban_carries_message_url_and_stanza() {
@@ -2259,12 +2259,12 @@ async fn test_offline_message_increments_processed() {
 //
 // Both must be recognized and answered with a pong, otherwise the
 // server considers the client dead and stops responding to keepalive
-// pings — causing a timeout cascade and forced reconnect.
+// pings - causing a timeout cascade and forced reconnect.
 // ---------------------------------------------------------------
 
 #[tokio::test]
 async fn test_handle_iq_ping_with_child_element() {
-    // Format 1: <iq type="get"><ping/></iq> — the legacy format with a <ping> child node.
+    // Format 1: <iq type="get"><ping/></iq> - the legacy format with a <ping> child node.
     let backend = crate::test_utils::create_test_backend().await;
     let pm = Arc::new(
         PersistenceManager::new(backend)
@@ -2297,7 +2297,7 @@ async fn test_handle_iq_ping_with_child_element() {
 
 #[tokio::test]
 async fn test_handle_iq_ping_with_xmlns_attribute() {
-    // Format 2: <iq type="get" xmlns="urn:xmpp:ping"/> — the real WhatsApp Web format.
+    // Format 2: <iq type="get" xmlns="urn:xmpp:ping"/> - the real WhatsApp Web format.
     // This is a self-closing IQ with NO children, only an xmlns attribute.
     // The server sends this format; failing to respond causes keepalive timeout cascade.
     let backend = crate::test_utils::create_test_backend().await;
@@ -2433,7 +2433,7 @@ async fn test_handle_iq_non_ping_returns_false() {
 
 #[tokio::test]
 async fn test_handle_iq_ping_wrong_type_returns_false() {
-    // xmlns="urn:xmpp:ping" but type="result" (not "get") — should NOT be handled as ping.
+    // xmlns="urn:xmpp:ping" but type="result" (not "get") - should NOT be handled as ping.
     let backend = crate::test_utils::create_test_backend().await;
     let pm = Arc::new(
         PersistenceManager::new(backend)
@@ -2556,7 +2556,7 @@ fn test_build_ack_node_for_message_preserves_type_and_includes_from() {
         .expect("message ack should be buildable");
 
     assert_eq!(ack.tag, "ack");
-    // Use PartialEq<str> on NodeValue — works for both String and Jid variants
+    // Use PartialEq<str> on NodeValue - works for both String and Jid variants
     // without allocation, so tests don't depend on internal representation.
     assert!(ack.attrs.get("class").is_some_and(|v| v == "message"));
     assert!(
@@ -2675,7 +2675,7 @@ fn test_build_ack_node_keeps_participant_when_distinct_from_from() {
 
 #[test]
 fn test_build_ack_node_for_receipt_without_type_omits_type() {
-    // Delivery receipts have no type attribute — the ack must also omit it.
+    // Delivery receipts have no type attribute - the ack must also omit it.
     // Sending type="delivery" in the ack causes stream:error disconnections.
     let incoming = NodeBuilder::new("receipt")
         .attr("from", "156535032389744@lid")
@@ -2754,7 +2754,7 @@ fn test_build_ack_node_for_receipt_with_recipient_preserves_recipient() {
 #[test]
 fn test_build_ack_node_for_message_without_recipient_omits_recipient() {
     // Regression guard: never synthesise a `recipient` field if the
-    // incoming stanza did not carry one — server would reject the ack.
+    // incoming stanza did not carry one - server would reject the ack.
     let incoming = NodeBuilder::new("message")
         .attr("from", "120363161500776365@g.us")
         .attr("id", "A5791A5392EF60E3FB06")
@@ -3237,7 +3237,7 @@ async fn test_handle_iq_ping_without_id() {
         .expect("test client should build")
         .into_parts();
 
-    // Server ping without id — real format observed in production logs
+    // Server ping without id - real format observed in production logs
     let ping_node = NodeBuilder::new("iq")
         .attr("type", "get")
         .attr("from", SERVER_JID)
@@ -3509,7 +3509,7 @@ async fn test_stream_error_429_dispatches_stream_error_event() {
     );
 }
 
-/// The branches either side of 429 keep dispatching what they always did — a
+/// The branches either side of 429 keep dispatching what they always did - a
 /// regression here would look like the 429 event working while 516/409 lost
 /// theirs.
 #[tokio::test]
@@ -3879,6 +3879,9 @@ fn client_size_pins_runtime_cache_config_saving() {
         expected += size_of::<Option<Arc<dyn wacore::time::Clock>>>();
     }
 
+    // The static-media allowlist is an empty boxed slice by default. Its two
+    // inline words are independent of feature-sensitive cache attachments.
+    expected += size_of::<Box<[wacore::download::MediaHost]>>();
     let retry_slot = size_of::<Option<Arc<dyn crate::RetryAdmission>>>();
     let decrypt_slot = size_of::<Option<Arc<dyn crate::DecryptFailureAdmission>>>();
     let handler_slot = size_of::<Option<HashMap<String, Arc<dyn EncHandler>>>>();
@@ -4127,7 +4130,7 @@ async fn active_chat_lane_survives_capacity_pressure() {
 /// Proves that `is_socket_connected()` no longer gives false negatives under mutex
 /// contention. Before the fix, `try_lock()` would fail when another task held
 /// the noise_socket mutex, causing `is_socket_connected()` to return `false` even
-/// though the connection was alive — silently dropping receipt acks.
+/// though the connection was alive - silently dropping receipt acks.
 ///
 /// This test sets up a real NoiseSocket (same as socket unit tests) so it
 /// accurately models the pre-fix scenario: socket is Some + mutex is held
@@ -4173,7 +4176,7 @@ async fn test_is_socket_connected_not_affected_by_mutex_contention() {
 
     assert!(client.is_socket_connected(), "should report connected");
 
-    // Hold the noise_socket mutex — this used to make is_socket_connected() return
+    // Hold the noise_socket mutex - this used to make is_socket_connected() return
     // false via try_lock() even though the socket was Some(...)
     let _guard = client.noise_socket.lock().unwrap();
     assert!(
@@ -4897,7 +4900,7 @@ async fn delivery_receipt_worker_releases_flush_after_transport_and_poisoned_fai
 }
 
 /// A closed flush scope (disconnect in progress) drops live receipts without
-/// leaking the flush counter — mirroring the previous spawn-per-receipt path.
+/// leaking the flush counter - mirroring the previous spawn-per-receipt path.
 #[tokio::test]
 async fn delivery_receipt_dropped_when_flush_scope_closed() {
     let client = crate::test_utils::create_test_client().await;
@@ -5032,7 +5035,7 @@ async fn test_send_ack_for_returns_error_when_disconnected() {
         .expect("test client should build")
         .into_parts();
 
-    // Not connected — send_ack_for should return Err, not Ok
+    // Not connected - send_ack_for should return Err, not Ok
     let receipt = NodeBuilder::new("receipt")
         .attr("from", "120363040237990503@g.us")
         .attr("id", "TEST-RECEIPT-ID")
@@ -5142,7 +5145,7 @@ async fn test_send_ack_for_returns_ok_on_expected_disconnect() {
         .expect("test client should build")
         .into_parts();
 
-    // Set expected disconnect — send_ack_for should gracefully return Ok
+    // Set expected disconnect - send_ack_for should gracefully return Ok
     client.expect_session_disconnect();
 
     let receipt = NodeBuilder::new("receipt")
@@ -6278,7 +6281,7 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
 ///
 /// That order is held by the comment at the notify, not from here. It is worth
 /// holding because the announcement is what wakes the wait, and the wait
-/// answers by reading state — announcing first offers it a client that has not
+/// answers by reading state - announcing first offers it a client that has not
 /// yet decided. Pinning it would mean a pause hook between the two, in
 /// production code, to catch a race that `cleanup_connection_state` and the run
 /// loop's exit both go on to correct. Not worth the hook.
@@ -6917,7 +6920,7 @@ async fn an_unregistered_interceptor_stops_seeing_stanzas() {
 async fn a_claimed_unknown_stanza_is_acked_rather_than_nacked() {
     // The reason this exists. A tag the client does not model is nacked, which
     // tells the server this client cannot act on it. An interceptor that *can*
-    // act on it says the opposite — but it must still say something: answering
+    // act on it says the opposite - but it must still say something: answering
     // nothing leaves the stanza in the offline queue and keeps the stream
     // recycling.
     let (client, transport) = crate::test_utils::create_iq_test_client().await;
@@ -7035,7 +7038,7 @@ async fn connection_critical_stanzas_are_never_offered_to_an_interceptor() {
     // An interceptor exists to extend a client, not to leave it
     // authenticated-but-unaware, never reconnecting, or waiting forever on a
     // send that already completed. These four settle connection state, so they
-    // do not reach an interceptor at all — an interceptor that tried to claim
+    // do not reach an interceptor at all - an interceptor that tried to claim
     // one never gets the chance.
     let client = create_interceptor_test_client().await;
     let (interceptor, seen) = recorder("claims-everything-it-sees");
@@ -7063,7 +7066,7 @@ async fn connection_critical_stanzas_are_never_offered_to_an_interceptor() {
 #[tokio::test]
 async fn a_server_ping_is_never_offered_to_an_interceptor() {
     // A claimed ping is a pong never sent, and the server closes the connection
-    // over it — the same class of harm as claiming `success` or `ack`, so the
+    // over it - the same class of harm as claiming `success` or `ack`, so the
     // same protection. Every other <iq> stays offered: that is the traffic an
     // interceptor exists to extend.
     let client = create_interceptor_test_client().await;
@@ -7135,7 +7138,7 @@ async fn a_closure_can_be_an_interceptor() {
 #[tokio::test]
 async fn a_handle_outliving_its_client_does_not_keep_it_alive() {
     // The handle holds a weak reference, so a forgotten one cannot pin a
-    // client — and dropping it afterwards must not panic either.
+    // client - and dropping it afterwards must not panic either.
     let handle = {
         let client = create_interceptor_test_client().await;
         let (interceptor, _seen) = recorder("nothing");
@@ -7286,6 +7289,23 @@ mod ensure_sessions_concurrency {
             }
         }
 
+        fn certificate(&self) -> Vec<u8> {
+            let pair = KeyPair::new(
+                *self.identity.identity_key().public_key(),
+                self.identity.private_key().clone(),
+            );
+            waproto::codec::adv_signed_device_identity_to_vec(
+                &wacore::adv::test_util::signed_identity(
+                    &pair,
+                    &pair,
+                    b"\x18\x01",
+                    &[6, 0],
+                    Some(&[6, 1]),
+                    true,
+                ),
+            )
+        }
+
         /// A `<user>` bundle response. The one-time prekey id varies per call,
         /// as the server's does: each fetch burns one of the peer's prekeys.
         fn bundle_response(&self, jid: &Jid, request_id: &str, one_time_id: u32) -> Node {
@@ -7301,6 +7321,9 @@ mod ensure_sessions_concurrency {
                     .children([NodeBuilder::new("user")
                         .attr("jid", jid.to_string())
                         .children([
+                            NodeBuilder::new("device-identity")
+                                .bytes(self.certificate())
+                                .build(),
                             NodeBuilder::new("registration")
                                 .bytes(1234u32.to_be_bytes().to_vec())
                                 .build(),
@@ -7332,6 +7355,174 @@ mod ensure_sessions_concurrency {
                     .build()])
                 .build()
         }
+    }
+
+    #[tokio::test]
+    async fn cold_companion_cannot_omit_requested_primary_even_with_embedded_account_key() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let peer = Jid::pn("12025550129").with_device(2);
+        let running = client.clone();
+        let requested = peer.clone();
+        let task = tokio::spawn(async move { running.fetch_pre_keys(&[requested], None).await });
+        let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let keys = PeerKeys::generate();
+        crate::test_utils::answer_iq(&client, &id, &keys.bundle_response(&peer, &id, 1)).await;
+        assert!(task.await.unwrap().unwrap().bundles.is_empty());
+        assert!(
+            client
+                .cached_adv_account_identity(&peer)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn cold_companion_only_fetch_authenticates_trimmed_certificate() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let primary = Jid::pn("12025550128");
+        let companion = primary.with_device(2);
+        client.inbound_commit_batch.reset();
+        client.swap_message_semaphore(1);
+        let processing_permit = client.acquire_message_processing_permit().await;
+        let running = client.clone();
+        let requested = companion.clone();
+        let task = tokio::spawn(async move {
+            let lock = running
+                .session_lock_for(requested.to_protocol_address().as_str())
+                .await;
+            let _session = lock.lock().await;
+            running.fetch_pre_keys(&[requested], None).await
+        });
+        let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let requested: Vec<_> = request
+            .get()
+            .get_optional_child("key")
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .map(|user| user.attrs().optional_jid("jid").unwrap())
+            .collect();
+        assert!(requested.contains(&primary));
+        assert!(requested.contains(&companion));
+        let keys = PeerKeys::generate();
+        let mut companion_user = keys.bundle_response(&companion, &id, 1).children().unwrap()[0]
+            .children()
+            .unwrap()[0]
+            .clone();
+        let mut certificate =
+            waproto::codec::adv_signed_device_identity_decode(&keys.certificate()).unwrap();
+        certificate.account_signature_key = None;
+        if let Some(wacore_binary::NodeContent::Nodes(children)) = &mut companion_user.content {
+            children
+                .iter_mut()
+                .find(|node| node.tag == "device-identity")
+                .unwrap()
+                .content = Some(wacore_binary::NodeContent::Bytes(
+                waproto::codec::adv_signed_device_identity_to_vec(&certificate),
+            ));
+        }
+        let primary_user = keys.bundle_response(&primary, &id, 2).children().unwrap()[0]
+            .children()
+            .unwrap()[0]
+            .clone();
+        let unsolicited = Jid::pn("12025550130");
+        let unsolicited_user = keys
+            .bundle_response(&unsolicited, &id, 4)
+            .children()
+            .unwrap()[0]
+            .children()
+            .unwrap()[0]
+            .clone();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id.as_str())
+            .children([NodeBuilder::new("list")
+                .children([companion_user, primary_user, unsolicited_user])
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &id, &response).await;
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("bootstrap must not acquire the held processing permit")
+            .unwrap()
+            .unwrap();
+        drop(processing_permit);
+        assert!(
+            client
+                .cached_adv_account_identity(&unsolicited)
+                .await
+                .unwrap()
+                .is_none(),
+            "unsolicited primary keys must never become trusted"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .load_identity(unsolicited.to_protocol_address().as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(result.bundles.contains_key(&companion));
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .load_identity(primary.to_protocol_address().as_str())
+                .await
+                .unwrap(),
+            Some(
+                keys.identity
+                    .public_key()
+                    .public_key_bytes()
+                    .try_into()
+                    .unwrap()
+            )
+        );
+        let next = primary.with_device(3);
+        let running = client.clone();
+        let task = tokio::spawn(async move { running.fetch_pre_keys(&[next], None).await });
+        let request = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let next_id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let replacement = PeerKeys::generate();
+        crate::test_utils::answer_iq(
+            &client,
+            &next_id,
+            &replacement.bundle_response(&primary.with_device(3), &next_id, 3),
+        )
+        .await;
+        let second = task.await.unwrap().unwrap();
+        assert!(
+            second.bundles.is_empty(),
+            "a different primary key cannot authenticate a later companion"
+        );
+
+        assert!(
+            !result.bundles.contains_key(&primary),
+            "bootstrap keys must not expand the requested outcome"
+        );
+        client.signal_shutdown_sync();
     }
 
     /// Runs `CONCURRENT_CALLS` ensures for `peer` while answering every prekey
@@ -7632,6 +7823,15 @@ mod ensure_sessions_concurrency {
         let shared = Jid::lid_device("444444444444444".to_string(), 0);
         let extra = Jid::lid_device("444444444444444".to_string(), 3);
         let keys = PeerKeys::generate();
+        // This test isolates session-fetch coalescing with existing account
+        // trust. The cold trimmed-certificate test covers primary bootstrap.
+        client
+            .signal_cache
+            .put_identity(
+                &shared.to_protocol_address(),
+                keys.identity.public_key().public_key_bytes(),
+            )
+            .await;
 
         let leader = {
             let client = client.clone();
@@ -7643,7 +7843,7 @@ mod ensure_sessions_concurrency {
             })
         };
         // Registered only once the leader has claimed it, which it does before
-        // its first await — so waiting for its IQ is waiting for the claim.
+        // its first await - so waiting for its IQ is waiting for the claim.
         let leader_id = pending_prekey_request(&transport, 0).await;
 
         let overlapping = {
@@ -7768,7 +7968,7 @@ mod ensure_sessions_concurrency {
         let answered = first_chunk_member(&transport, &devices).await;
 
         // A waiter for an address the first chunk covers, joining while the
-        // claim is still held — a completed claim is retired, so a caller
+        // claim is still held - a completed claim is retired, so a caller
         // arriving after the answer would rightly become a leader instead.
         let waiter = {
             let client = client.clone();
@@ -8449,7 +8649,7 @@ async fn arm_offline_drain(client: &Arc<Client>, total: usize, delivered: usize)
 /// `connect_internal` resets the per-connection shutdown notifier before it
 /// publishes a socket, and that notifier is sticky: without this step the
 /// teardown's fired signal still stands on the "new" connection, and everything
-/// that watches it — the offline-delivery wait, the inactivity watchdog —
+/// that watches it - the offline-delivery wait, the inactivity watchdog -
 /// correctly stands down on sight.
 fn open_next_connection_for_test(client: &Arc<Client>) {
     client.reset_connection_shutdown();
@@ -8473,7 +8673,7 @@ fn drain_offline_sync_events(
 }
 
 /// Regression for issue #1377: a connection that dies mid-drain used to end the
-/// resume in total silence — no completion, no anything — and the consumer had
+/// resume in total silence - no completion, no anything - and the consumer had
 /// only the absence of an event to go on.
 #[tokio::test]
 async fn interrupted_offline_resume_reports_a_terminal_event() {
@@ -8725,7 +8925,7 @@ async fn a_stale_completion_does_not_consume_the_next_connection_finisher() {
 }
 
 /// The wait belongs to a connection, so it must end when that connection does
-/// — and it must not mark the sync complete on the way out.
+/// - and it must not mark the sync complete on the way out.
 ///
 /// Every caller of this helper (the post-login task, the prekey-low top-up, the
 /// dirty-bits handler, the send path's session pre-flight) was otherwise parked
@@ -8770,8 +8970,8 @@ async fn wait_for_offline_delivery_end_returns_when_its_connection_ends() {
 
 /// The inactivity watchdog waits a minute at a time, and its whole job is to
 /// complete a drain the *server* stopped feeding. A drain the *connection*
-/// stopped feeding is the other case — the backlog was never acked and the
-/// server redelivers it — so a teardown has to stop the watchdog rather than
+/// stopped feeding is the other case - the backlog was never acked and the
+/// server redelivers it - so a teardown has to stop the watchdog rather than
 /// let it wake a minute later and declare the resume finished.
 #[tokio::test(start_paused = true)]
 async fn the_inactivity_watchdog_stops_with_its_connection() {
@@ -9067,7 +9267,7 @@ async fn wait_for_startup_sync_succeeds_when_history_tasks_finish() {
         .expect("an idle activity tracker is a completed startup sync");
 }
 
-/// A chat lane whose receiver the test owns: it decides when — or whether —
+/// A chat lane whose receiver the test owns: it decides when - or whether -
 /// the queued messages are processed, which is the only way to hold a resume's
 /// gate closed on purpose.
 fn detached_chat_lane(
@@ -9266,7 +9466,7 @@ async fn a_lane_that_keeps_up_still_gets_its_continuation() {
 }
 
 /// S3/S6(b): the pacing follows each queued message, so no path that ends one
-/// — processed, cancelled, refused, or dropped with its queue — can leave the
+/// - processed, cancelled, refused, or dropped with its queue - can leave the
 /// resume waiting on a message its lane already let go.
 #[tokio::test]
 async fn offline_admissions_are_settled_by_every_way_a_queued_message_ends() {
@@ -9429,7 +9629,7 @@ async fn a_slow_batch_delivery_cannot_pull_a_third_batch_early() {
 ///
 /// The inactivity watchdog used to complete the resume after a minute of a
 /// blocked lane, and the completion then suppressed the request that processing
-/// would release — the third batch never left.
+/// would release - the third batch never left.
 #[tokio::test(start_paused = true)]
 async fn backpressure_outliving_the_watchdog_resumes_after_processing() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
@@ -9668,7 +9868,7 @@ async fn interceptor_claimed_offline_messages_finish_when_claimed() {
 ///
 /// Without it, a release landing just before a watchdog tick lets the next
 /// tick find an unchanged activity counter, complete the resume, and from then
-/// on every continuation is suppressed — the third batch would never be
+/// on every continuation is suppressed - the third batch would never be
 /// answered.
 #[tokio::test(start_paused = true)]
 async fn a_released_request_restarts_the_watchdog_window() {

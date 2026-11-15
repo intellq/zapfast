@@ -9,9 +9,8 @@ use wacore::libsignal::crypto::DecryptionError;
 use wacore::libsignal::protocol::SenderKeyStore;
 use wacore::libsignal::protocol::group_decrypt_shared;
 use wacore::libsignal::protocol::{
-    CiphertextMessage, DecryptionResult, IdentityChange, OwnedCiphertextMessage,
-    PreKeySignalMessage, SignalMessage, SignalProtocolError, UsePQRatchet, message_decrypt,
-    message_decrypt_owned,
+    CiphertextMessage, DecryptionResult, OwnedCiphertextMessage, PreKeySignalMessage,
+    SignalMessage, SignalProtocolError, UsePQRatchet, message_decrypt, message_decrypt_owned,
 };
 use wacore::message_processing::EncType;
 use wacore::protocol::nack::NackReason;
@@ -164,6 +163,7 @@ impl EncPayload {
 /// Parsed and classified message ready for decryption. All data is owned --
 /// the original node tree is no longer borrowed.
 pub(crate) struct ClassifiedMessage {
+    pub device_identity: Option<bytes::Bytes>,
     pub info: Arc<MessageInfo>,
     pub sender_encryption_jid: Jid,
     pub session_payloads: Vec<EncPayload>,
@@ -201,7 +201,7 @@ enum MigrationDecryptResult {
     ///
     /// `Some` carries the terminal cause when a migration actually ran and its
     /// retry decrypt failed. Without it the caller would report the error that
-    /// sent it here — typically `NoSession` — for a message whose session was
+    /// sent it here - typically `NoSession` - for a message whose session was
     /// in fact found and whose retry then failed a MAC or a store read.
     /// `None` means nothing was migrated, so the caller's own error still is
     /// the terminal one.
@@ -229,14 +229,14 @@ pub(crate) enum MessageDispatch {
     RecoveredCommitted,
 }
 
-/// A message identity — chat, id, author and direction — reduced to a keyed
+/// A message identity - chat, id, author and direction - reduced to a keyed
 /// 64-bit digest.
 ///
 /// The gate keys one claim per identity for a whole TTL, so what the identity
 /// costs is paid by every dispatched message twice over: once in the table
 /// slot it is stored in, once in the growth allocation that doubles that
 /// table. Spelled out it was a `Jid`, a `MessageId` and an optional second
-/// `Jid` — 96 bytes of the 208-byte slot, and a pair of `CompactString` copies
+/// `Jid` - 96 bytes of the 208-byte slot, and a pair of `CompactString` copies
 /// on every lookup.
 ///
 /// Hashing it is sound because a collision cannot suppress anything on its
@@ -276,11 +276,40 @@ const PUBLICATION_INTERRUPTED: u8 = 2;
 /// A digest is only ever compared against the at most
 /// [`MAX_DISPATCH_PAYLOADS`] digests recorded under one message identity, so
 /// what it has to rule out is a second payload for *that* id colliding on 128
-/// bits — a second preimage, not a birthday collision, and unreachable for a
+/// bits - a second preimage, not a birthday collision, and unreachable for a
 /// peer that would have to find it. Keeping 32 bytes instead doubled what the
 /// dispatch gate retains per claim, and the gate's table is the largest thing
 /// this feature adds to a client's resident memory.
 pub(crate) type DispatchFingerprint = [u8; 16];
+
+#[derive(Clone)]
+enum CachedPublication {
+    Complete,
+    Tracked(Arc<AtomicU8>),
+}
+
+impl CachedPublication {
+    fn state(&self) -> u8 {
+        match self {
+            Self::Complete => PUBLICATION_COMPLETE,
+            Self::Tracked(owner) => owner.load(Ordering::Acquire),
+        }
+    }
+
+    fn compact(&mut self) -> bool {
+        let state = self.state();
+        if state == PUBLICATION_COMPLETE {
+            // Completion is terminal. The cache needs the result, not the
+            // per-batch owner whose allocation depends on receive scheduling.
+            *self = Self::Complete;
+        }
+        state != PUBLICATION_INTERRUPTED
+    }
+
+    fn owns_token(&self) -> bool {
+        matches!(self, Self::Tracked(_))
+    }
+}
 
 #[derive(Clone)]
 struct DispatchPayload {
@@ -288,7 +317,7 @@ struct DispatchPayload {
     state: MessageDispatch,
     hook_committed: bool,
     producer: Option<DispatchKey>,
-    publication: Arc<AtomicU8>,
+    publication: CachedPublication,
 }
 
 /// The identity this claim's message carries under the alternate PN/LID
@@ -348,21 +377,20 @@ impl Drop for PublicationGuard {
 
 impl DispatchClaim {
     fn prune(&mut self) {
-        self.payloads.retain(|payload| {
-            payload.publication.load(Ordering::Acquire) != PUBLICATION_INTERRUPTED
-        });
+        self.payloads
+            .retain(|payload| payload.publication.compact());
     }
 
     fn has_deliveries(&self) -> bool {
         self.payloads
             .iter()
-            .any(|payload| payload.publication.load(Ordering::Acquire) != PUBLICATION_INTERRUPTED)
+            .any(|payload| payload.publication.state() != PUBLICATION_INTERRUPTED)
     }
 
     fn has_recovery(&self) -> bool {
         self.payloads.iter().any(|payload| {
             payload.state != MessageDispatch::Decrypted
-                && payload.publication.load(Ordering::Acquire) != PUBLICATION_INTERRUPTED
+                && payload.publication.state() != PUBLICATION_INTERRUPTED
         })
     }
 
@@ -371,7 +399,7 @@ impl DispatchClaim {
             .iter()
             .find(|payload| {
                 &payload.fingerprint == fingerprint
-                    && payload.publication.load(Ordering::Acquire) != PUBLICATION_INTERRUPTED
+                    && payload.publication.state() != PUBLICATION_INTERRUPTED
             })
             .map(|payload| payload.state)
     }
@@ -386,7 +414,7 @@ impl DispatchClaim {
     ) -> bool {
         if let Some(payload) = self.payloads.iter_mut().find(|payload| {
             payload.fingerprint == fingerprint
-                && payload.publication.load(Ordering::Acquire) != PUBLICATION_INTERRUPTED
+                && payload.publication.state() != PUBLICATION_INTERRUPTED
         }) {
             // Suppress on a live match, including an in-flight one. The only
             // way it can still roll back is a concurrent panic: this region
@@ -412,8 +440,8 @@ impl DispatchClaim {
             // Ordinary multipart dispatches still fan out. Retained-row cleanup
             // replay separately checks completed hook publication before admission.
             // Keep a completed claim, but let a new publisher own a pending one.
-            if payload.publication.load(Ordering::Acquire) != PUBLICATION_COMPLETE {
-                payload.publication = publication.owner();
+            if payload.publication.state() != PUBLICATION_COMPLETE {
+                payload.publication = CachedPublication::Tracked(publication.owner());
             }
             return false;
         }
@@ -427,7 +455,7 @@ impl DispatchClaim {
                 } else {
                     MessageDispatch::Decrypted
                 },
-                publication: publication.owner(),
+                publication: CachedPublication::Tracked(publication.owner()),
             });
         }
         // Overflow stays unclaimed, never silently discards another payload.
@@ -454,7 +482,8 @@ const TOKEN_ALLOC_BYTES: usize = 2 * size_of::<usize>() + size_of::<AtomicU8>();
 
 impl wacore::stats::HeapSize for DispatchClaim {
     /// Heap retained beside the table slot: spilled payloads at their
-    /// allocated capacity and one token allocation per payload. The inline
+    /// allocated capacity and tracked publication tokens. Completed payloads
+    /// have no token allocation. The inline
     /// SmallVec slot and the alias identity live in the slot itself and are
     /// charged with the table.
     fn heap_bytes(&self) -> usize {
@@ -462,7 +491,12 @@ impl wacore::stats::HeapSize for DispatchClaim {
         if self.payloads.spilled() {
             bytes += self.payloads.capacity() * size_of::<DispatchPayload>();
         }
-        bytes += self.payloads.len() * TOKEN_ALLOC_BYTES;
+        bytes += self
+            .payloads
+            .iter()
+            .filter(|payload| payload.publication.owns_token())
+            .count()
+            * TOKEN_ALLOC_BYTES;
         bytes
     }
 }
@@ -597,7 +631,7 @@ struct DeferredPlaintext {
     enc_type: &'static str,
     plaintext: bytes::Bytes,
     padding_version: u8,
-    /// Which `<enc>` in the stanza produced this — [`EncPayload::enc_index`],
+    /// Which `<enc>` in the stanza produced this - [`EncPayload::enc_index`],
     /// carried through because the buffer drains after the decrypt loop.
     enc_index: usize,
     state: Option<String>,
@@ -648,7 +682,7 @@ fn decrypt_fail_log_level(mode: crate::types::events::DecryptFailMode) -> log::L
 /// Shared by the session and group arms so one libsignal error cannot be
 /// reported as a malformed envelope on one path and an unclassified failure on
 /// the other. `UnrecognizedMessageVersion` is deliberately absent: it is the
-/// *state* mismatch `group_decrypt` raises after parsing, not a parse failure —
+/// *state* mismatch `group_decrypt` raises after parsing, not a parse failure -
 /// `UnrecognizedCiphertextVersion` is that one.
 fn is_malformed_envelope_error(e: &SignalProtocolError) -> bool {
     matches!(
@@ -663,8 +697,8 @@ fn is_malformed_envelope_error(e: &SignalProtocolError) -> bool {
 /// Cause reported for a libsignal error the decrypt arms do not name themselves.
 ///
 /// Shared by the session catch-all and the group arm so the same error cannot be
-/// classified two ways. `BackendError` is local storage failing to answer — the
-/// store adapter wraps every backend error in it — and not the ciphertext
+/// classified two ways. `BackendError` is local storage failing to answer - the
+/// store adapter wraps every backend error in it - and not the ciphertext
 /// failing: reporting it as a cryptographic error would blame the peer for our
 /// own disk, and corrupt any per-peer health signal built on this event.
 fn signal_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
@@ -673,7 +707,7 @@ fn signal_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
     } else if matches!(e, SignalProtocolError::BackendError(_, _)) {
         EncDecryptFailureReason::StorageFailure
     } else if matches!(e, SignalProtocolError::KeyAgreementFailed(_)) {
-        // "the active crypto provider failed the key agreement" — our provider,
+        // "the active crypto provider failed the key agreement" - our provider,
         // not the sender's bytes, which were never judged.
         EncDecryptFailureReason::LocalCryptoFailure
     } else if e.is_stored_session_corruption() {
@@ -703,8 +737,8 @@ fn signal_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
 /// Cause for a terminal error on the 1:1 session path, matching what the arms
 /// of `process_session_enc_batch` report for the same libsignal errors.
 ///
-/// Used where an error reaches a reporting site that has no arm of its own —
-/// the PN→LID migration's retry decrypt — so a migrated session that then fails
+/// Used where an error reaches a reporting site that has no arm of its own -
+/// the PN→LID migration's retry decrypt - so a migrated session that then fails
 /// a MAC is not reported under the error that opened the migration.
 fn session_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
     match e {
@@ -771,3 +805,95 @@ mod tests;
 
 #[cfg(test)]
 mod history_durability_tests;
+
+#[cfg(test)]
+mod publication_retention_tests {
+    use super::*;
+
+    #[test]
+    fn completed_publication_releases_owner_without_losing_deduplication() {
+        let mut claim = DispatchClaim::default();
+        let mut publication = PublicationGuard::default();
+        let fingerprint = [0x41; 16];
+        assert!(!claim.admit(fingerprint, false, true, None, &mut publication));
+        let owner = Arc::downgrade(&publication.owner());
+        publication.complete();
+        claim.prune();
+        assert!(
+            owner.upgrade().is_none(),
+            "completed claim retained its publication owner"
+        );
+        assert!(claim.has_deliveries());
+        assert!(matches!(
+            claim.state(&fingerprint),
+            Some(MessageDispatch::Decrypted)
+        ));
+        assert!(claim.payloads[0].hook_committed);
+        let mut replay = PublicationGuard::default();
+        assert!(claim.admit(fingerprint, true, true, None, &mut replay));
+        assert!(replay.owner.is_none());
+        assert_eq!(wacore::stats::HeapSize::heap_bytes(&claim), 0);
+    }
+}
+
+#[cfg(test)]
+mod publication_transition_tests {
+    use super::*;
+
+    #[test]
+    fn pending_and_interrupted_publications_keep_their_rollback_contract() {
+        let mut claim = DispatchClaim::default();
+        let mut publication = PublicationGuard::default();
+        let fingerprint = [0x42; 16];
+        claim.admit(fingerprint, false, false, None, &mut publication);
+        let owner = Arc::downgrade(&publication.owner());
+        claim.prune();
+        assert!(owner.upgrade().is_some());
+        assert!(claim.has_deliveries());
+        drop(publication);
+        claim.prune();
+        assert!(!claim.has_deliveries());
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[test]
+    fn completed_cohort_members_release_the_shared_owner_independently() {
+        let mut first = DispatchClaim::default();
+        let mut second = DispatchClaim::default();
+        let mut publication = PublicationGuard::default();
+        first.admit([0x43; 16], false, false, None, &mut publication);
+        second.admit([0x44; 16], false, false, None, &mut publication);
+        let owner = Arc::downgrade(&publication.owner());
+        publication.complete();
+        first.prune();
+        assert!(owner.upgrade().is_some());
+        second.prune();
+        assert!(owner.upgrade().is_none());
+        assert!(first.has_deliveries() && second.has_deliveries());
+    }
+
+    #[test]
+    fn an_old_guard_cannot_interrupt_its_replacement() {
+        let mut claim = DispatchClaim::default();
+        let mut old = PublicationGuard::default();
+        let mut replacement = PublicationGuard::default();
+        let fingerprint = [0x45; 16];
+        claim.admit(fingerprint, false, false, None, &mut old);
+        claim.admit(fingerprint, false, false, None, &mut replacement);
+        let owner = Arc::downgrade(&replacement.owner());
+        drop(old);
+        claim.prune();
+        assert!(claim.has_deliveries());
+        assert!(owner.upgrade().is_some());
+        replacement.complete();
+        claim.prune();
+        assert!(claim.has_deliveries());
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[test]
+    fn terminal_publication_keeps_the_original_slot_layout() {
+        assert_eq!(size_of::<CachedPublication>(), size_of::<Arc<AtomicU8>>());
+        assert_eq!(size_of::<PublicationGuard>(), size_of::<Arc<AtomicU8>>());
+    }
+}

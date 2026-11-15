@@ -64,7 +64,7 @@ impl Client {
             // generation (no whole-group re-read on the next send), matching WA
             // Web's per-device markForgetSenderKey. The generation bump is what
             // the skdm_warm_memo compares, so a warm send re-runs its target
-            // filter and re-sends the now-cold device's SKDM — no separate memo
+            // filter and re-sends the now-cold device's SKDM - no separate memo
             // invalidation, hence no cross-cache ordering window.
             self.sender_key_device_cache
                 .mark_forgotten(group_jid, device_jids.iter().filter(keep))
@@ -141,7 +141,8 @@ impl Client {
             log::warn!(
                 "reset_sender_key_device_tracking: clear failed for {group_jid}; \
                  marked {} existing rows cold: {clear_error}",
-                rows.len()
+                rows.len(),
+                group_jid = wacore_binary::jid::ObservedJid::from(group_jid)
             );
         }
         if scope.is_none_or(|scope| scope.is_current(self)) {
@@ -194,7 +195,10 @@ impl Client {
             .rotate_sender_key_on_participant_remove_locked(group_jid, removed_user_ids)
             .await
         {
-            log::warn!("Failed to retire group sender keys for {group_jid}: {error}");
+            log::warn!(
+                "Failed to retire group sender keys for {}: {error}",
+                group_jid.observe()
+            );
         }
         drop(distribution_guard);
     }
@@ -221,7 +225,8 @@ impl Client {
             Err(e) => {
                 log::warn!(
                     "rotate_sender_key_on_participant_remove: read failed for {group_jid}: {e} \
-                     — rotating conservatively"
+                     - rotating conservatively",
+                    group_jid = group_jid.observe()
                 );
                 (Vec::new(), true)
             }
@@ -281,7 +286,10 @@ impl Client {
             return;
         }
         if let Err(error) = self.force_rotate_own_sender_key_locked(group_jid).await {
-            log::warn!("Failed to retire group sender keys for {group_jid}: {error}");
+            log::warn!(
+                "Failed to retire group sender keys for {}: {error}",
+                group_jid.observe()
+            );
         }
         drop(distribution_guard);
     }
@@ -375,13 +383,16 @@ impl Client {
         // L1 cache check (if capacity > 0)
         if has_l1_cache && let Some(bytes) = self.recent_messages.remove(key).await {
             if let Ok(msg) = waproto::codec::message_decode(bytes.as_slice()) {
-                // Cache hit — consume the DB row in the background to avoid orphans.
+                // Cache hit - consume the DB row in the background to avoid orphans.
                 let backend = self.persistence_manager.backend_lease();
                 let mid = key.id.clone();
                 self.runtime
                     .spawn(Box::pin(async move {
                         if let Err(e) = backend.take_sent_message(&chat_str, &mid).await {
-                            log::warn!("Failed to clean up sent message {chat_str}:{mid}: {e}");
+                            log::warn!(
+                                "Failed to clean up sent message {}:{mid}: {e}",
+                                wacore_binary::jid::ObservedJid::from(&chat_str)
+                            );
                         }
                     }))
                     .detach();
@@ -804,7 +815,7 @@ mod tests {
     // A retry receipt for a group we're in can name our own device alongside the
     // broken member. WA Web marks fresh SKDM only for other members
     // (`!isMeDevice`), so the cold mark must flip the member and never our own
-    // device — otherwise an inbound retry could tear down our own group session.
+    // device - otherwise an inbound retry could tear down our own group session.
     #[tokio::test]
     async fn cold_mark_excludes_own_devices() {
         let client = create_test_client().await;
@@ -854,7 +865,7 @@ mod tests {
     // The WARM mark also excludes own devices (mirrors WA Web's `!isMeDevice` guard,
     // applied to markHasSenderKey too). Our own companions must never be memoized, or
     // the forget path (which also excludes own) could never un-mark one whose single
-    // SKDM encryption failed — a permanent orphan. The external member IS marked warm.
+    // SKDM encryption failed - a permanent orphan. The external member IS marked warm.
     #[tokio::test]
     async fn warm_mark_excludes_own_devices() {
         let client = create_test_client().await;

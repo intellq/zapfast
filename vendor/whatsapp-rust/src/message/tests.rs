@@ -443,7 +443,7 @@ async fn test_process_session_enc_batch_handles_session_not_found_gracefully() {
 
 /// Two undecryptable payloads sharing one `(chat, id)` must accumulate
 /// `undecryptable` across the batch (monotonic OR) and dispatch exactly one
-/// `UndecryptableMessage` event — the single-flight dedup that the accumulator
+/// `UndecryptableMessage` event - the single-flight dedup that the accumulator
 /// exists to protect, exercised through the batch path with multiple payloads.
 #[tokio::test]
 async fn batch_accumulates_undecryptable_and_dispatches_once() {
@@ -517,7 +517,7 @@ async fn batch_accumulates_undecryptable_and_dispatches_once() {
 }
 
 /// P1: An empty session record (exists but no current/previous state) should be
-/// treated the same as SessionNotFound — the retry receipt gets error code 1 (NoSession)
+/// treated the same as SessionNotFound - the retry receipt gets error code 1 (NoSession)
 /// and includes keys early, instead of producing an unhelpful InvalidMessage error.
 #[tokio::test]
 async fn test_empty_session_record_treated_as_session_not_found() {
@@ -754,6 +754,27 @@ impl AlicePeer {
         }
     }
 
+    fn adv_certificate(&self) -> Vec<u8> {
+        use buffa::Message;
+        let device = KeyPair::new(
+            *self.identity.kp.identity_key().public_key(),
+            self.identity.kp.private_key().clone(),
+        );
+        wacore::adv::test_util::signed_identity(
+            crate::test_utils::adv_test_account(),
+            &device,
+            b"\x18\x01",
+            &[6, 0],
+            Some(if self.jid.is_hosted() {
+                &[6, 6]
+            } else {
+                &[6, 1]
+            }),
+            true,
+        )
+        .encode_to_vec()
+    }
+
     async fn install_bob_session(&mut self, bob_addr: &ProtocolAddress, bundle: &PreKeyBundle) {
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         process_prekey_bundle(
@@ -835,7 +856,7 @@ impl AlicePeer {
     }
 }
 
-/// Ensure the test `Client` has an identity (`pn`/`lid`) provisioned —
+/// Ensure the test `Client` has an identity (`pn`/`lid`) provisioned -
 /// `create_test_client_with_name` returns an unpaired client by default
 /// so `device_snapshot.lid` / `.pn` are both `None`.
 async fn ensure_bob_paired(client: &Arc<Client>) {
@@ -858,7 +879,7 @@ async fn ensure_bob_paired(client: &Arc<Client>) {
 /// Read Bob's currently provisioned identity / signed prekey from the test
 /// client and build a `PreKeyBundle` that Alice can use to initialize
 /// her side of the session. Mirrors how the real `RetryReceiptJob` ships
-/// keys back to the sender — assembled through the same
+/// keys back to the sender - assembled through the same
 /// `SignalProtocolStoreAdapter` traits production uses.
 async fn bobs_prekey_bundle(client: &Arc<Client>) -> (PreKeyBundle, Jid) {
     bobs_prekey_bundle_with_spk_id(client, 1).await
@@ -959,6 +980,165 @@ async fn submit_and_check_session(
         outcome.undecryptable,
         still,
     )
+}
+
+#[tokio::test]
+async fn identity_replacement_logs_keep_private_addresses_and_useful_context() {
+    use crate::test_utils::log_capture;
+    if log_capture::delegated_to_child(
+        "message::tests::identity_replacement_logs_keep_private_addresses_and_useful_context",
+    ) {
+        return;
+    }
+    let client = crate::test_utils::create_test_client_with_name("identity_log_privacy").await;
+    let (bundle, bob_jid) = bobs_prekey_bundle(&client).await;
+    let bob_address = bob_jid.to_protocol_address();
+    let mut original = AlicePeer::new("19990000041@s.whatsapp.net").await;
+    original.install_bob_session(&bob_address, &bundle).await;
+    let first = original
+        .encrypt_text(&bob_address, "synthetic-initial-content")
+        .await;
+    assert!(
+        submit_and_check_session(&client, &original.jid, &first)
+            .await
+            .0
+    );
+    client
+        .flush_signal_cache()
+        .await
+        .expect("persist initial identity");
+
+    let (bundle, _) = bobs_prekey_bundle(&client).await;
+    let mut replacement = AlicePeer::new("19990000041@s.whatsapp.net").await;
+    replacement.install_bob_session(&bob_address, &bundle).await;
+    let encrypted = replacement
+        .encrypt_text(&bob_address, "synthetic-replacement-content")
+        .await;
+    let capture = log_capture::session();
+    assert!(
+        submit_and_check_session(&client, &replacement.jid, &encrypted)
+            .await
+            .0,
+        "real pre-key decryption must accept the new identity, like WhatsApp Web"
+    );
+    // The SDK's trust adapter always returns true. Exercise the actual
+    // ReplacedExisting reaction, not a synthetic strict-trust branch.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if capture
+                .records_for("whatsapp_rust::handlers::notification::device")
+                .iter()
+                .any(|(_, text)| text.contains("Local identity change detected"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("real identity-change reaction must run");
+    let mut records = capture.records_for("whatsapp_rust::message::receive");
+    records.extend(capture.records_for("whatsapp_rust::handlers::notification::device"));
+    assert!(
+        records
+            .iter()
+            .any(|(_, text)| text.contains("Local identity change detected"))
+    );
+    for (_, text) in records {
+        if !cfg!(feature = "tracing-pii") {
+            assert!(!text.contains("19990000041"), "raw peer address in {text}");
+        }
+        assert!(!text.contains("synthetic-replacement-content"));
+    }
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+}
+
+#[tokio::test]
+async fn group_decrypt_logs_keep_private_addresses_and_useful_context() {
+    use crate::test_utils::log_capture;
+    if log_capture::delegated_to_child(
+        "message::tests::group_decrypt_logs_keep_private_addresses_and_useful_context",
+    ) {
+        return;
+    }
+    let (client, _) = capturing_client("group_log_privacy").await;
+    let mut alice = AlicePeer::new("19990000043@s.whatsapp.net").await;
+    let group: Jid = "19990000042-1700000000@g.us".parse().expect("legacy group");
+    let skdm = alice.create_group_skdm(&group).await;
+    let distribution = wacore::libsignal::protocol::SenderKeyDistributionMessage::try_from(
+        skdm.axolotl_sender_key_distribution_message
+            .as_deref()
+            .expect("distribution bytes"),
+    )
+    .expect("real distribution");
+    let name = make_sender_key_name(&group, &alice.jid.to_protocol_address());
+    let mut adapter = client.signal_adapter();
+    wacore::libsignal::protocol::process_sender_key_distribution_message(
+        &name,
+        &distribution,
+        &mut adapter.sender_key_store,
+    )
+    .await
+    .expect("install sender key");
+    let capture = log_capture::session();
+    for (i, mode) in [DecryptFailMode::Show, DecryptFailMode::Hide]
+        .into_iter()
+        .enumerate()
+    {
+        let mut ciphertext = alice
+            .encrypt_group_message(&group, b"synthetic-group-content")
+            .await;
+        *ciphertext.last_mut().expect("signature byte") ^= 1;
+        let info = group_message_info(
+            &format!("synthetic-group-id-{i}"),
+            &group,
+            &alice.jid,
+            false,
+        );
+        client
+            .clone()
+            .process_classified_message(
+                ClassifiedMessage {
+                    info,
+                    sender_encryption_jid: alice.jid.clone(),
+                    session_payloads: vec![],
+                    group_payloads: vec![skmsg_payload_from_bytes(ciphertext)],
+                    bot_payloads: vec![],
+                    device_identity: None,
+                    max_sender_retry_count: 0,
+                    decrypt_fail_mode: mode,
+                    ack_recipient: None,
+                },
+                client.connection_generation.load(Ordering::Acquire),
+            )
+            .await;
+    }
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    let records = capture.records_for("whatsapp_rust::message::receive");
+    for level in [log::Level::Warn, log::Level::Debug] {
+        assert!(
+            records
+                .iter()
+                .any(|(actual, text)| *actual == level
+                    && text.contains("Group batch decrypt failed")),
+            "missing decrypt failure at {level}"
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .any(|(_, text)| text.contains("invalid signature"))
+    );
+    for (_, text) in records {
+        if !cfg!(feature = "tracing-pii") {
+            for marker in ["19990000042", "19990000043"] {
+                assert!(!text.contains(marker), "raw address in {text}");
+            }
+        }
+        for marker in ["synthetic-group-content", "synthetic-group-id-"] {
+            assert!(!text.contains(marker), "payload or opaque id in {text}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1122,7 +1302,7 @@ async fn migration_plaintext_failure_nacks_without_signal_retry() {
 
 /// Smoking-gun regression: a `BadMac` on the inbound path must NOT delete
 /// the session. Pre-fix, `src/message.rs:1100` called
-/// `signal_cache.delete_session(...)` here — this test would fail with
+/// `signal_cache.delete_session(...)` here - this test would fail with
 /// `still=false`. WA Web's `RetryReceiptJob` keeps the session untouched
 /// (see `docs/captured-js/WAWeb/Send/RetryReceiptJob.js`).
 #[tokio::test]
@@ -1182,7 +1362,7 @@ async fn test_badmac_preserves_session() {
 
     // Second message: tamper the trailing MAC byte of a real SignalMessage.
     // The format is `[version][protobuf body][8-byte MAC]`, so the last byte
-    // is squarely inside the MAC region — parse succeeds, MAC verification
+    // is squarely inside the MAC region - parse succeeds, MAC verification
     // fails -> libsignal returns BadMac.
     let msg2 = alice.encrypt_text(&bob_addr, "world").await;
     let mut bytes = match &msg2 {
@@ -1271,19 +1451,19 @@ async fn await_retry_receipt(
 
 // NOTE: the `InvalidMessage` arm of the `matches!()` block in
 // `process_session_enc_batch` is exercised by `test_badmac_preserves_session`
-// too — libsignal returns `BadMac` whenever *any* candidate state derives a
+// too - libsignal returns `BadMac` whenever *any* candidate state derives a
 // message key (which is what a random-ratchet `SignalMessage::new(...)`
 // ends up doing as well), so a separate "InvalidMessage" regression test
 // would be indistinguishable from the BadMac one. Reaching the
 // `InvalidMessage` constructor specifically would require crafting a
 // SignalMessage that *parses* but where no state derives any message
-// key — empirically impractical without major libsignal-side scaffolding.
+// key - empirically impractical without major libsignal-side scaffolding.
 
 /// Integration test: reproduces the production loop observed in
 /// `k8awqjsgww2lnkt89urp3de1-191402150615-...`. After a BadMac the bot
 /// used to delete the session; when the sender then sent a fresh pkmsg
 /// (post-retry-receipt), `process_prekey_bundle` ran on an empty record
-/// and `previous_sessions[0]` stayed empty — any in-flight messages on
+/// and `previous_sessions[0]` stayed empty - any in-flight messages on
 /// the OLD ratchet failed permanently. With the fix the old session
 /// survives the BadMac, the pkmsg's `promote_state` archives it, and
 /// the archived state lives in `previous_sessions[0]` exactly as WA Web
@@ -1293,7 +1473,7 @@ async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
     let client = crate::test_utils::create_test_client_with_name("prod_archive").await;
     let mut alice = AlicePeer::new("3333333333333@s.whatsapp.net").await;
 
-    // X3DH round 1 — Alice initiates with Bob's bundle, sends pkmsg.
+    // X3DH round 1 - Alice initiates with Bob's bundle, sends pkmsg.
     let (bundle_v1, _) = bobs_prekey_bundle(&client).await;
     let bob_addr = {
         let snapshot = client.persistence_manager.get_device_snapshot();
@@ -1384,7 +1564,7 @@ async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
         .expect("has_session");
     assert!(preserved, "BadMac must preserve session");
 
-    // X3DH round 2 — Alice rebuilds her side from a fresh Bob bundle
+    // X3DH round 2 - Alice rebuilds her side from a fresh Bob bundle
     // (simulates the bot re-issuing prekeys via a retry receipt) and
     // sends another pkmsg. Bob's `process_prekey_bundle` must archive
     // session_v1 into previous_sessions[0].
@@ -3987,7 +4167,7 @@ fn test_status_broadcast_jid_detection() {
 ///
 /// WA Web applies canDecryptNext uniformly: if pkmsg fails with a retriable error,
 /// skmsg is skipped regardless of chat type (group, status, 1:1). No exception for
-/// status broadcasts — the retry receipt for the pkmsg will cause the sender to
+/// status broadcasts - the retry receipt for the pkmsg will cause the sender to
 /// resend the entire message including SKDM.
 #[test]
 fn test_should_process_skmsg_logic_matches_wa_web() {
@@ -4640,7 +4820,7 @@ async fn test_revoked_message_still_retries() {
     );
     info.edit = EditAttribute::SenderRevoke;
 
-    // WA Web retries revoked messages the same as any other — the revoke
+    // WA Web retries revoked messages the same as any other - the revoke
     // protocol message contains the target ID needed to process the deletion
     let info = Arc::new(info);
     client.spawn_retry_receipt(&info, RetryReason::NoSession);
@@ -4914,7 +5094,7 @@ async fn test_old_behavior_drops_tasks_on_generation_swap() {
         tokio::task::yield_now().await;
     }
 
-    // Swap semaphore — triggers the bug
+    // Swap semaphore - triggers the bug
     {
         let mut guard = semaphore.lock().unwrap();
         *guard = Arc::new(async_lock::Semaphore::new(64));
@@ -4988,7 +5168,7 @@ async fn test_semaphore_generation_swap_does_not_drop_tasks() {
         let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle).await;
         assert!(
             result.is_ok(),
-            "Waiter task timed out — likely silently dropped by generation check"
+            "Waiter task timed out - likely silently dropped by generation check"
         );
         result.unwrap().unwrap();
     }
@@ -5033,7 +5213,7 @@ impl EventRecorder {
     }
 
     /// Count of `UndecryptableMessage` stub events (`is_unavailable=true`)
-    /// carrying the given `UnavailableType` — i.e. the `<unavailable>` branch
+    /// carrying the given `UnavailableType` - i.e. the `<unavailable>` branch
     /// rather than a decrypt failure.
     fn unavailable_count(&self, ty: crate::types::events::UnavailableType) -> usize {
         self.events
@@ -5210,7 +5390,7 @@ async fn test_undecryptable_dedup_is_atomic() {
     );
 }
 
-/// Server resends of the same id must not surface a duplicate event —
+/// Server resends of the same id must not surface a duplicate event -
 /// would otherwise show the user the same failure twice.
 #[tokio::test]
 async fn test_undecryptable_deduped_across_resends() {
@@ -5261,10 +5441,11 @@ fn receive_logs_for(
     session: &crate::test_utils::log_capture::Session,
     msg_id: &str,
 ) -> Vec<(log::Level, String)> {
+    let observed = wacore_binary::diagnostics::ObservedId::new(msg_id).to_string();
     session
         .records_for("whatsapp_rust::message::receive")
         .into_iter()
-        .filter(|(_, message)| message.contains(msg_id))
+        .filter(|(_, message)| message.contains(&observed))
         .collect()
 }
 
@@ -5274,7 +5455,7 @@ const DISPATCH_ANNOUNCEMENT: &str = "Dispatching UndecryptableMessage event.";
 /// that fails to decrypt, with no group content. `process_session_enc_batch`
 /// owns the dispatch here (every session failure routes through
 /// `handle_decrypt_failure`), so the no-group-content branch downstream must
-/// stay silent instead of announcing a dispatch it does not perform — the
+/// stay silent instead of announcing a dispatch it does not perform - the
 /// contradictory pair seen in production. The event still fires exactly once,
 /// which is what keeps the silencing from turning into a dropped failure.
 #[tokio::test]
@@ -5331,6 +5512,7 @@ async fn undecryptable_receive_branch_stays_silent_when_batch_dispatched() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: sender.clone(),
                 session_payloads: vec![payload],
@@ -5407,6 +5589,7 @@ async fn undecryptable_receive_branch_announces_the_dispatch_it_performs() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: group,
                 session_payloads: vec![payload],
@@ -5444,7 +5627,7 @@ async fn undecryptable_receive_branch_announces_the_dispatch_it_performs() {
     crate::test_utils::wait_for_outbound_tasks(&client).await;
 }
 
-/// Status posts must flow through PDO — excluding them drops any
+/// Status posts must flow through PDO - excluding them drops any
 /// InvalidPreKeyId status permanently (WA Web recovers them).
 #[tokio::test]
 async fn test_pdo_armed_for_status_broadcast() {
@@ -5591,7 +5774,7 @@ async fn test_pdo_rejects_just_past_14d_boundary() {
 
 /// Server-trusted companions (Android-class `DeviceProps.PlatformType`)
 /// receive `<unavailable>` as a marker alongside `<enc>`. The cipher
-/// must still be decrypted — skipping would discard content the server
+/// must still be decrypted - skipping would discard content the server
 /// specifically released for this companion. Decrypt eventually fails
 /// on the garbage payload, but via the normal decrypt-failure path,
 /// not the `ViewOnce` short-circuit.
@@ -5612,10 +5795,10 @@ async fn test_unavailable_with_enc_skips_unavailable_shortcut() {
     );
 }
 
-/// Untrusted companions (web-class `PlatformType`) get the bare stub —
+/// Untrusted companions (web-class `PlatformType`) get the bare stub -
 /// `<unavailable>` without `<enc>`. That path must still emit a
 /// `ViewOnce` `UndecryptableMessage` so consumers surface the failure.
-/// (The PDO resend is deliberately skipped for view-once — see
+/// (The PDO resend is deliberately skipped for view-once - see
 /// `view_once_stub_acks_without_pdo`.)
 #[tokio::test]
 async fn test_unavailable_without_enc_dispatches_view_once_event() {
@@ -5634,7 +5817,7 @@ async fn test_unavailable_without_enc_dispatches_view_once_event() {
 }
 
 /// View-once media is never shared with companion/linked devices, so a PDO
-/// placeholder-resend to our own phone comes back empty — and that peer
+/// placeholder-resend to our own phone comes back empty - and that peer
 /// round-trip surfaces as a spurious "Finished syncing with WhatsApp on
 /// <device>" notification on the user's phone for every view-once received.
 /// The bare view-once stub must therefore ack the stanza directly (so the
@@ -5799,7 +5982,7 @@ async fn plain_unavailable_stub_classifies_as_unknown() {
 }
 
 /// The event struct has no "recovery pending" flag, so consumers cannot
-/// wait for a PDO outcome before surfacing failure — adding a field
+/// wait for a PDO outcome before surfacing failure - adding a field
 /// here forces a conscious UX decision.
 #[test]
 fn test_undecryptable_event_has_no_pending_pdo_hint() {
@@ -7187,7 +7370,7 @@ struct SentReceipt {
     typ: Option<String>,
     recipient: Option<String>,
     participant: Option<String>,
-    /// The `class` attr — WA Web's status marker on a `<receipt>`.
+    /// The `class` attr - WA Web's status marker on a `<receipt>`.
     class_attr: Option<String>,
     /// The attr the marker used to be spelled as, captured so a regression
     /// that emits both cannot pass.
@@ -7678,11 +7861,14 @@ async fn status_broadcast_decrypt_failure_acks_to_chat() {
 /// Run a single session ciphertext through the full classify->process path.
 async fn process_session_ct(
     client: &Arc<Client>,
-    sender: &Jid,
+    sender: &AlicePeer,
     id: &str,
     ct: &wacore::libsignal::protocol::CiphertextMessage,
 ) {
     use wacore::libsignal::protocol::CiphertextMessage;
+    crate::test_utils::seed_adv_primary(client, &sender.jid).await;
+    let certificate = bytes::Bytes::from(sender.adv_certificate());
+    let sender = &sender.jid;
     let (enc_type, bytes) = match ct {
         CiphertextMessage::PreKeySignalMessage(m) => ("pkmsg", m.serialized().to_vec()),
         CiphertextMessage::SignalMessage(m) => ("msg", m.serialized().to_vec()),
@@ -7707,6 +7893,7 @@ async fn process_session_ct(
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: Some(certificate),
                 info,
                 sender_encryption_jid: sender.clone(),
                 session_payloads: vec![payload],
@@ -7811,6 +7998,7 @@ async fn process_group_classified_with_payloads(
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: sender.clone(),
                 session_payloads,
@@ -7892,6 +8080,7 @@ async fn encrypted_offline_peers_and_redelivered_duplicates_get_individual_recei
         .await;
     let (bundle, receiver) = bobs_prekey_bundle(&client).await;
     let mut phone = AlicePeer::new("777000000000081:7@lid").await;
+    crate::test_utils::seed_adv_primary(&client, &phone.jid).await;
     phone
         .install_bob_session(&receiver.to_protocol_address(), &bundle)
         .await;
@@ -7924,11 +8113,16 @@ async fn encrypted_offline_peers_and_redelivered_duplicates_get_individual_recei
                 .attr("category", "peer")
                 .attr("offline", "9")
                 .attr("t", wacore::time::now_secs().to_string())
-                .children([NodeBuilder::new("enc")
-                    .attr("type", "pkmsg")
-                    .attr("v", "2")
-                    .bytes(enc.ciphertext.to_vec())
-                    .build()])
+                .children([
+                    NodeBuilder::new("device-identity")
+                        .bytes(phone.adv_certificate())
+                        .build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", "pkmsg")
+                        .attr("v", "2")
+                        .bytes(enc.ciphertext.to_vec())
+                        .build(),
+                ])
                 .build(),
         );
         let info = client.parse_message_info(stanza.get()).await.unwrap();
@@ -8290,7 +8484,7 @@ async fn bad_session_plaintext_skips_skmsg_sibling_after_nack() {
 }
 
 /// Happy path: a group skmsg with an established sender key decrypts through
-/// process_group_enc_batch — now under the sender-key chain lock — and surfaces
+/// process_group_enc_batch - now under the sender-key chain lock - and surfaces
 /// its content. The added lock must not block the normal decrypt.
 #[tokio::test]
 async fn group_skmsg_decrypts_under_sender_key_lock() {
@@ -8490,7 +8684,7 @@ async fn public_group_decrypt_waits_for_sender_key_lock() {
 
 /// Bad path: a group skmsg whose sender key was never distributed hits
 /// NoSenderKeyState inside process_group_enc_batch (still under the lock) and
-/// takes the retry path — one undecryptable event, no user content.
+/// takes the retry path - one undecryptable event, no user content.
 #[tokio::test]
 async fn group_skmsg_without_sender_key_takes_retry_path() {
     use wacore::messages::MessageUtils;
@@ -8892,7 +9086,7 @@ async fn duplicate_message_is_acked_with_delivery_receipt() {
     // Establish the session, then mark Alice's prekey acked so her next message
     // is a plain SignalMessage. Re-submitting it is a clean duplicate.
     let establish = alice.encrypt_text(&bob_addr, "establish").await;
-    process_session_ct(&client, &alice.jid, "EST", &establish).await;
+    process_session_ct(&client, &alice, "EST", &establish).await;
     if let Some(record) = alice.sessions.0.get_mut(&bob_addr)
         && let Some(state) = record.session_state_mut()
     {
@@ -8906,8 +9100,8 @@ async fn duplicate_message_is_acked_with_delivery_receipt() {
         proto
     });
     let msg = alice.encrypt(&bob_addr, &plaintext).await;
-    process_session_ct(&client, &alice.jid, "DUP", &msg).await; // success
-    process_session_ct(&client, &alice.jid, "DUP", &msg).await; // duplicate
+    process_session_ct(&client, &alice, "DUP", &msg).await; // success
+    process_session_ct(&client, &alice, "DUP", &msg).await; // duplicate
 
     let mut count = 0;
     for _ in 0..80 {
@@ -9141,7 +9335,7 @@ async fn fan_out_encs_are_numbered_after_the_direct_ones() {
     // A fan-out stanza carries a copy per device under `<participants>`, and
     // only this device's is ours to decrypt. The client enumerates direct
     // children first and those second, so the index is a position in that
-    // concatenation and not a child index — which is exactly what a consumer
+    // concatenation and not a child index - which is exactly what a consumer
     // resolving it back to a node has to reproduce.
     let (client, _transport) = capturing_client("enc_index_fanout").await;
     let own = client.pn().expect("test client has a PN");
@@ -9197,7 +9391,7 @@ async fn fan_out_encs_are_numbered_after_the_direct_ones() {
             .map(|payload| payload.enc_index)
             .collect::<Vec<_>>(),
         [1],
-        "ours under <participants> comes next — another device's is not counted"
+        "ours under <participants> comes next - another device's is not counted"
     );
 }
 
@@ -9205,7 +9399,7 @@ async fn fan_out_encs_are_numbered_after_the_direct_ones() {
 async fn enc_index_is_the_position_in_the_stanza_not_in_its_bucket() {
     // The common group shape: a pkmsg carrying the sender key, then the skmsg
     // it unlocks. They land in different buckets, so anything that counted
-    // within a bucket would call both of them enc 0 — and a consumer
+    // within a bucket would call both of them enc 0 - and a consumer
     // correlating a forwarded payload back to its `<enc>` would attribute the
     // wrong ciphertext. An enc that yields no payload at all still consumes its
     // position, because the stanza's own numbering does not skip it.
@@ -10346,7 +10540,7 @@ async fn app_state_key_share_survives_a_closed_flush_scope() {
 }
 
 /// Security regression: the primary's `lid_migration_mapping_sync_message`
-/// must be honoured only from self — a peer could otherwise poison the
+/// must be honoured only from self - a peer could otherwise poison the
 /// LID-PN cache and flip the account to LID wire addressing.
 #[tokio::test]
 async fn lid_migration_mapping_sync_honored_only_from_self() {
@@ -10874,7 +11068,7 @@ async fn run_secret_edit_with_window(test_id: &str, parent_ts: i64, edit_offset:
 
 #[tokio::test]
 async fn secret_edit_within_window_is_applied() {
-    // Authored 10 min after the parent — inside the 20 min (1200s) window.
+    // Authored 10 min after the parent - inside the 20 min (1200s) window.
     assert!(
         run_secret_edit_with_window("secret_edit_in_window", 1_700_000_000, 600).await,
         "an in-window edit must dispatch as a legacy edit"
@@ -10883,7 +11077,7 @@ async fn secret_edit_within_window_is_applied() {
 
 #[tokio::test]
 async fn secret_edit_outside_window_is_dropped() {
-    // Authored 30 min after the parent — past the 1200s window, like WA Web's
+    // Authored 30 min after the parent - past the 1200s window, like WA Web's
     // ProcessEditProtocolMsgs, so we drop it (raw envelope surfaces instead).
     assert!(
         !run_secret_edit_with_window("secret_edit_out_window", 1_700_000_000, 1800).await,
@@ -12693,7 +12887,7 @@ async fn maybe_capture_inbound_msg_secret_persists_for_group_with_bot_mention() 
     );
 }
 
-/// Forwarded message with a secret must NOT be cached — matches WA Web's
+/// Forwarded message with a secret must NOT be cached - matches WA Web's
 /// `x.isForwarded !== true` guard. A planted forward shouldn't poison
 /// the cache.
 #[tokio::test]
@@ -13009,7 +13203,7 @@ async fn bot_reply_in_group_acks_with_bare_ack_not_receipt() {
 }
 
 /// Regression: a 1:1 bot chat (chat IS the bot) keeps the normal delivery
-/// `<receipt>` — WA Web's `v` gate is false when chat.isBot().
+/// `<receipt>` - WA Web's `v` gate is false when chat.isBot().
 #[tokio::test]
 async fn bot_dm_reply_keeps_delivery_receipt() {
     let (client, transport) = capturing_client("bot_dm_receipt").await;
@@ -13077,7 +13271,7 @@ async fn maybe_capture_inbound_msg_secret_skips_when_secret_absent() {
 }
 
 /// A stanza carrying BOTH a valid msmsg AND an unknown sibling enc must
-/// still dispatch the msmsg — the unknown-only fallback ack must not
+/// still dispatch the msmsg - the unknown-only fallback ack must not
 /// short-circuit when `bot_payloads` is non-empty.
 #[tokio::test]
 async fn mixed_msmsg_and_unknown_enc_still_decrypts_msmsg() {
@@ -14519,7 +14713,7 @@ async fn unrecognized_stanza_without_id_is_not_nacked() {
 }
 
 /// A `<status>` from a newsletter is not the status@broadcast shape, so it
-/// keeps the router path; unhandled, it must be nacked exactly once — never a
+/// keeps the router path; unhandled, it must be nacked exactly once - never a
 /// plain ack alongside the nack.
 #[tokio::test]
 async fn newsletter_status_stanza_is_nacked_once() {
@@ -14565,8 +14759,8 @@ use wacore::messages::MessageUtils;
 /// A payload this build cannot decode, but which unpads cleanly.
 ///
 /// Field 1 of `Message` is `conversation`, a string. Declaring it as a varint
-/// makes the decode fail on a wire-type mismatch — the shape a protobuf change
-/// takes — while the bytes stay perfectly good.
+/// makes the decode fail on a wire-type mismatch - the shape a protobuf change
+/// takes - while the bytes stay perfectly good.
 fn undecodable_payload() -> Vec<u8> {
     MessageUtils::pad_message_v2(vec![0x08, 0x01])
 }
@@ -14652,7 +14846,7 @@ async fn a_lease_forwards_the_payload_before_it_is_decoded() {
 #[tokio::test]
 async fn a_payload_that_fails_to_decode_is_still_forwarded() {
     // The reason this event exists. A payload the client cannot decode is
-    // logged and dropped, and the ratchet has already advanced — so the same
+    // logged and dropped, and the ratchet has already advanced - so the same
     // ciphertext will never decrypt again and those bytes are gone for good.
     use wacore::types::events::{ChannelEventHandler, Event, EventInterest, EventKind};
     let client = create_test_client_for_retry_with_id("dp-undecodable").await;
@@ -14908,7 +15102,7 @@ async fn classification_reports_every_enc_it_sets_aside() {
 }
 
 /// A stanza whose every `<enc>` is unusable is transport-acked and classified
-/// away — and must still report each one. This is the path where nothing
+/// away - and must still report each one. This is the path where nothing
 /// downstream ever sees the stanza again.
 #[tokio::test]
 async fn an_all_unusable_stanza_still_reports_each_enc() {
@@ -14970,7 +15164,7 @@ async fn an_all_unusable_stanza_still_reports_each_enc() {
 }
 
 /// An envelope that does not parse never reaches a cipher, and is reported as
-/// such — distinct from the ciphertext that parses and then fails.
+/// such - distinct from the ciphertext that parses and then fails.
 #[tokio::test]
 async fn a_session_envelope_that_does_not_parse_reports_malformed_ciphertext() {
     let client = create_test_client_for_retry_with_id("enc_fail_envelope").await;
@@ -15189,6 +15383,7 @@ async fn a_group_enc_without_a_sender_key_reports_no_sender_key() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: group,
                 session_payloads: vec![],
@@ -15238,6 +15433,7 @@ async fn a_skmsg_skipped_after_a_session_failure_reports_not_attempted() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: participant,
                 session_payloads: vec![enc_payload_at("pkmsg", UNPARSEABLE_ENVELOPE.to_vec(), 0)],
@@ -15295,6 +15491,7 @@ async fn session_encs_from_a_group_sender_report_not_attempted() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: group,
                 session_payloads: vec![enc_payload_at("msg", vec![0xFF, 0x00, 0x03], 0)],
@@ -15359,7 +15556,7 @@ async fn a_bot_enc_without_its_secret_reports_no_message_secret() {
 
 /// Fan-out: one stanza, several `<enc>`, some decrypting and some not. Each
 /// event must name the node it belongs to, and the numbering must be the one
-/// `DecryptedPayload` uses — two numberings across this pair of events would be
+/// `DecryptedPayload` uses - two numberings across this pair of events would be
 /// worse than having no failure event at all.
 #[tokio::test]
 async fn a_mixed_stanza_numbers_successes_and_failures_the_same_way() {
@@ -15578,6 +15775,7 @@ async fn a_group_envelope_that_does_not_parse_reports_malformed_ciphertext() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: group,
                 session_payloads: vec![],
@@ -15606,7 +15804,7 @@ async fn a_group_envelope_that_does_not_parse_reports_malformed_ciphertext() {
 }
 
 /// A bot payload too short to hold its GCM tag is rejected on shape, before any
-/// key is derived. It must not be reported as a failed authentication — that
+/// key is derived. It must not be reported as a failed authentication - that
 /// would let malformed wire data count against the peer's session health.
 #[tokio::test]
 async fn a_bot_envelope_too_short_for_its_tag_is_not_reported_as_bad_mac() {
@@ -15715,7 +15913,7 @@ async fn a_rotated_out_signed_prekey_reports_unknown_prekey() {
 ///
 /// The bail happens after classification, so its failures are already out. If
 /// the queued payloads stayed silent, a mixed stanza would report the malformed
-/// index and nothing for the decryptable siblings — the one shape the event
+/// index and nothing for the decryptable siblings - the one shape the event
 /// promises not to produce. The stanza is unacked and comes back; the event
 /// repeats with it.
 #[tokio::test]
@@ -15734,6 +15932,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info,
                 sender_encryption_jid: sender.clone(),
                 session_payloads: vec![enc_payload_at("msg", vec![1u8; 40], 1)],
@@ -15774,7 +15973,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
 ///
 /// `should_process_skmsg_after_session` already lets a batch through when its
 /// session `<enc>` were duplicates and nothing else, so the only way a duplicate
-/// reaches the skip branch is beside an `<enc>` that really failed — and that
+/// reaches the skip branch is beside an `<enc>` that really failed - and that
 /// failure skipped this `skmsg` on the first delivery too. There is no earlier
 /// success for the redelivery to stand in for, so the skipped index is reported
 /// and the duplicate itself still is not.
@@ -15835,6 +16034,7 @@ async fn a_skmsg_skipped_beside_a_duplicate_is_still_reported() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info: redelivered,
                 sender_encryption_jid: alice.jid.clone(),
                 session_payloads: vec![
@@ -15905,7 +16105,7 @@ fn a_backend_error_is_storage_not_a_signal_failure() {
         signal_error_reason(&SignalProtocolError::InvalidSenderKeySession),
         EncDecryptFailureReason::StorageFailure,
         "a sender-key record that loaded without usable state is our row, not the \
-         peer's ciphertext — libsignal only raises this while reading it",
+         peer's ciphertext - libsignal only raises this while reading it",
     );
     assert_eq!(
         signal_error_reason(&SignalProtocolError::InvalidSessionStructure(
@@ -15919,7 +16119,7 @@ fn a_backend_error_is_storage_not_a_signal_failure() {
             "receiver chain is closed"
         )),
         EncDecryptFailureReason::SignalError,
-        "but a chain we closed is a fact about the message — libsignal's \
+        "but a chain we closed is a fact about the message - libsignal's \
          `is_stored_session_corruption` draws that line and this must honour it",
     );
     assert_eq!(
@@ -15931,8 +16131,8 @@ fn a_backend_error_is_storage_not_a_signal_failure() {
 
 /// A row we stored that no longer converts back into a record must not be
 /// reported as a malformed ciphertext. The conversion raises
-/// `InvalidProtobufEncoding` — the same variant a peer's malformed envelope
-/// raises — so the store boundary is the only place that still knows the bytes
+/// `InvalidProtobufEncoding` - the same variant a peer's malformed envelope
+/// raises - so the store boundary is the only place that still knows the bytes
 /// were ours.
 #[tokio::test]
 async fn a_corrupt_stored_prekey_is_not_blamed_on_the_peer() {
@@ -16090,7 +16290,7 @@ fn a_stored_bot_secret_that_will_not_derive_is_storage_not_a_missing_secret() {
 }
 
 /// `KeyAgreementFailed` is libsignal saying our active crypto provider failed,
-/// not a verdict on the sender's bytes — which were never judged. Counting it
+/// not a verdict on the sender's bytes - which were never judged. Counting it
 /// against the peer is the same mistake as counting a failed disk read.
 #[test]
 fn a_local_key_agreement_failure_is_not_the_peers() {
@@ -16167,7 +16367,7 @@ async fn undecryptable_events_are_per_sender_not_per_id() {
 /// namespace mid-flight is seen as a second message.
 ///
 /// Documented rather than fixed. Every attempt to make the key follow the
-/// mapping introduced a way for it to move — the chat migrates too in a 1:1,
+/// mapping introduced a way for it to move - the chat migrates too in a 1:1,
 /// hosted namespaces fall outside the swap, two keys cannot be claimed
 /// atomically, and each entry costs two slots of a bounded cache. A duplicate
 /// placeholder is visible and recoverable; swallowing another sender's message
@@ -16270,7 +16470,7 @@ mod pdo_alias_tests {
 
     /// The gate keeps one claim per message identity for the whole TTL, and the
     /// cache holds them inline in a single table, so the claim's size is what
-    /// the client's resident memory — and every doubling of that table — scales
+    /// the client's resident memory - and every doubling of that table - scales
     /// with. The `client_receive` memory rows read that growth allocation
     /// directly, which is why this is pinned rather than left to drift. The
     /// slot it rides in is pinned beside the cache, in
@@ -16497,7 +16697,7 @@ mod pdo_alias_tests {
     /// keeps a claim in for the whole TTL, plus everything the claims retain
     /// beside it. This is the quantity the `client_receive` memory rows read,
     /// and the bound is the 128-byte slot of the identity-only gate this grew
-    /// out of — payload-aware dedup must not cost more resident memory than
+    /// out of - payload-aware dedup must not cost more resident memory than
     /// the marker it replaced. Measured: 256 B/identity here, against 436 B
     /// when the identity was spelled out in the key.
     #[tokio::test]
@@ -16614,6 +16814,69 @@ mod pdo_alias_tests {
         let (handler, events) = ChannelEventHandler::new();
         client.core.event_bus.subscribe_handler(handler).detach();
         (client, events)
+    }
+
+    #[tokio::test]
+    async fn complete_publication_releases_owner_across_lookup_paths() {
+        for (admit_pdo, complete_pdo) in [(false, false), (true, false), (false, true)] {
+            let (client, _) = client().await;
+            let ordinary = info(Shape::Incoming);
+            let mut recovery = ordinary.clone();
+            let source = &mut Arc::make_mut(&mut recovery).source;
+            source.chat = PN.parse().unwrap();
+            source.sender = source.chat.clone();
+            source.sender_alt = None;
+            let admitted = if admit_pdo { &recovery } else { &ordinary };
+            let completed = if complete_pdo { &recovery } else { &ordinary };
+            let fingerprint = [0x46; 16];
+            let mut publication = PublicationGuard::default();
+            assert!(!client.admit_message_dispatch(
+                admitted,
+                admit_pdo,
+                Some(fingerprint),
+                true,
+                &mut publication,
+            ));
+            let owner = Arc::downgrade(&publication.owner());
+            let admitted_key = Client::dispatch_key(admitted);
+            let completed_key = Client::dispatch_key(completed);
+            assert_eq!(admitted_key == completed_key, !admit_pdo && !complete_pdo);
+            client.dispatched_messages.with_metadata(|cache| {
+                if admitted_key != completed_key {
+                    assert!(cache.get_mut(&completed_key).is_none());
+                }
+                let claim = cache.get_mut(&admitted_key).unwrap();
+                if complete_pdo {
+                    assert_eq!(claim.alias, Some(completed_key));
+                } else if admit_pdo {
+                    assert_eq!(
+                        completed.source.sender_alt.as_ref(),
+                        Some(&admitted.source.chat)
+                    );
+                }
+            });
+            assert!(owner.upgrade().is_some());
+            client.complete_dispatch_publication(publication, [completed], complete_pdo);
+            assert!(owner.upgrade().is_none());
+            client.dispatched_messages.with_metadata(|cache| {
+                let claim = cache.get_mut(&admitted_key).unwrap();
+                assert_eq!(claim.payloads.len(), 1);
+                assert!(matches!(
+                    claim.payloads[0].publication,
+                    CachedPublication::Complete
+                ));
+                assert!(claim.payloads[0].hook_committed);
+            });
+            let mut replay = PublicationGuard::default();
+            assert!(client.admit_message_dispatch(
+                admitted,
+                true,
+                Some(fingerprint),
+                true,
+                &mut replay,
+            ));
+            assert!(replay.owner.is_none());
+        }
     }
 
     #[tokio::test]
@@ -17390,7 +17653,7 @@ impl PdoRetryFixture {
         let establish = device
             .encrypt_text(&receiver.to_protocol_address(), "establish device")
             .await;
-        process_session_ct(&client, &device.jid, "SYNTHETIC_DEVICE_SETUP", &establish).await;
+        process_session_ct(&client, &device, "SYNTHETIC_DEVICE_SETUP", &establish).await;
         device
             .sessions
             .0
@@ -17492,7 +17755,7 @@ impl PdoRetryFixture {
         let establish = phone
             .encrypt_text(&receiver.to_protocol_address(), "establish phone")
             .await;
-        process_session_ct(&client, &phone.jid, "SYNTHETIC_PHONE_SETUP", &establish).await;
+        process_session_ct(&client, &phone, "SYNTHETIC_PHONE_SETUP", &establish).await;
         phone
             .sessions
             .0
@@ -17638,13 +17901,7 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
             let establish = phone
                 .encrypt_text(&receiver.to_protocol_address(), "phone setup")
                 .await;
-            process_session_ct(
-                &client,
-                &phone.jid,
-                "COUNTERFACTUAL_PHONE_SETUP",
-                &establish,
-            )
-            .await;
+            process_session_ct(&client, &phone, "COUNTERFACTUAL_PHONE_SETUP", &establish).await;
             phone
                 .sessions
                 .0
@@ -17667,6 +17924,7 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
             }
             let group: Jid = "120363000000000073@g.us".parse().unwrap();
             let mut sender = AlicePeer::new("777000000000003:2@lid").await;
+            crate::test_utils::seed_adv_primary(&client, &sender.jid).await;
             let (bundle, _) = bobs_prekey_bundle(&client).await;
             sender
                 .install_bob_session(&receiver.to_protocol_address(), &bundle)
@@ -17794,6 +18052,9 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
                 let payload = enc_payload_from_ciphertext(&ct);
                 assert_eq!(payload.enc_type, EncType::PreKeyMessage);
                 let mut children = vec![
+                    NodeBuilder::new("device-identity")
+                        .bytes(sender.adv_certificate())
+                        .build(),
                     NodeBuilder::new("enc")
                         .attr("type", payload.enc_type.as_wire_str())
                         .attr("v", "2")
@@ -18756,6 +19017,8 @@ async fn pdo_retry_publication_holds_new_skdm_receipt(teardown: bool) {
     );
 
     let mut peer = AlicePeer::new("777000000000003:2@lid").await;
+    let certificate = peer.adv_certificate();
+    crate::test_utils::seed_adv_primary(&fixture.client, &peer.jid).await;
     let group: Jid = "120363000000000071@g.us".parse().unwrap();
     let (bundle, receiver) = bobs_prekey_bundle(&fixture.client).await;
     peer.install_bob_session(&receiver.to_protocol_address(), &bundle)
@@ -18784,11 +19047,16 @@ async fn pdo_retry_publication_holds_new_skdm_receipt(teardown: bool) {
                 .attr("offline", "1")
                 .attr("type", "text")
                 .attr("t", wacore::time::now_secs().to_string())
-                .children([NodeBuilder::new("enc")
-                    .attr("type", enc.enc_type.as_wire_str())
-                    .attr("v", "2")
-                    .bytes(enc.ciphertext.to_vec())
-                    .build()])
+                .children([
+                    NodeBuilder::new("enc")
+                        .attr("type", enc.enc_type.as_wire_str())
+                        .attr("v", "2")
+                        .bytes(enc.ciphertext.to_vec())
+                        .build(),
+                    NodeBuilder::new("device-identity")
+                        .bytes(certificate)
+                        .build(),
+                ])
                 .build(),
         ))
         .await;
@@ -19471,6 +19739,7 @@ async fn suppressed_resend_still_installs_the_sender_key_it_carries() {
     let (bundle, bob_jid) = bobs_prekey_bundle(&client).await;
     let bob_addr = bob_jid.to_protocol_address();
     let mut rotated = AlicePeer::new(sender_jid).await;
+    crate::test_utils::seed_adv_primary(&client, &rotated.jid).await;
     rotated.install_bob_session(&bob_addr, &bundle).await;
     let skdm = rotated.create_group_skdm(&group).await;
     let session_ct = rotated
@@ -19500,6 +19769,9 @@ async fn suppressed_resend_still_installs_the_sender_key_it_carries() {
                 crate::types::message::AddressingMode::Lid.as_str(),
             )
             .children(vec![
+                NodeBuilder::new("device-identity")
+                    .bytes(rotated.adv_certificate())
+                    .build(),
                 NodeBuilder::new("enc")
                     .attr("type", "pkmsg")
                     .attr("v", "2")
@@ -20556,6 +20828,7 @@ async fn raw_pending_real_stanza_failure_cannot_ack_successful_predecessor() {
         .clone()
         .process_classified_message(
             ClassifiedMessage {
+                device_identity: None,
                 info: info.clone(),
                 sender_encryption_jid: alice.jid.clone(),
                 session_payloads: vec![

@@ -70,7 +70,7 @@ fn lid_pn_write_policy(source: LearningSource, lid_unseen: bool, exact: bool) ->
         | LearningSource::BlocklistInactive => (!exact, false),
         // Observational bulk sources (WA Web `default`, i.e. `learningSource:
         // "other"`): only seed genuinely new LIDs; on a conflict with an
-        // already-known LID, don't clobber — request a live re-resolve. WA Web
+        // already-known LID, don't clobber - request a live re-resolve. WA Web
         // tags history sync, group/participant seeds, device- and
         // contact-notifications, status/voip, etc. all as "other".
         LearningSource::Other | LearningSource::Pairing | LearningSource::DeviceNotification => {
@@ -148,8 +148,8 @@ impl Client {
     /// prefer `learn_lid_pn_mapping_fast`.
     ///
     /// Public so embedders can feed in pairs the library never observes
-    /// itself — e.g. app-state `ContactAction` mutations, which carry
-    /// `lidJid`/`pnJid` for the user's address-book contacts — instead of
+    /// itself - e.g. app-state `ContactAction` mutations, which carry
+    /// `lidJid`/`pnJid` for the user's address-book contacts - instead of
     /// writing the backend mapping table behind the cache's back.
     ///
     /// `lid` and `phone_number` are bare user parts (no `@lid` /
@@ -400,7 +400,7 @@ impl Client {
     /// Batch cache warm-up shared by the fire-and-forget learn path and the
     /// migration-sync handler (which awaits persistence instead). Each pair
     /// runs through [`Self::record_lid_pn_in_memory`] under the source's write
-    /// policy. Dedups by phone_number (last lid wins) — otherwise the same
+    /// policy. Dedups by phone_number (last lid wins) - otherwise the same
     /// phone appearing twice in one batch requests migration for the first
     /// (lid_A) but not the second (lid_B), so signal migration
     /// runs for lid_A while the persisted mapping ends up pointing at lid_B.
@@ -460,7 +460,7 @@ impl Client {
     }
 
     /// Record one pair in the in-memory cache under [`lid_pn_write_policy`].
-    /// Does not persist — the caller drives persistence/migration from the
+    /// Does not persist - the caller drives persistence/migration from the
     /// returned [`RecordOutcome`].
     async fn record_lid_pn_in_memory(
         &self,
@@ -655,7 +655,7 @@ impl Client {
 
     /// Registry + Signal-session migrations for a persisted batch. Split from
     /// the persist so callers on the message pipeline can await durability but
-    /// defer this part — each new mapping walks up to MIGRATION_DEVICE_RANGE
+    /// defer this part - each new mapping walks up to MIGRATION_DEVICE_RANGE
     /// per-address locks, which must not stall the global processing permit.
     async fn migrate_lid_pn_batch(
         &self,
@@ -678,7 +678,7 @@ impl Client {
     ///
     /// `resolve_tc_token_key` answers with the LID as soon as a mapping exists,
     /// so a token filed while the peer was still PN-only becomes unreachable
-    /// the moment that mapping lands — the send path then behaves as if the
+    /// the moment that mapping lands - the send path then behaves as if the
     /// token had never arrived. The registry and Signal sessions were already
     /// migrated here; the token was the one piece keyed the same way that was
     /// left behind.
@@ -741,7 +741,7 @@ impl Client {
             if let Some(lid_user) = self.lid_pn_cache.get_current_lid(&jid.user).await {
                 resolved.push(Jid::lid_device(lid_user, jid.device));
             } else {
-                // No cached mapping — use original JID. Mapping will be learned
+                // No cached mapping - use original JID. Mapping will be learned
                 // organically from incoming messages or usync responses.
                 resolved.push(jid.clone());
             }
@@ -810,12 +810,12 @@ impl Client {
     /// addresses the whole DM stanza from the chat wid, which is LID only once
     /// the account is 1:1-LID-migrated (WAWebMessageDestinationChat); an
     /// unmigrated account keeps 1:1 chats on PN even with a known mapping.
-    /// Signal session addressing is NOT gated by this — WAWebSignalAddress
+    /// Signal session addressing is NOT gated by this - WAWebSignalAddress
     /// upgrades PN to LID unconditionally.
     ///
     /// Known limit: a LID input with no cached PN mapping stays LID even on
     /// an unmigrated account (and may 400). There is no reverse LID-to-PN
-    /// resolution to fall back on — WA Web has none either; its unmigrated
+    /// resolution to fall back on - WA Web has none either; its unmigrated
     /// accounts simply never hold LID 1:1 chats.
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
@@ -960,7 +960,7 @@ impl Client {
     /// concurrent message_encrypt on LID can clobber the migrated session.
     ///
     /// Callers must NOT hold `session_lock_for(<lid_addr>)` for any device
-    /// in [0, 100) — `async_lock::Mutex` is not reentrant. The decrypt path
+    /// in [0, 100) - `async_lock::Mutex` is not reentrant. The decrypt path
     /// drops its address lock around the call (`try_pn_to_lid_migration_decrypt`).
     ///
     /// Returns whether anything moved into a LID slot. When `false`, decrypt
@@ -1074,7 +1074,7 @@ impl Client {
                 (lid_g, pn_g)
             };
 
-            // PN wins on conflict — mirrors whatsmeow's `MigratePNToLID`
+            // PN wins on conflict - mirrors whatsmeow's `MigratePNToLID`
             // (`ON CONFLICT DO UPDATE SET session=excluded.session`).
             match self.signal_cache.get_session(&pn_proto, backend).await {
                 Ok(Some(session)) => {
@@ -1084,14 +1084,18 @@ impl Client {
                     outcome.migrated += 1;
                     info!(
                         "Migrated session {} -> {} (PN wins on conflict)",
-                        pn_proto, lid_proto
+                        pn_jid.observe(),
+                        lid_jid.observe()
                     );
                 }
                 Ok(None) => {}
                 Err(error) => {
                     outcome.total += 1;
                     outcome.skipped += 1;
-                    warn!("Skipping session migration for {}: {error:?}", pn_proto);
+                    warn!(
+                        "Skipping session migration for {}: {error:?}",
+                        pn_jid.observe()
+                    );
                 }
             }
 
@@ -1099,7 +1103,7 @@ impl Client {
             // physical device the identity_key is stable across PN/LID, so
             // either policy yields the same bytes in the steady state. The
             // asymmetry only matters if the peer re-paired between our PN
-            // and LID identity captures — in that case the fresher LID
+            // and LID identity captures - in that case the fresher LID
             // identity is on the namespace we're migrating *to*, and PN's
             // stale value should not clobber it.
             //
@@ -1115,7 +1119,11 @@ impl Client {
                                 .await;
                             self.signal_cache.delete_identity(&pn_proto).await;
                             outcome.migrated_identities += 1;
-                            info!("Migrated identity {} -> {}", pn_proto, lid_proto);
+                            info!(
+                                "Migrated identity {} -> {}",
+                                pn_jid.observe(),
+                                lid_jid.observe()
+                            );
                         }
                         Ok(Some(_)) => {
                             // LID-wins: existing LID identity preserved; drop the PN copy.
@@ -1127,7 +1135,8 @@ impl Client {
                             warn!(
                                 "Skipping identity migration {} -> {}: \
                              failed to read LID identity: {e:?}",
-                                pn_proto, lid_proto
+                                pn_jid.observe(),
+                                lid_jid.observe()
                             );
                         }
                     }
@@ -1135,7 +1144,10 @@ impl Client {
                 Ok(None) => {}
                 Err(error) => {
                     outcome.skipped_identities += 1;
-                    warn!("Skipping identity migration for {}: {error:?}", pn_proto);
+                    warn!(
+                        "Skipping identity migration for {}: {error:?}",
+                        pn_jid.observe()
+                    );
                 }
             }
         }
@@ -1147,7 +1159,7 @@ impl Client {
     /// the backend on cache miss so mappings survive cache eviction and any
     /// backend implementation gets the fallback without warm-up.
     ///
-    /// Backend errors are propagated — callers can distinguish "no mapping"
+    /// Backend errors are propagated - callers can distinguish "no mapping"
     /// (`Ok(None)`) from "lookup failed" (`Err(_)`).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.get_lid_pn_entry", level = "trace", skip_all, fields(peer = %jid.observe()), err(Debug)))]
     pub async fn get_lid_pn_entry(&self, jid: &Jid) -> Result<Option<LidPnEntry>> {
@@ -1602,7 +1614,7 @@ mod tests {
     #[test]
     fn all_sources_is_exhaustive() {
         fn arm_count(s: LearningSource) -> usize {
-            // Wildcard-free on purpose — a new variant breaks compilation here.
+            // Wildcard-free on purpose - a new variant breaks compilation here.
             match s {
                 LearningSource::Usync
                 | LearningSource::PeerPnMessage
@@ -2415,7 +2427,7 @@ mod tests {
     }
 
     /// `learn_lid_pn_mapping_fast` must leave the in-memory cache populated
-    /// by the time it returns — `resolve_encryption_jid` runs immediately
+    /// by the time it returns - `resolve_encryption_jid` runs immediately
     /// after on the decrypt hot path and needs to find the LID.
     #[tokio::test]
     async fn test_learn_lid_pn_mapping_fast_populates_cache_synchronously() {
@@ -2707,7 +2719,7 @@ mod tests {
     /// Both PN and LID slots hold a session for the same peer; the
     /// PN one is the working Double Ratchet state, the LID one was
     /// built freshly by `process_prekey_bundle` and has no link to
-    /// the peer's outbound chain. Migration must keep the PN blob —
+    /// the peer's outbound chain. Migration must keep the PN blob -
     /// silently dropping it leaves the linked device pinned to the
     /// fresh stub forever. Reg-id tags identify which side won.
     #[tokio::test]
@@ -2727,8 +2739,8 @@ mod tests {
         let pn_addr = Jid::pn_device(pn.to_string(), 0).to_protocol_address();
         let lid_addr = Jid::lid_device(lid.to_string(), 0).to_protocol_address();
 
-        // The working session — what Bob's outbound chain is actually
-        // ratcheted against — lives in the PN slot. Tag it with a
+        // The working session - what Bob's outbound chain is actually
+        // ratcheted against - lives in the PN slot. Tag it with a
         // distinctive registration id so post-migration we can prove
         // the surviving session is the SAME blob.
         const WORKING_REGID: u32 = 0xDEAD_BEEF;
@@ -2762,7 +2774,7 @@ mod tests {
             .migrate_signal_sessions_on_lid_discovery(pn, lid)
             .await;
 
-        // PN must be drained — future loads route to LID once the
+        // PN must be drained - future loads route to LID once the
         // mapping is known.
         assert!(
             backend
@@ -2786,7 +2798,7 @@ mod tests {
 
         assert_eq!(
             surviving_regid, WORKING_REGID,
-            "LID slot held the FRESH (regid={:#x}) blob — that's the prod \
+            "LID slot held the FRESH (regid={:#x}) blob - that's the prod \
              deadlock: the working PN session ({:#x}) got discarded by the \
              'both exist' branch, leaving us pinned to a session that has no \
              link to the peer's outbound chain.",
@@ -2938,7 +2950,7 @@ mod tests {
         assert!(
             blocked.is_err(),
             "migration must block while another holder owns the LID address \
-             session lock — otherwise concurrent encrypt/decrypt races"
+             session lock - otherwise concurrent encrypt/decrypt races"
         );
 
         // Release the lock; migration should now complete so the spawned task
@@ -3108,6 +3120,42 @@ mod tests {
 
         let backend = client.persistence_manager.backend();
         assert!(backend.get_tc_token(lid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn identity_migration_logs_redact_phone_numbers() {
+        use crate::test_utils::log_capture;
+        use wacore::types::jid::JidExt as _;
+        if log_capture::delegated_to_child(
+            "client::lid_pn::tests::identity_migration_logs_redact_phone_numbers",
+        ) {
+            return;
+        }
+        let capture = log_capture::session();
+        let client = create_test_client().await;
+        let pn = "19990000004";
+        let lid = "100000000000104";
+        client
+            .signal_cache
+            .put_identity(&Jid::pn_device(pn, 0).to_protocol_address(), &[7; 32])
+            .await;
+        client
+            .migrate_signal_sessions_on_lid_discovery(pn, lid)
+            .await;
+        let records = capture.records_for("whatsapp_rust::client::lid_pn");
+        assert!(
+            records
+                .iter()
+                .any(|(_, message)| message.contains("Migrated identity"))
+        );
+        for (_, message) in records {
+            if !cfg!(feature = "tracing-pii") {
+                assert!(
+                    !message.contains(pn),
+                    "phone number logged during identity migration"
+                );
+            }
+        }
     }
 
     /// Identity cleanup still needs a durable flush, but cannot make a failed

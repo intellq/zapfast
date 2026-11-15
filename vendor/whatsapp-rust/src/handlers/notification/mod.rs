@@ -128,8 +128,8 @@ async fn handle_notification_impl(client: &Arc<Client>, node: Arc<OwnedNodeRef>)
 /// union of all the arms, and a
 /// `<notification type="picture">` pays for `handle_devices_notification`'s
 /// locals. Measured on `benches/inbound_stanza`, a `<notification
-/// type="picture">` allocated 2306 bytes before — of which a single 2272-byte
-/// block was this future — and 146 bytes after. The box the arm that actually
+/// type="picture">` allocated 2306 bytes before - of which a single 2272-byte
+/// block was this future - and 146 bytes after. The box the arm that actually
 /// runs pays instead is a small block from a hot malloc bin, and only the arm
 /// that runs pays it. Synchronous arms need none of this: a plain call
 /// contributes no state to the caller's future.
@@ -326,7 +326,7 @@ mod tests {
     const OWN_PN: &str = "12025550199@s.whatsapp.net";
 
     /// `<notification type="account_sync" from=OWN_PN>` wrapping one
-    /// `<disappearing_mode>` child — the envelope both arms share, so only the
+    /// `<disappearing_mode>` child - the envelope both arms share, so only the
     /// child differs between them.
     fn account_sync_disappearing_mode(id: &str, disappearing_mode: Node) -> Node {
         NodeBuilder::new("notification")
@@ -462,7 +462,7 @@ mod tests {
     }
 
     /// The other arm. `action` present means the stanza carries no timer at
-    /// all — WA Web goes back to the server for it. Reporting a
+    /// all - WA Web goes back to the server for it. Reporting a
     /// `DisappearingModeChanged` here would be inventing a duration the
     /// notification never stated, so nothing is dispatched.
     #[tokio::test]
@@ -628,7 +628,7 @@ mod tests {
     /// Regression: the displayed-code window and the pending-link window are not
     /// the same. A `primary_hello` accepted near the end of the 180s validity
     /// leaves `companion_finish` waiting up to another minute for pair-success,
-    /// and the ADV secret that HMAC is computed over is already derived — but
+    /// and the ADV secret that HMAC is computed over is already derived - but
     /// the code itself has expired, so a validity-only guard would rotate right
     /// through it.
     #[tokio::test]
@@ -662,7 +662,7 @@ mod tests {
     }
 
     /// A code that is merely displayed does not depend on the current ADV
-    /// secret — stage 2 derives and persists a fresh one when the phone
+    /// secret - stage 2 derives and persists a fresh one when the phone
     /// answers. Deferring there would protect nothing while leaving the QR,
     /// which shares the connection, advertising registration material the
     /// server asked to retire for the code's whole validity window.
@@ -1365,7 +1365,7 @@ mod tests {
     /// Group `w:gp2` `<modify>` (number/LID migration): WA Web rotates the
     /// sender key unconditionally, so our handler must force-rotate the own
     /// group sender key (delete it) so the next send regenerates and
-    /// redistributes — and clear the stale has_key tracking for the old number.
+    /// redistributes - and clear the stale has_key tracking for the old number.
     #[tokio::test]
     async fn test_group_modify_rotates_sender_key() {
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -1507,6 +1507,23 @@ mod tests {
             events
         );
 
+        let identity = events
+            .iter()
+            .find_map(|e| match &**e {
+                Event::IdentityChange(e) => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let json = serde_json::to_value(identity).unwrap();
+        assert_eq!(
+            json["previous_identity_key"],
+            serde_json::json!(vec![7; 32])
+        );
+        assert!(
+            json.get("current_identity_key").is_none(),
+            "the server push carries no replacement key"
+        );
+
         // Device registry cache should be invalidated
         assert!(
             client
@@ -1532,7 +1549,7 @@ mod tests {
             })
             .await;
 
-        // Identity change FROM our own JID — should be ignored per WA Web's isMePrimary
+        // Identity change FROM our own JID - should be ignored per WA Web's isMePrimary
         let node = NodeBuilder::new("notification")
             .attr("type", "encrypt")
             .attr("from", "5511999999999@s.whatsapp.net")
@@ -1574,7 +1591,7 @@ mod tests {
         client.subscribe_handler(collector.clone()).detach();
 
         let sender: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
-        handle_local_identity_change(&client, sender).await;
+        handle_local_identity_change(&client, sender, None).await;
 
         let events = collector.events();
         // The event is dispatched last (after clear_device_record +
@@ -1595,6 +1612,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_identity_event_keeps_the_exact_replaced_public_keys() {
+        use wacore::libsignal::protocol::{IdentityKey, PublicKey};
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        let previous = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[11; 32]).unwrap());
+        let current = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap());
+        handle_local_identity_change(&client, Jid::pn("15551234567"), Some((previous, current)))
+            .await;
+        let events = collector.events();
+        let event = events
+            .iter()
+            .find_map(|e| match &**e {
+                Event::IdentityChange(e) => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(event.previous_identity_key, Some([11; 32]));
+        assert_eq!(event.current_identity_key, Some([22; 32]));
+        assert!(event.implicit);
+    }
+
+    #[tokio::test]
     async fn test_local_identity_change_skips_self() {
         let client = create_test_client().await;
         let collector = Arc::new(TestEventCollector::default());
@@ -1608,7 +1648,7 @@ mod tests {
             .await;
 
         let sender: Jid = "5511999999999@s.whatsapp.net".parse().unwrap();
-        handle_local_identity_change(&client, sender).await;
+        handle_local_identity_change(&client, sender, None).await;
 
         assert!(
             collector.events().is_empty(),
@@ -1623,7 +1663,7 @@ mod tests {
         client.subscribe_handler(collector.clone()).detach();
 
         let sender: Jid = "5511777777777:5@s.whatsapp.net".parse().unwrap();
-        handle_local_identity_change(&client, sender).await;
+        handle_local_identity_change(&client, sender, None).await;
 
         assert!(
             collector.events().is_empty(),
@@ -1967,7 +2007,7 @@ mod tests {
     /// future, so a single `.await` on an unboxed arm re-sizes this allocation
     /// for the union of every arm: 2272 bytes when it was measured that way,
     /// against 146 bytes for the whole notification once they are boxed.
-    /// Nothing else observes that — the
+    /// Nothing else observes that - the
     /// allocation *count* does not move, the handler's behaviour does not
     /// change, and `benches/inbound_stanza` reports it but does not run in
     /// nextest. Hence a unit test, and hence a ceiling (1 KiB) rather than an

@@ -4,6 +4,14 @@
 pub(crate) mod prefetch_bench;
 
 use super::*;
+pub(crate) use wacore::sync_engine::app_state::{
+    BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
+    CollectionRetryState, CriticalSyncPlan, MAX_SYNC_PAGES, Pagination, RecoveryCollection,
+    RecoveryRequest, ReservationSkip, ReservationWait, RetryBudget, RetryProgress, ScopeLost,
+    StandDown, SyncHolder, SyncOutcome, SyncScope, SyncSettles, Unaccounted,
+    initial_key_retry as initial_app_state_key_retry, next_key_retry,
+};
+
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
@@ -123,7 +131,6 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
 const APP_STATE_KEY_REQUEST_DEDUP: Duration = Duration::from_secs(24 * 3600);
 const APP_STATE_KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const APP_STATE_KEY_PARTIAL_RETRY: Duration = Duration::from_secs(10);
-const APP_STATE_KEY_RETRY_MAX: Duration = Duration::from_secs(60);
 /// How many times an outgoing patch is rebuilt against a newer base before the
 /// send gives up. WA Web's `serverSync` runs the same resolve-and-retry loop
 /// with `y = 5` (`WAWebSyncdServerSync`).
@@ -132,9 +139,9 @@ const APP_STATE_PATCH_SEND_ATTEMPTS: usize = 5;
 ///
 /// A holder's honest worst case is not derivable: a patch send keeps the
 /// reservation across `fetch_app_state_with_retry_inner`, which may page up to
-/// `MAX_PAGINATION_ITERATIONS` IQs, so any bound short enough to be useful can
+/// `MAX_SYNC_PAGES` IQs, so any bound short enough to be useful can
 /// expire on healthy work. What makes the bound safe is not its size but that
-/// running out is never lossy — the collection comes back `retryable` and the
+/// running out is never lossy - the collection comes back `retryable` and the
 /// retry scheduler picks it up. This value covers the common case
 /// ([`APP_STATE_PATCH_SEND_ATTEMPTS`] attempts of [`DEFAULT_IQ_TIMEOUT`], plus
 /// one) so the scheduler is the exception rather than the rule. The bound exists
@@ -142,131 +149,23 @@ const APP_STATE_PATCH_SEND_ATTEMPTS: usize = 5;
 /// reservation that never releases would stall everything queued behind it.
 const APP_STATE_RESERVATION_WAIT: Duration =
     Duration::from_secs(DEFAULT_IQ_TIMEOUT.as_secs() * (APP_STATE_PATCH_SEND_ATTEMPTS as u64 + 1));
-/// Spacing between re-syncs of a collection a run left retryable, mirroring the
-/// syncd backoff WA Web applies to exactly this case (`WASyncdConst`:
-/// `BACKOFF_MIN_TIMEOUT` 1s, `BACKOFF_BASE` 2, `BACKOFF_MAX_TIMEOUT` 1h).
-const APP_STATE_RETRY_BACKOFF_MIN: Duration = Duration::from_secs(1);
-const APP_STATE_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
-/// How many spaced attempts one connection makes before leaving the collection
-/// to the next sync trigger. WA Web keeps retrying against a persisted
-/// first-failure timestamp and only gives up after two days; without that column
-/// this is what a single connection can promise, and the doubling already puts
-/// the last wait minutes out.
-const APP_STATE_RETRY_MAX_ROUNDS: u32 = 8;
-/// How many extra rounds the loop may burn waiting for a writer to release a
-/// collection before the attempt budget is spent.
-const APP_STATE_RETRY_ROUND_SLACK: u32 = 4;
-
-/// Delay before the attempt after `attempts` failures, doubling from
-/// [`APP_STATE_RETRY_BACKOFF_MIN`] and clamped at
-/// [`APP_STATE_RETRY_BACKOFF_MAX`].
-///
-/// Indexed by failed attempts rather than by loop iterations: rounds also pass
-/// while waiting for a socket or for another writer, and those are not failures
-/// to back off from. Letting them advance the exponent would put the next real
-/// attempt an hour away once the clamp is reached.
-fn app_state_retry_backoff(attempts: u32) -> Duration {
-    APP_STATE_RETRY_BACKOFF_MIN
-        .saturating_mul(2u32.saturating_pow(attempts))
-        .min(APP_STATE_RETRY_BACKOFF_MAX)
-}
-
-/// What a sync run actually achieved.
-///
-/// `Result<()>` could not tell "the collection is current" from "the connection
-/// went away before anything was asked", so every caller re-derived the
-/// difference from lifecycle flags — each with its own approximation, each
-/// missing a case the next one caught. The 429 and 503 stream errors are the
-/// ones they all missed: those clear `is_logged_in` without setting
-/// `expected_disconnect` or retiring the generation, so a run cut short there
-/// answered `Ok(())` and every proxy read it as done. The trigger is consumed
-/// by then, and nothing asks again.
-///
-/// Skipping is not a variant of finishing, so it is not a variant of `Ok(())`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyncOutcome {
-    /// The server was asked, and answered until it had nothing more to send.
-    Completed,
-    /// Nothing was asked, or the run stopped with pages outstanding. Whatever
-    /// arrived is persisted, but the trigger has not been honoured and the work
-    /// is still owed.
-    Deferred,
-}
+use wacore::sync_engine::app_state::RETRY_MAX_ATTEMPTS as APP_STATE_RETRY_MAX_ROUNDS;
+#[cfg(test)]
+use wacore::sync_engine::app_state::{
+    RETRY_BACKOFF_MAX as APP_STATE_RETRY_BACKOFF_MAX,
+    RETRY_BACKOFF_MIN as APP_STATE_RETRY_BACKOFF_MIN, retry_backoff as app_state_retry_backoff,
+};
 
 /// Whether an attempt that ended this way leaves the collection still owed a
 /// sync.
 ///
 /// One function rather than a condition rewritten at each caller, and phrased
 /// so that only [`SyncOutcome::Completed`] discharges the request: a deferral,
-/// an error, a variant added later — all keep it. The alternative is to
+/// an error, a variant added later - all keep it. The alternative is to
 /// enumerate the ways to fail, and the ways to fail is exactly the list that
 /// kept turning out to be one short.
 fn sync_still_owed(outcome: &Result<SyncOutcome>) -> bool {
     !matches!(outcome, Ok(SyncOutcome::Completed))
-}
-
-/// The connection a piece of app-state work belongs to, and the clock it runs
-/// against.
-///
-/// Every sync path awaits round trips, and between them the socket can retire
-/// or the bootstrap's watchdog can fire. Checking that by hand at each await
-/// boundary is what this replaces: the checks drifted apart, some paths grew a
-/// check the next one forgot, and the same load answered two different
-/// questions. A scope makes the question single — [`Client::admits`] — and the
-/// answer typed, so a new boundary that forgets to ask is a boundary that
-/// cannot compile against the API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SyncScope {
-    /// The connection this work was started for.
-    generation: u64,
-    /// When the work stops being worth doing. Only the initial bootstrap sets
-    /// one, because only it runs under a watchdog that reconnects underneath.
-    deadline: Option<wacore::time::Instant>,
-}
-
-/// Why a scope no longer admits its work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScopeLost {
-    /// The connection was replaced. Anything this work would publish or persist
-    /// belongs to a socket that is gone.
-    Retired,
-    /// The deadline passed. The watchdog either has reconnected or is about to,
-    /// so finishing would race it.
-    Expired,
-}
-
-impl SyncScope {
-    /// The generation this scope is pinned to. Used by logs and by tests that
-    /// need to retire a connection out from under a scope.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn generation(self) -> u64 {
-        self.generation
-    }
-
-    /// How long the work has left, or `None` when it is not on a clock.
-    pub(crate) fn remaining_with(
-        self,
-        now: impl FnOnce() -> wacore::time::Instant,
-    ) -> Option<Duration> {
-        self.deadline.map(|d| d.saturating_duration_since(now()))
-    }
-
-    /// Whether this scope is bound to a deadline at all, which is what
-    /// distinguishes the bootstrap from every background trigger.
-    pub(crate) fn is_bootstrap(self) -> bool {
-        self.deadline.is_some()
-    }
-
-    /// Move to the live connection, for work that must outlive a reconnect.
-    ///
-    /// Returns whether it moved. The caller decides what that costs: an outcome
-    /// computed for the old socket must not be published, and a retry that
-    /// rebinds can no longer settle the bootstrap it was scheduled by.
-    pub(crate) fn rebind(&mut self, to: u64) -> bool {
-        let moved = self.generation != to;
-        self.generation = to;
-        moved
-    }
 }
 
 /// The initial-bootstrap flag, tagged with the connection that last wrote it.
@@ -277,7 +176,7 @@ impl SyncScope {
 /// gap, and rolling back afterwards clobbered whatever the replacement had
 /// written in the meantime. Packing the generation into the same word makes the
 /// pair a single compare-and-swap, so a writer from a retired connection simply
-/// loses — there is no window left to lose in.
+/// loses - there is no window left to lose in.
 #[derive(Debug)]
 pub(crate) struct BootstrapGate(AtomicU64);
 
@@ -285,16 +184,12 @@ impl BootstrapGate {
     /// Armed by pairing before any connection exists, so generation zero owns
     /// the first write and every later connection outranks it.
     pub(crate) fn new(outstanding: bool) -> Self {
-        Self(AtomicU64::new(Self::encode(0, outstanding)))
-    }
-
-    const fn encode(generation: u64, outstanding: bool) -> u64 {
-        (generation << 1) | outstanding as u64
+        Self(AtomicU64::new(BootstrapState::new(outstanding).word()))
     }
 
     /// Whether the bootstrap still owes work, whoever last said so.
     pub(crate) fn is_armed(&self) -> bool {
-        self.0.load(Ordering::Acquire) & 1 == 1
+        BootstrapState::from_word(self.0.load(Ordering::Acquire)).is_armed()
     }
 
     /// Arm for a fresh pairing, above every connection that already exists.
@@ -312,26 +207,26 @@ impl BootstrapGate {
     /// owed and skip the sync pairing exists to request.
     ///
     /// One past the current generation is the bound that says what is meant:
-    /// nothing already in flight can clear this, and the next connection — the
-    /// one the forced 515 brings up — can.
+    /// nothing already in flight can clear this, and the next connection - the
+    /// one the forced 515 brings up - can.
     ///
     /// A floor rather than an assignment, because `current_generation` is a
     /// sample and the tag is shared with [`Self::settle`]. An unconditional
-    /// store can lower a tag a newer connection already set — the one case where
-    /// arming would make the gate *easier* to clear — and it broke the rule
+    /// store can lower a tag a newer connection already set - the one case where
+    /// arming would make the gate *easier* to clear - and it broke the rule
     /// `settle_bootstrap` relies on, that the tag only ever moves forward. Both
     /// writers now obey it.
     pub(crate) fn arm_for_pairing(&self, current_generation: u64) {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
             // One past *both*, not just past the sample. `settle` admits an
-            // equal generation — that is a connection revising its own answer,
-            // which it is entitled to do — so a tag merely level with an
+            // equal generation - that is a connection revising its own answer,
+            // which it is entitled to do - so a tag merely level with an
             // existing one still lets that connection clear the arm.
-            let generation = (current >> 1).max(current_generation).saturating_add(1);
+            let next = BootstrapState::from_word(current).arm_for_pairing(current_generation);
             match self.0.compare_exchange_weak(
                 current,
-                Self::encode(generation, true),
+                next.word(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -351,12 +246,13 @@ impl BootstrapGate {
         loop {
             // Strictly newer wins. Equal is the same connection revising its own
             // answer, which it is entitled to do.
-            if (current >> 1) > generation {
+            let Some(next) = BootstrapState::from_word(current).settle(generation, outstanding)
+            else {
                 return false;
-            }
+            };
             match self.0.compare_exchange_weak(
                 current,
-                Self::encode(generation, outstanding),
+                next.word(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -367,237 +263,7 @@ impl BootstrapGate {
     }
 }
 
-/// What kind of work holds a collection's reservation.
-///
-/// Skipping behind a holder is only sound when that holder is doing the same
-/// fetch. A patch send takes the same reservation and never fetches, so a sync
-/// that skipped behind one would silently drop the work its caller asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyncHolder {
-    /// A collection sync: fetches from the server, then writes the collection's
-    /// version and mutation MACs.
-    Sync,
-    /// A patch send: writes the same rows, but never fetches.
-    PatchSend,
-}
-
-/// What a snapshot recovery from the primary holds its collection as; why is
-/// where `write_recovered_collection` takes the reservation.
 const RECOVERY_HOLDER: SyncHolder = SyncHolder::PatchSend;
-
-/// Why a sync did not get the collection reserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReservationSkip {
-    /// An equivalent sync already holds it, so it is already doing this work.
-    EquivalentSyncInFlight,
-    /// Nobody else is covering the collection and this call did not get it: the
-    /// holder outlasted the bound, or the caller was not willing to wait.
-    WaitTimedOut,
-}
-
-/// What finishing a sync, or the retries it schedules, settles beyond the
-/// collections themselves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyncSettles {
-    /// Only the collections. Every trigger except the initial bootstrap: a
-    /// `server_sync` or a dirty bit says nothing about whether the first full
-    /// sync ever finished.
-    JustTheCollections,
-    /// The initial bootstrap too. Its gate stays armed while anything it asked
-    /// for is still outstanding, so recovering the last of them — even rounds
-    /// later — is what stands it down.
-    InitialSync,
-}
-
-/// What a sync should do when the collection is already reserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReservationWait {
-    /// Skip when an equivalent sync holds it. The batched sync asks for whatever
-    /// the server has for a set of collections, so another sync of the same
-    /// collection does this call's work and dropping it costs nothing.
-    SkipBehindSync,
-    /// Wait for whoever holds it. A consumer asking for one specific collection
-    /// is not made redundant by a sync already in flight: a full sync asks for
-    /// the snapshot while an incremental one asks for patches after the
-    /// persisted version, so skipping would turn the request into a no-op.
-    Always,
-    /// Take it if it is free, and report it otherwise. For a caller that has
-    /// already waited out the holders separately — waiting again here would be
-    /// waiting while holding the collections reserved before this one, which is
-    /// what that earlier wait exists to avoid.
-    TryOnce,
-}
-
-/// The two choices a batched sync makes for itself unless a caller overrides
-/// them.
-///
-/// Both defaults are right for a trigger the server raised — a `server_sync`
-/// notification, a dirty bit, the bootstrap — and wrong for a consumer that
-/// asked for a named collection by hand. Such a caller wants the collection
-/// re-read *now*: an equivalent sync in flight does not discharge its request
-/// (see [`ReservationWait`]), and a collection it has declared untrustworthy is
-/// not repaired by resuming from where it was. Overriding is deliberately not
-/// the default — a background trigger that waited on every holder would queue
-/// behind patch sends it has no reason to outrank, and one that rebuilt would
-/// re-download whole collections on every dirty bit.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BatchedSyncRequest {
-    /// Stand each collection down to unsynced before asking, so the round that
-    /// follows rebuilds it from a snapshot instead of resuming from where it
-    /// was.
-    pub(crate) rebuild: bool,
-    /// Wait for whoever holds the collection rather than skipping behind an
-    /// equivalent sync. The bootstrap already does this on account of its
-    /// deadline; this is how a non-bootstrap caller asks for the same.
-    pub(crate) wait_for_holder: bool,
-}
-
-/// Whether a collection was stood down for a rebuild, or left alone because the
-/// connection it was being stood down for is gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StandDown {
-    /// The collection is unsynced now — either it was already, or both halves of
-    /// the reset landed.
-    Done,
-    /// Nothing was written. The collection is exactly as it was, and the caller
-    /// should treat it as one this run did not cover.
-    Declined(ScopeLost),
-}
-
-/// What a batched sync achieved, collection by collection.
-///
-/// A single `Ok`/`Err` for the whole batch cannot carry this. The initial
-/// bootstrap must not read "one collection was refused" as permission to
-/// dispatch Connected, while a background `server_sync` only wants to log it,
-/// and both read the same return value. So the call reports what happened and
-/// each caller decides what a partial result means for it.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct BatchedSyncOutcome {
-    /// Applied and persisted.
-    pub(crate) synced: Vec<WAPatchName>,
-    /// The server refused the collection outright (400/404). Repeating the same
-    /// request gets the same answer, so retrying on its own never clears this.
-    pub(crate) fatal: Vec<WAPatchName>,
-    /// Did not sync, but a later attempt can: a retryable server error, a decode
-    /// key that never landed, or the iteration cap.
-    pub(crate) retryable: Vec<WAPatchName>,
-    /// Another holder had it reserved, so this call did nothing for it.
-    pub(crate) skipped: Vec<WAPatchName>,
-    /// Whether a collection IQ actually went out.
-    ///
-    /// Recorded at the send, not inferred from the buckets above. Inferring it
-    /// was wrong in a way that is worth keeping written down: `retryable` looks
-    /// like it means "the server was asked and the answer was retryable", and it
-    /// does hold those — but it also holds the collections a scope loss or a
-    /// reservation timeout dropped *before* the wire. A batch of nothing but
-    /// those reads as a real attempt under any bucket-based test.
-    reached_server: bool,
-}
-
-impl BatchedSyncOutcome {
-    /// Whether this call got as far as asking the server about anything.
-    ///
-    /// A round that reserved nothing sent no IQ and learned nothing. A retry
-    /// that charges an attempt for it spends its budget on whoever is holding
-    /// the collection — waiting again, dressed as trying.
-    pub(crate) fn reached_server(&self) -> bool {
-        self.reached_server
-    }
-
-    /// Record that a collection IQ went out. The single place that decides it.
-    fn note_reached_server(&mut self) {
-        self.reached_server = true;
-    }
-
-    /// Every collection this call did not leave synced, whatever the reason.
-    pub(crate) fn unsynced(&self) -> impl Iterator<Item = WAPatchName> + '_ {
-        self.fatal
-            .iter()
-            .chain(&self.retryable)
-            .chain(&self.skipped)
-            .copied()
-    }
-
-    /// True when every collection asked for came back synced.
-    pub(crate) fn all_synced(&self) -> bool {
-        self.unsynced().next().is_none()
-    }
-
-    /// Everything the batch asked for, reported as retryable.
-    ///
-    /// Deliberately imprecise: a batch can fail after a collection was already
-    /// applied, and the `?` on the inner call takes the partial outcome with it,
-    /// so nothing downstream can tell which of them landed. Over-reporting costs
-    /// an incremental re-sync that resumes from the persisted version, which is
-    /// what the retry scheduler already spends on a global failure. Silence
-    /// costs more, because next to a `Connected` it reads as a clean startup on
-    /// a session that may have no push name.
-    pub(crate) fn all_retryable(requested: &[WAPatchName]) -> Self {
-        Self {
-            retryable: requested.to_vec(),
-            ..Default::default()
-        }
-    }
-}
-
-/// What the critical bootstrap does with the answer its batched sync produced.
-///
-/// Pure, and deliberately apart from the I/O that carries it out: the decision
-/// used to live inside a detached post-login task with a socket behind it, which
-/// is why nothing tested it and why two of its four branches left an
-/// authenticated, no-longer-passive connection announced to nobody.
-///
-/// Every answer announces. A connection that has left passive mode is already
-/// delivering stanzas, so withholding [`Event::Connected`] hides a working
-/// session rather than protecting anyone from it; what did not sync is reported
-/// and retried instead.
-#[derive(Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
-pub(crate) struct CriticalSyncPlan {
-    /// Collections to hand to the background sync that follows the bootstrap.
-    pub(crate) retry: Vec<WAPatchName>,
-    /// Something the bootstrap owes is not in `retry` and never will be, so a
-    /// later clean round must not stand the gate down on its behalf.
-    pub(crate) stranded: bool,
-}
-
-impl CriticalSyncPlan {
-    /// The plan for a batch that ran to an outcome.
-    pub(crate) fn from_outcome(outcome: &BatchedSyncOutcome) -> Self {
-        // Destructured rather than read field by field: a bucket added to
-        // `BatchedSyncOutcome` breaks this line, which is the only place that
-        // decides what a bucket costs the bootstrap.
-        //
-        // `reached_server` is read and deliberately changes nothing. How far the
-        // attempt got is already reflected in which bucket each collection
-        // landed in, and a round that sent no IQ leaves those collections in
-        // `retry` exactly like one that did.
-        let BatchedSyncOutcome {
-            synced: _,
-            fatal,
-            retryable,
-            skipped,
-            reached_server: _,
-        } = outcome;
-        // A refusal is not retried, since the same request gets the same
-        // answer, but the batch's other misses are no less recoverable for it
-        // having happened, and the watchdog is no longer there to ask again.
-        let retry: Vec<WAPatchName> = retryable.iter().chain(skipped).copied().collect();
-        Self {
-            retry,
-            stranded: !fatal.is_empty(),
-        }
-    }
-
-    /// Whether the bootstrap still owes work, which is also what makes the
-    /// outcome worth publishing: a consumer needs to hear about a sync that left
-    /// a gap, and about nothing else.
-    ///
-    /// Derived rather than stored so the two can never disagree.
-    pub(crate) fn outstanding(&self) -> bool {
-        self.stranded || !self.retry.is_empty()
-    }
-}
 
 /// In-flight dedup registry for app-state collection syncs.
 ///
@@ -726,12 +392,6 @@ impl Drop for SyncInFlightGuard {
         // re-check its own collection.
         self.registry.released.notify(usize::MAX);
     }
-}
-
-fn initial_app_state_key_retry(timeout: Duration) -> Duration {
-    (timeout / 2)
-        .max(Duration::from_millis(1))
-        .min(APP_STATE_KEY_PARTIAL_RETRY)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -901,33 +561,15 @@ enum Recovery {
     Failed(anyhow::Error),
 }
 
-/// Why a collection this round asked for is missing from its results.
-///
-/// A `<sync>` that omits a requested `<collection>` parses fine, so the omission
-/// has to be reconciled rather than detected. But an apply that failed leaves the
-/// collection unaccounted for too, and calling that "the response omitted it"
-/// blames the server for our own error -- which is exactly what a production
-/// investigation into a permanently unsyncable `regular_low` had to unpick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unaccounted {
-    /// The response never mentioned it.
-    Omitted,
-    /// It came back, and the apply stopped before finishing it.
-    NotApplied,
-}
-
 fn unaccounted_for(
     name: WAPatchName,
     responded: &HashSet<WAPatchName>,
     answered: &HashSet<WAPatchName>,
 ) -> Option<Unaccounted> {
-    if answered.contains(&name) {
-        None
-    } else if responded.contains(&name) {
-        Some(Unaccounted::NotApplied)
-    } else {
-        Some(Unaccounted::Omitted)
-    }
+    wacore::sync_engine::app_state::unaccounted_for(
+        responded.contains(&name),
+        answered.contains(&name),
+    )
 }
 
 impl Client {
@@ -1204,7 +846,7 @@ impl Client {
                     }
                 };
                 // The consumer asked once and nothing else will ask again, so
-                // this is the point that has to keep the request alive — for
+                // this is the point that has to keep the request alive - for
                 // every way of not having synced, not just the ones the guards
                 // catch. A connection lost while the collection IQ is in flight
                 // is reported by `send_iq` as an error rather than as a
@@ -1318,12 +960,12 @@ impl Client {
     /// rather than at each call site is deliberate: every caller awaits a round
     /// trip before reporting, and one that forgot would publish a retired
     /// socket's refusal to a consumer whose documented response is to log out or
-    /// force a recovery — on the live session.
+    /// force a recovery - on the live session.
     ///
     /// `requested` is what the sync was asked to cover. It is only needed for
     /// the failure arm: a top-level error produces no outcome at all, so there
     /// are no per-collection buckets to retry from, and for a dirty-bit request
-    /// the trigger is already consumed — nothing would ask again.
+    /// the trigger is already consumed - nothing would ask again.
     pub(crate) fn report_background_sync(
         self: &Arc<Self>,
         label: &str,
@@ -1338,8 +980,8 @@ impl Client {
     /// [`report_background_sync`](Self::report_background_sync) for a caller that
     /// already knows something is unrecoverable outside this result.
     ///
-    /// A collection the server refused is not in `requested` — retrying it is
-    /// pointless — but it is still why the bootstrap is unfinished, and a later
+    /// A collection the server refused is not in `requested` - retrying it is
+    /// pointless - but it is still why the bootstrap is unfinished, and a later
     /// clean round would otherwise settle the gate on its behalf.
     pub(crate) fn report_background_sync_stranded(
         self: &Arc<Self>,
@@ -1404,7 +1046,7 @@ impl Client {
     /// pause: nothing on the next connection re-issues a consumer's task, so
     /// giving up there would drop a full-sync request outright rather than
     /// defer it, and a pause is the same shape as the backoff this already
-    /// waits out — offline now, connected later.
+    /// waits out - offline now, connected later.
     ///
     /// Waits for `can_reach_server`, not for `Connected`: the caller's question
     /// is whether its IQ can be sent and answered, and the `Connected` notifier
@@ -1425,19 +1067,13 @@ impl Client {
     /// Whether `scope`'s work may still proceed.
     ///
     /// The single place either question is asked. Call it at every boundary that
-    /// follows an await and precedes something observable — a write, a dispatch,
-    /// a scheduled retry — and nowhere else, so there is one answer per boundary
+    /// follows an await and precedes something observable - a write, a dispatch,
+    /// a scheduled retry - and nowhere else, so there is one answer per boundary
     /// rather than one per author.
     pub(crate) fn admits(&self, scope: SyncScope) -> Result<(), ScopeLost> {
-        if self.connection_generation.load(Ordering::SeqCst) != scope.generation {
-            return Err(ScopeLost::Retired);
-        }
-        if let Some(deadline) = scope.deadline
-            && self.runtime.monotonic_time() >= deadline
-        {
-            return Err(ScopeLost::Expired);
-        }
-        Ok(())
+        scope.admits(self.connection_generation.load(Ordering::SeqCst), || {
+            self.runtime.monotonic_time()
+        })
     }
 
     /// Record whether the initial bootstrap still has work outstanding.
@@ -1445,7 +1081,7 @@ impl Client {
     /// The gate is shared across connections, so a task from a retired one must
     /// not touch it: clearing would let the live connection skip a bootstrap it
     /// still needs, and arming would cost it one it does not. Routing every
-    /// write through here is what keeps that check from being the caller's job —
+    /// write through here is what keeps that check from being the caller's job -
     /// it was forgotten twice when it was.
     pub(crate) fn settle_bootstrap(&self, scope: SyncScope, outstanding: bool) {
         // Two guards, closing two different holes, which is why neither alone
@@ -1455,7 +1091,7 @@ impl Client {
         // from having a say at all. The compare-and-swap keeps any write from
         // clobbering one made on behalf of a newer connection. Between them the
         // worst case is a stale write that slips through the check and lands
-        // before the replacement settles — and the replacement's own settle then
+        // before the replacement settles - and the replacement's own settle then
         // outranks it permanently, because the tag only ever moves forward.
         //
         // Expiry is deliberately not consulted: running out of time is exactly
@@ -1625,8 +1261,8 @@ impl Client {
     fn schedule_app_state_task_retry(self: &Arc<Self>, name: WAPatchName, full_sync: bool) {
         let mut scope = self.sync_scope(None);
         // Weak across the sleep: the backoff doubles to an hour, and holding a
-        // strong reference through it keeps the entire client graph — caches,
-        // stores, subsystems — alive for that long after the application has
+        // strong reference through it keeps the entire client graph - caches,
+        // stores, subsystems - alive for that long after the application has
         // dropped its handle, and defers the `Drop` that signals shutdown. The
         // runtime handle is kept separately so the sleep needs nothing from the
         // client, and the loop re-acquires a strong reference for the round it
@@ -1638,12 +1274,9 @@ impl Client {
             // never reached the server, so spending an attempt on it would let a
             // long-lived holder burn the budget without the sync being tried
             // once. Rounds still bound the loop overall.
-            let mut attempts = 0u32;
-            for _ in 0..APP_STATE_RETRY_MAX_ROUNDS * APP_STATE_RETRY_ROUND_SLACK {
-                if attempts >= APP_STATE_RETRY_MAX_ROUNDS {
-                    break;
-                }
-                runtime.sleep(app_state_retry_backoff(attempts)).await;
+            let mut budget = RetryBudget::default();
+            while let Some(delay) = budget.next_delay() {
+                runtime.sleep(delay).await;
                 let Some(client) = weak_client.upgrade() else {
                     debug!(target: "Client/AppState", "App state task retry cancelled: client is gone");
                     return;
@@ -1670,7 +1303,7 @@ impl Client {
                 // final once `<success>` has landed, which is what the wait
                 // waits for. Binding first pinned the outgoing connection's
                 // generation, and `admits` then rejected every attempt made on
-                // the replacement — rounds spent without one request being sent.
+                // the replacement - rounds spent without one request being sent.
                 //
                 // Rebound rather than discarded, because nothing on the new
                 // connection re-issues a consumer's task, and a `full_sync` one
@@ -1698,7 +1331,7 @@ impl Client {
                     drop(guard);
                     continue;
                 }
-                attempts += 1;
+                budget.record_attempt();
                 let outcome = client.process_app_state_sync_task(name, full_sync).await;
                 if let Err(e) = &outcome {
                     drop(guard);
@@ -1707,8 +1340,8 @@ impl Client {
                 // The callee says which happened, so this no longer
                 // reconstructs it from lifecycle flags. That proxy read `Ok(())`
                 // as done for every cut-short run whose reason it did not model
-                // — a 429 or 503 clears `is_logged_in` without setting
-                // `expected_disconnect` — and the request was lost with the
+                // - a 429 or 503 clears `is_logged_in` without setting
+                // `expected_disconnect` - and the request was lost with the
                 // `full_sync` snapshot it carried.
                 //
                 // `admits` still gates it: a run that completed against a
@@ -1718,6 +1351,7 @@ impl Client {
                 }
                 debug!(target: "Client/AppState", "The {name:?} attempt did not settle it; keeping it queued");
             }
+            let attempts = budget.attempts();
             warn!(
                 target: "Client/AppState",
                 "App state task for {name:?} still unsynced after {attempts} attempts"
@@ -1729,14 +1363,14 @@ impl Client {
     /// the same case (`WASyncdConst`: 1s base, doubling, capped at an hour).
     ///
     /// A transient error takes the collection out of the batched loop rather
-    /// than being re-asked inside it, which is what WA Web does — but WA Web
+    /// than being re-asked inside it, which is what WA Web does - but WA Web
     /// hands it to a retry state machine afterwards, and without one a single
     /// 500 would leave the collection stale until some unrelated trigger came
     /// along. This is that machine, minus the persisted two-day expiry.
     ///
     /// The scope is taken from the caller, which has already validated it, so
-    /// dispatching the failure event in between — consumer handlers run
-    /// synchronously and may disconnect — cannot silently rebind these retries
+    /// dispatching the failure event in between - consumer handlers run
+    /// synchronously and may disconnect - cannot silently rebind these retries
     /// to whatever replaced the connection.
     ///
     /// `already_stranded` carries forward what the originating outcome left
@@ -1760,33 +1394,23 @@ impl Client {
         let runtime = self.runtime.clone();
         self.runtime.spawn_detached(Box::pin(async move {
             let mut scope = scope;
-            let mut settles = settles;
+            let mut recovery = CollectionRetryState::new(settles, already_stranded);
             let mut pending = collections;
-            // Sticky, and only for misses that do not come back. A round can
-            // strand one collection as fatal or skipped while another stays
-            // retryable; if that last one then succeeds, its own `all_synced()`
-            // is true even though the first never synced. Retryable ones are
-            // exactly what the next round carries, so counting them would keep
-            // the gate armed forever after any transient round.
-            let mut left_unresolved = already_stranded;
             // Attempts and rounds are counted separately. A round spent waiting
             // for a socket never reached the server, and the reconnect backoff
             // runs far longer than these delays do, so charging it as an attempt
             // would exhaust the budget before the replacement connection exists
             // and drop a trigger that is already consumed.
-            let mut attempts = 0u32;
-            for _ in 0..APP_STATE_RETRY_MAX_ROUNDS * APP_STATE_RETRY_ROUND_SLACK {
-                if attempts >= APP_STATE_RETRY_MAX_ROUNDS {
-                    break;
-                }
-                runtime.sleep(app_state_retry_backoff(attempts)).await;
+            let mut budget = RetryBudget::default();
+            while let Some(delay) = budget.next_delay() {
+                runtime.sleep(delay).await;
                 let Some(client) = weak_client.upgrade() else {
                     debug!(target: "Client/AppState", "App state retry cancelled: client is gone");
                     return;
                 };
                 // Waited for, not charged for. Without this the loop spends an
                 // attempt on every offline round, and the whole budget is gone
-                // long before a reconnect that backs off in minutes returns —
+                // long before a reconnect that backs off in minutes returns -
                 // taking a trigger the server already considers handled.
                 if !client.await_connection().await {
                     debug!(target: "Client/AppState", "App state retry cancelled: client is finished");
@@ -1795,12 +1419,7 @@ impl Client {
 
                 // Rebound after the wait, not before: the connection that
                 // arrives is the one this attempt belongs to.
-                if scope.rebind(client.connection_generation.load(Ordering::SeqCst)) {
-                    // The work carries over; the authority to settle does not.
-                    // This run no longer belongs to the bootstrap that scheduled
-                    // it, so it must never stand that gate down.
-                    settles = SyncSettles::JustTheCollections;
-                }
+                recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst));
 
                 // The same guard the task retry makes, and for the same reason:
                 // the wait can resolve just as a planned reconnect begins, and
@@ -1815,7 +1434,7 @@ impl Client {
                 debug!(
                     target: "Client/AppState",
                     "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
-                    attempts + 1
+                    budget.attempts() + 1
                 );
                 let result = client
                     .sync_collections_batched(pending.clone(), scope)
@@ -1829,15 +1448,14 @@ impl Client {
                     Err(_) => true,
                 };
                 if reached_server {
-                    attempts += 1;
+                    budget.record_attempt();
                 }
 
                 // Rebinding here drops the outcome, not the work: publishing a
                 // retired socket's refusal could have a consumer log out the
                 // live session, while abandoning the names would strand them.
-                if scope.rebind(client.connection_generation.load(Ordering::SeqCst)) {
+                if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst)) {
                     debug!(target: "Client/AppState", "App state retry outcome dropped; rebound");
-                    settles = SyncSettles::JustTheCollections;
                     continue;
                 }
 
@@ -1849,13 +1467,11 @@ impl Client {
                                 client.session_ready_reached(Ordering::Relaxed),
                             );
                         }
-                        if !outcome.fatal.is_empty() || !outcome.skipped.is_empty() {
-                            left_unresolved = true;
-                        }
+                        let progress = recovery.observe(&outcome);
                         pending = outcome.retryable;
-                        if pending.is_empty() {
-                            if settles == SyncSettles::InitialSync {
-                                client.settle_bootstrap(scope, left_unresolved);
+                        if let RetryProgress::Complete { bootstrap_outstanding } = progress {
+                            if let Some(outstanding) = bootstrap_outstanding {
+                                client.settle_bootstrap(scope, outstanding);
                             }
                             return;
                         }
@@ -1863,14 +1479,15 @@ impl Client {
                     Err(e) => client.log_sync_error("app state retry", &e),
                 }
             }
+            let attempts = budget.attempts();
             warn!(
                 target: "Client/AppState",
                 "App state {pending:?} still unsynced after {attempts} attempts; \
                  leaving them to the next sync trigger"
             );
             // Consumers heard about every round that produced buckets, but a
-            // sequence that ends here — or one whose rounds all failed before
-            // producing any — would otherwise finish in silence, with the
+            // sequence that ends here - or one whose rounds all failed before
+            // producing any - would otherwise finish in silence, with the
             // collections still stale. `retryable` is exactly what these are:
             // not synced, and a later trigger can still fix them.
             //
@@ -1895,7 +1512,7 @@ impl Client {
     /// Reserve `name` for a sync.
     ///
     /// Skipping is only ever sound behind an equivalent sync, and only for a
-    /// caller whose request that sync subsumes — see [`ReservationWait`]. A
+    /// caller whose request that sync subsumes - see [`ReservationWait`]. A
     /// patch send is never equivalent: it takes the same reservation and never
     /// fetches, so a sync that skipped behind one would be dropped silently and
     /// the patches that prompted it would go unfetched. Every wait is bounded by
@@ -1913,14 +1530,10 @@ impl Client {
     ) -> Result<SyncInFlightGuard, ReservationSkip> {
         match self.app_state_syncing.try_begin_as(name, SyncHolder::Sync) {
             Ok(guard) => return Ok(guard),
-            Err(SyncHolder::Sync) if wait == ReservationWait::SkipBehindSync => {
-                return Err(ReservationSkip::EquivalentSyncInFlight);
-            }
-            Err(holder) if wait == ReservationWait::TryOnce => {
-                debug!(target: "Client/AppState", "Not waiting for the {holder:?} holding {name:?}");
-                return Err(ReservationSkip::WaitTimedOut);
-            }
             Err(holder) => {
+                if let Some(skip) = wait.blocked_by(holder) {
+                    return Err(skip);
+                }
                 debug!(target: "Client/AppState", "Waiting for the {holder:?} holding {name:?}");
             }
         }
@@ -1941,7 +1554,7 @@ impl Client {
     ///
     /// The only way to ask the server to replay a collection: it sends a
     /// snapshot when the request carries no version, and the processor applies
-    /// one only over a version older than its own — so a rebuild is expressed by
+    /// one only over a version older than its own - so a rebuild is expressed by
     /// having nothing rather than by asking for something. That also keeps this
     /// on the path the first sync already takes, instead of teaching the
     /// snapshot rules a second shape to recognise.
@@ -1954,7 +1567,7 @@ impl Client {
     /// nothing downstream is looking for.
     ///
     /// Callers hold the collection's reservation across this, so no other writer
-    /// can observe the half-stood-down state while the rebuild runs — while the
+    /// can observe the half-stood-down state while the rebuild runs - while the
     /// scope holds. A reconnect clears the reservation registry out from under
     /// live tasks, so the scope is re-asked before each write, and a rebuild
     /// that has lost it leaves the collection exactly as it was rather than half
@@ -1962,7 +1575,7 @@ impl Client {
     ///
     /// Those checks narrow the window; they do not close it. A connection that
     /// retires while one of these writes is in flight is not seen, so the write
-    /// still lands — the same shape as the apply itself, whose three writes sit
+    /// still lands - the same shape as the apply itself, whose three writes sit
     /// behind one admission check in
     /// [`sync_collections_batched_inner`](Self::sync_collections_batched_inner).
     /// What remains is bounded by how long a local store write takes, against a
@@ -2004,7 +1617,7 @@ impl Client {
     /// Only useful before a batch that waits: it moves the waiting to a point
     /// where this call holds no reservation, so a slow holder of one collection
     /// cannot block writers to the others through us. Each collection is waited
-    /// for and released immediately — the reservation is not the point, the
+    /// for and released immediately - the reservation is not the point, the
     /// holder being gone is.
     ///
     /// Best effort by construction. A holder that outlasts the bound, or a
@@ -2049,7 +1662,7 @@ impl Client {
     }
 
     /// [`Self::sync_collections_batched`] with the two decisions a background
-    /// trigger takes for granted spelled out — see [`BatchedSyncRequest`].
+    /// trigger takes for granted spelled out - see [`BatchedSyncRequest`].
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.sync_batched", level = "debug", skip_all, fields(count = collections.len(), rebuild = request.rebuild), err(Debug)))]
     pub(crate) async fn sync_collections_batched_with(
         &self,
@@ -2066,7 +1679,7 @@ impl Client {
         // cancellation. A collection we could not reserve is reported skipped
         // rather than silently dropped: this call did nothing for it, and only
         // the caller knows whether that is acceptable.
-        // A caller can name the same collection twice — a `server_sync`
+        // A caller can name the same collection twice - a `server_sync`
         // notification may repeat a `<collection>` child. Reserving it once and
         // then hitting our own reservation on the second pass would file one
         // collection under both `synced` and `skipped`, making `all_synced()`
@@ -2078,8 +1691,8 @@ impl Client {
             .collect();
 
         // Reserved in a fixed order, because the loop below holds every guard it
-        // has taken while waiting for the next one. Two batches that wait —
-        // `ReservationWait::Always` — and name overlapping collections in
+        // has taken while waiting for the next one. Two batches that wait -
+        // `ReservationWait::Always` - and name overlapping collections in
         // opposite orders would otherwise each hold the other's next collection
         // and make no progress until both waits time out, minutes later, for
         // work neither was slow at. A single order over a shared set is what
@@ -2100,15 +1713,15 @@ impl Client {
 
         // The bootstrap cannot skip: it has to know the collection is synced
         // before it dispatches Connected, and an equivalent sync in flight only
-        // tells it someone else is trying. So when a deadline is supplied — which
-        // is what marks the critical path — it waits for whoever holds it, and
+        // tells it someone else is trying. So when a deadline is supplied - which
+        // is what marks the critical path - it waits for whoever holds it, and
         // finding the collection already synced afterwards is the fast case.
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
         let wait = if request.wait_for_holder {
             // The waiting already happened, above, holding nothing. Waiting again
             // here would do it holding every collection reserved before this one
-            // — and a collection taken back in the gap between the two passes is
+            // - and a collection taken back in the gap between the two passes is
             // the one case that gap can produce, so it is reported rather than
             // waited on.
             ReservationWait::TryOnce
@@ -2121,12 +1734,12 @@ impl Client {
         // A caller that waits does not wait *holding*. The loop below keeps every
         // guard it has taken while it waits for the next collection, which for a
         // wait of [`APP_STATE_RESERVATION_WAIT`] blocks writers to a collection
-        // this call is not even asking about yet — and `send_app_state_patch`
+        // this call is not even asking about yet - and `send_app_state_patch`
         // takes the global send lock before it waits for its own reservation, so
         // one held collection stalls patch sends to all of them. Clearing the way
         // first costs a pass over an at-most-five-element set and leaves the wait
-        // holding nothing. It is not atomic — a collection can be taken again in
-        // the gap between the two passes — which is why the pass below does not
+        // holding nothing. It is not atomic - a collection can be taken again in
+        // the gap between the two passes - which is why the pass below does not
         // wait: it reports what it cannot get, so the gap costs a retry rather
         // than reopening the blocking this exists to prevent.
         if request.wait_for_holder {
@@ -2203,28 +1816,29 @@ impl Client {
         use wacore::appstate::patch_decode::CollectionSyncError;
         // WA Web's own bound. Its loop reads `(l < y || (i.length > 0 && l < C))`
         // with `y = 5` and `C = 500`, and since the body only runs while there
-        // is something left to refetch, that collapses to `l < 500` — the `y`
+        // is something left to refetch, that collapses to `l < 500` - the `y`
         // never bites. Rounds are back-to-back there too; the syncd backoff
         // applies to retrying a *failed* collection later, not to paging one
         // that is still making progress.
-        const MAX_ITERATIONS: usize = 500;
-        let mut iteration = 0;
+        let mut pages = Pagination::default();
         // Spent on the first round: the rebuild is what stands the collection
         // down, and every round after it is the pagination that follows from
-        // there — re-standing it down would throw away the page just applied and
+        // there - re-standing it down would throw away the page just applied and
         // re-page the collection for as long as the server keeps setting
         // `has_more_patches`.
         let mut rebuild = request.rebuild;
         // Which collections are mid-replay, kept across rounds rather than
         // rebuilt per round. A snapshot that answers `has_more_patches` is still
         // being replayed on the pages that follow it, and those pages carry the
-        // same rebuild — `process_app_state_sync_task` holds its own `full_sync`
+        // same rebuild - `process_app_state_sync_task` holds its own `full_sync`
         // across pagination for exactly this reason. Rebuilding it per round
         // dispatched page two onward as live changes, which is what a consumer
         // reads `from_full_sync` to tell apart.
         let mut replaying_snapshot: HashSet<WAPatchName> = HashSet::new();
 
-        while !pending.is_empty() && iteration < MAX_ITERATIONS {
+        while !pending.is_empty()
+            && let Some(iteration) = pages.next_page()
+        {
             // With the cap at WA Web's 500, a collection paging healthily can
             // outlast the bootstrap's watchdog and be cut off mid-page on every
             // attempt, never reaching readiness though every page succeeded.
@@ -2238,11 +1852,10 @@ impl Client {
                 outcome.retryable.extend(pending);
                 return Ok(());
             }
-            iteration += 1;
             debug!(
                 target: "Client/AppState",
                 "Batched sync iteration {}/{}: {:?}",
-                iteration, MAX_ITERATIONS, pending
+                iteration, MAX_SYNC_PAGES, pending
             );
 
             let backend = self.persistence_manager.backend();
@@ -2290,7 +1903,7 @@ impl Client {
 
             // Every collection declined its rebuild, so there is nothing to ask
             // about. A collection left out of the request is reconciled as
-            // retryable below, but only once a response comes back — and sending
+            // retryable below, but only once a response comes back - and sending
             // an empty `<sync>` to get one is a round trip for no work.
             if collection_nodes.is_empty() {
                 warn!(
@@ -2323,13 +1936,13 @@ impl Client {
                 // covered by anyone, and the rounds before it are already applied
                 // and dispatched into `outcome`. Raising instead would throw that
                 // away and tell the caller nothing about which collections it
-                // still owes. Anything else — a timeout, a server error, a
-                // response that would not parse — is a genuine failure and keeps
+                // still owes. Anything else - a timeout, a server error, a
+                // response that would not parse - is a genuine failure and keeps
                 // travelling as one.
                 //
                 // `retryable` is exact here even if the server did receive the
                 // IQ. This one only ever reads: its `<collection>` carries a name
-                // and a cursor, never a `<patch>` — that is
+                // and a cursor, never a `<patch>` - that is
                 // `send_app_state_patch`, and the difference is why a lost answer
                 // leaves nothing half-done to reason about. Whatever the server
                 // did with it, this side did not advance.
@@ -2361,8 +1974,8 @@ impl Client {
                 wacore::appstate::patch_decode::parse_patch_lists_ref(resp.get())?;
 
             // Drop a repeated collection before anything is applied. The
-            // processor persists each list it is handed — mutation MACs and the
-            // version — so two entries for one collection would be applied
+            // processor persists each list it is handed - mutation MACs and the
+            // version - so two entries for one collection would be applied
             // twice, and the second could advance the MAC store past the version
             // the first then writes back, leaving the ltHash disagreeing with
             // the MACs. A collection outside `pending` is worse still: nothing
@@ -2474,7 +2087,7 @@ impl Client {
             // loop below refuses to drop a collection: each list this loop
             // finished is already persisted, so failing out from here would strand
             // its mutations behind an advanced cursor that no later sync re-reads.
-            // The error still ends the run — after what was applied has been
+            // The error still ends the run - after what was applied has been
             // dispatched.
             let mut apply_error = None;
             // What the response actually carried, captured before the apply
@@ -2537,63 +2150,42 @@ impl Client {
                 // No admission check here, deliberately. `process_one_patch_list`
                 // persists the collection's version and mutation MACs before it
                 // returns, so by this point the cursor has already moved. A
-                // collection dropped here would never be re-sent — the retry
-                // asks from the advanced version — and its mutations would be
+                // collection dropped here would never be re-sent - the retry
+                // asks from the advanced version - and its mutations would be
                 // lost for good, `setting_pushName` and the NCT salt included.
                 // The scope is checked before the apply, which is the last
                 // moment a collection can still be declined; after it,
                 // dispatching is not optional.
 
-                // Handle per-collection errors
-                if let Some(ref err) = list.error {
-                    match err {
-                        CollectionSyncError::Conflict { has_more } => {
-                            if *has_more {
-                                // ConflictHasMore: server has more patches, must refetch.
-                                warn!(target: "Client/AppState", "Collection {:?} conflict (has_more=true), will refetch", name);
-                                needs_refetch.push(name);
-                            } else if backend
+                if let Some(ref error) = list.error {
+                    let has_baseline =
+                        if matches!(error, CollectionSyncError::Conflict { has_more: false }) {
+                            backend
                                 .get_version(name.as_str())
                                 .await?
-                                .is_some_and(|s| s.has_baseline())
-                            {
-                                // Conflict without has_more: WA Web reads this as
-                                // success once it has nothing left to push.
-                                debug!(target: "Client/AppState", "Collection {:?} conflict (has_more=false), treating as success", name);
-                                outcome.synced.push(name);
-                            } else {
-                                // Except when the collection has no record at all.
-                                // `process_parsed_patch_list` returns early for a list
-                                // carrying an error, so nothing was persisted -- calling
-                                // that synced closes the bootstrap gate over a collection
-                                // that will bootstrap again on the next connection, and
-                                // again after that.
-                                warn!(
-                                    target: "Client/AppState",
-                                    "Collection {name:?} conflict (has_more=false) while it has \
-                                     no version record; nothing was persisted, so it is not synced"
-                                );
-                                outcome.retryable.push(name);
-                            }
-                            continue;
+                                .is_some_and(|state| state.has_baseline())
+                        } else {
+                            false
+                        };
+                    match CollectionDisposition::from_error(error, has_baseline) {
+                        CollectionDisposition::Refetch => {
+                            warn!(target: "Client/AppState", "Collection {name:?} conflict has more pages; refetching");
+                            needs_refetch.push(name);
                         }
-                        CollectionSyncError::Fatal { code, text } => {
-                            warn!(target: "Client/AppState", "Collection {:?} fatal error {}: {}", name, code, text);
-                            outcome.fatal.push(name);
-                            continue;
+                        CollectionDisposition::Synced => {
+                            debug!(target: "Client/AppState", "Collection {name:?} conflict is current with a persisted baseline");
+                            outcome.synced.push(name);
                         }
-                        CollectionSyncError::Retry { code, text } => {
-                            // Done for this run, not refetched inside it. WA Web
-                            // routes ErrorRetry to `doneCollections` and leaves
-                            // the next attempt to its retry state machine, which
-                            // spaces them; refetching here would instead hammer
-                            // the same failing collection for every iteration
-                            // the cap allows.
-                            warn!(target: "Client/AppState", "Collection {:?} retryable error {}: {}", name, code, text);
+                        CollectionDisposition::Retryable => {
+                            warn!(target: "Client/AppState", "Collection {name:?} remains retryable: {error:?}");
                             outcome.retryable.push(name);
-                            continue;
+                        }
+                        CollectionDisposition::Fatal => {
+                            warn!(target: "Client/AppState", "Collection {name:?} was refused: {error:?}");
+                            outcome.fatal.push(name);
                         }
                     }
+                    continue;
                 }
 
                 // Handle missing keys
@@ -2610,7 +2202,7 @@ impl Client {
                 .await;
 
                 // full_sync marks a rebuild rather than a live change, so it is
-                // true for every page of a replay a snapshot started — not only
+                // true for every page of a replay a snapshot started - not only
                 // the page the snapshot itself arrived on. A `server_sync`
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
@@ -2625,8 +2217,8 @@ impl Client {
                 .await;
 
                 // No version write here. `process_one_patch_list` already
-                // persisted this exact state — alongside the mutation MACs it
-                // belongs with, which is what makes the pair agree — so rewriting
+                // persisted this exact state - alongside the mutation MACs it
+                // belongs with, which is what makes the pair agree - so rewriting
                 // it only widened the window in which it could be wrong. A
                 // reconnect between the apply and here clears the reservation
                 // registry, so the replacement connection can reserve the same
@@ -2672,7 +2264,7 @@ impl Client {
 
             // Raised only now, so that everything this round did apply has been
             // dispatched and reconciled first. The buckets do not survive the
-            // trip — the caller gets `Err` and `outcome` is dropped with it — so
+            // trip - the caller gets `Err` and `outcome` is dropped with it - so
             // what the deferral buys is not a report but the dispatch itself:
             // mutations already persisted reach their consumer instead of being
             // stranded behind a cursor that has moved past them.
@@ -2696,7 +2288,7 @@ impl Client {
             warn!(
                 target: "Client/AppState",
                 "Batched sync: max iterations ({}) reached for {:?}",
-                MAX_ITERATIONS, pending
+                MAX_SYNC_PAGES, pending
             );
             outcome.retryable.extend(pending);
         }
@@ -2712,8 +2304,8 @@ impl Client {
     ) -> Result<SyncOutcome> {
         // Two questions, where `is_shutting_down()` answered a blend of them: is
         // the client finished, and can a request reach the server at all. A
-        // planned reconnect is neither — it clears `is_connected` and leaves
-        // everything else alone — so the work waits instead of stopping.
+        // planned reconnect is neither - it clears `is_connected` and leaves
+        // everything else alone - so the work waits instead of stopping.
         if self.is_terminal() || !self.can_reach_server() {
             debug!(
                 target: "Client/AppState",
@@ -2737,8 +2329,7 @@ impl Client {
         let mut want_snapshot = full_sync;
         // Safety cap to prevent infinite loops if the server keeps returning
         // has_more_patches=true without advancing the version (WA Web uses 500).
-        const MAX_PAGINATION_ITERATIONS: u32 = 500;
-        let mut iteration = 0u32;
+        let mut pages = Pagination::default();
         // Every exit below still falls through to `set_version`: the pages
         // already applied are durable whether or not the rest arrived. Only
         // what the caller is told changes.
@@ -2750,11 +2341,10 @@ impl Client {
                 outcome = SyncOutcome::Deferred;
                 break;
             }
-            iteration += 1;
-            if iteration > MAX_PAGINATION_ITERATIONS {
-                warn!(target: "Client/AppState", "App state sync for {:?} exceeded {} iterations, aborting", name, MAX_PAGINATION_ITERATIONS);
+            let Some(_page) = pages.next_page() else {
+                warn!(target: "Client/AppState", "App state sync for {:?} exceeded {} iterations, aborting", name, MAX_SYNC_PAGES);
                 // `has_more` is still set, so the persisted version is below the
-                // server's head — which is the definition of deferred, whatever
+                // server's head - which is the definition of deferred, whatever
                 // the reason for stopping. Reporting completion here would have
                 // callers drop the trigger and leave it there for good.
                 //
@@ -2765,7 +2355,7 @@ impl Client {
                 // a later attempt is the only thing that ever fixes it.
                 outcome = SyncOutcome::Deferred;
                 break;
-            }
+            };
             debug!(target: "Client/AppState", "Fetching app state patch batch: name={:?} want_snapshot={want_snapshot} version={} full_sync={} has_more_previous={}", name, state.version, full_sync, has_more);
 
             // See the batched builder: `version` is unconditional, matching
@@ -2880,7 +2470,7 @@ impl Client {
                 // `new_state`, not `state`: the page just applied produced
                 // this version, and `state` still holds the pre-page cursor
                 // until the assignment below. Logging the old version would
-                // attribute the fresh mutations to the cursor they replaced —
+                // attribute the fresh mutations to the cursor they replaced -
                 // the batched path already reports `new_state.version`.
                 self.dispatch_app_state_mutation(
                     &mut m,
@@ -2936,7 +2526,7 @@ impl Client {
 
             state = new_state;
             has_more = list.has_more_patches;
-            // After the first batch, never request a snapshot again — only incremental patches.
+            // After the first batch, never request a snapshot again - only incremental patches.
             want_snapshot = false;
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
         }
@@ -2996,7 +2586,7 @@ impl Client {
             };
             if schedule.sent {
                 debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
-                retry_after = retry_after.saturating_mul(2).min(APP_STATE_KEY_RETRY_MAX);
+                retry_after = next_key_retry(retry_after);
             }
 
             let listener = self.initial_keys_synced_notifier.listen();
@@ -3240,7 +2830,7 @@ impl Client {
     /// iteration cap WA Web uses (`ServerSync.js`, `y = 5`).
     ///
     /// `400`/`404` are fatal and anything else retryable, per
-    /// `WAWebSyncdResponseParser`. All of them are errors here — never `Ok`.
+    /// `WAWebSyncdResponseParser`. All of them are errors here - never `Ok`.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.send_patch", level = "debug", skip_all, fields(name = %collection_name, count = mutations.len()), err(Debug)))]
     pub(crate) async fn send_app_state_patch(
         &self,
@@ -3253,7 +2843,7 @@ impl Client {
         // Held across the whole build-send-resolve cycle: the base version is
         // read at build time and only stops being valid once the send lands, so
         // releasing earlier would let a second verb build on a base this one is
-        // about to consume. Deliberately held over the trailing re-sync too —
+        // about to consume. Deliberately held over the trailing re-sync too -
         // dropping it there would let the next send start from a base the
         // re-sync is about to move, trading a short wait for the 409s this
         // whole path exists to avoid.
@@ -3262,7 +2852,7 @@ impl Client {
         // the send against the sync worker, which writes the same version and
         // mutation-MAC rows: without it, a conflict response for vN could be
         // absorbed while a sync is persisting vN+1, and the interleaved writes
-        // would leave the ltHash disagreeing with the MAC store — the very
+        // would leave the ltHash disagreeing with the MAC store - the very
         // divergence #1156 is about. Waits rather than skipping, and the
         // re-syncs below go through `_inner` because this task already holds
         // the reservation they would otherwise take.
@@ -3340,9 +2930,9 @@ impl Client {
             let resp = self.send_iq(iq).await?;
             let resp = resp.get().to_owned();
             // Absence and malformation are different answers. A response with no
-            // `<sync><collection>` at all carries no per-collection verdict —
+            // `<sync><collection>` at all carries no per-collection verdict -
             // a transport-level failure would have come back as
-            // `<iq type="error">` and been raised by send_iq already — so it is
+            // `<iq type="error">` and been raised by send_iq already - so it is
             // an accepted patch. A collection that IS present but does not parse
             // may well be carrying the rejection, and manufacturing an empty
             // success from it would drop the mutation exactly as before.
@@ -3432,7 +3022,7 @@ impl Client {
     /// builds on the base that actually won.
     ///
     /// Best-effort by design: if the response carried nothing usable (or failed
-    /// to apply — a missing decode key, a bad blob), a plain re-sync is the
+    /// to apply - a missing decode key, a bad blob), a plain re-sync is the
     /// fallback that advances the base. Either way the caller retries; the only
     /// unrecoverable outcome is making no progress, which the attempt cap turns
     /// into an error rather than a silent drop.
@@ -3479,7 +3069,7 @@ impl Client {
                     wacore::telemetry::appstate_mutations(mutations.len() as u64);
                     // Same semantic context as the sync paths: the conflict
                     // absorb runs through the processor, so `new_state` is
-                    // the post-apply cursor and `list.name` the collection —
+                    // the post-apply cursor and `list.name` the collection -
                     // without it these mutations would dispatch with `ctx`
                     // unset and lose their per-mutation line entirely.
                     // A 409 absorb replays what the server sent, snapshot
@@ -3619,30 +3209,14 @@ impl Client {
         name: &str,
         recovery: waproto::whatsapp::SyncdSnapshotRecovery,
     ) {
-        // `WAPatchName::from_str` is infallible: every unrecognised name maps to
-        // `Unknown`, which is one shared reservation slot and one collection
-        // this side has no rules for. Rejecting it explicitly is the difference
-        // between ignoring a name we do not know and applying it under a
-        // reservation that means nothing.
         let patch_name = name.parse::<WAPatchName>().unwrap_or(WAPatchName::Unknown);
-        if patch_name == WAPatchName::Unknown {
-            warn!(
-                target: "Client/AppState",
-                "Snapshot recovery names an unknown collection {name}; ignoring"
-            );
-            return;
-        }
-        // Never asked for, so never applied either. Refusing it at the ask used
-        // to be enough, because a reply had to match an ask; now that one need
-        // not, the block list needs its own refusal here, for the reason the
-        // ask gives.
-        if patch_name == WAPatchName::CriticalBlock {
-            warn!(
-                target: "Client/AppState",
-                "Discarding a snapshot recovery for {name}: the block list is not recovered from the primary"
-            );
-            return;
-        }
+        let admitted = match RecoveryCollection::admit(patch_name) {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                warn!(target: "Client/AppState", "Refusing snapshot recovery for {name}: {reason:?}");
+                return;
+            }
+        };
 
         // The record count WA Web allows a recovery to carry. The byte ceiling
         // bounds the payload, but small records encode in a few bytes each, so
@@ -3654,7 +3228,10 @@ impl Client {
             .ab_props()
             .get_int(wacore::iq::abprops::web::SNAPSHOT_RECOVERY_MAX_MUTATIONS_COUNT_ALLOWED)
             .await;
-        if allowed > 0 && recovery.mutation_records.len() as i64 > allowed {
+        if admitted
+            .admit_records(recovery.mutation_records.len(), allowed)
+            .is_err()
+        {
             warn!(
                 target: "Client/AppState",
                 "Snapshot recovery for {name} carries {} records, over the {allowed} allowed; refusing it",
@@ -3781,7 +3358,7 @@ impl Client {
         // `apply_snapshot_recovery` moves `recovery`: it is the post-apply
         // cursor for the semantic context below. `apply_snapshot_recovery`
         // refuses a version-less recovery, so a missing version here means the
-        // apply below fails — defaulting to 0 keeps the log honest about what
+        // apply below fails - defaulting to 0 keeps the log honest about what
         // was observed.
         let recovery_version = offered;
         match proc
@@ -3869,24 +3446,13 @@ impl Client {
     /// the one collection where being wrong means talking to somebody who was
     /// blocked.
     async fn escalate_to_snapshot_recovery(&self, name: WAPatchName, err: &anyhow::Error) {
-        use wacore::appstate::AppStateError;
-
-        // A snapshot that omits its MAC or key id is refused by the same gate
-        // for the same reason -- unverified records are not applied -- and
-        // leaves the collection just as stuck. WA Web's anti-tampering compares
-        // against a possibly-undefined mac and reaches recovery either way.
-        if !matches!(
-            err.downcast_ref::<AppStateError>(),
-            Some(AppStateError::SnapshotMACMismatch | AppStateError::SnapshotMACMissing)
-        ) {
-            return;
-        }
-        if name == WAPatchName::CriticalBlock {
-            warn!(
-                target: "Client/AppState",
-                "Not asking the primary to rebuild {name:?}: the block list is not recovered this way"
-            );
-            return;
+        match RecoveryRequest::for_error(name, err.downcast_ref()) {
+            RecoveryRequest::NotNeeded => return,
+            RecoveryRequest::BlockList => {
+                warn!(target: "Client/AppState", "Not asking the primary to rebuild {name:?}: the block list is not recovered this way");
+                return;
+            }
+            RecoveryRequest::Eligible => {}
         }
 
         // The rollout gate WA Web reads. Honoured when the server has actually
@@ -3896,12 +3462,14 @@ impl Client {
         // client is not on WhatsApp's rollout and may simply never be sent the
         // prop, and treating silence as "no" would turn the escalation off for
         // everyone it exists to help.
-        if self
-            .ab_props()
-            .get(wacore::iq::abprops::web::ENABLE_PEER_SNAPSHOT_RECOVERY)
-            .await
-            .is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
-        {
+        let allowed = {
+            let rollout = self
+                .ab_props()
+                .get(wacore::iq::abprops::web::ENABLE_PEER_SNAPSHOT_RECOVERY)
+                .await;
+            RecoveryRequest::allowed_by_rollout(rollout.as_deref())
+        };
+        if !allowed {
             warn!(
                 target: "Client/AppState",
                 "Not asking the primary to rebuild {name:?}: the account has peer snapshot recovery turned off"
@@ -3934,14 +3502,14 @@ impl Client {
 /// What one app-state mutation did, as a value rather than a bare bool.
 ///
 /// Private and zero-allocation: every variant borrows nothing and carries only
-/// a `&'static str` — the event it dispatched, or why nothing was emitted.
+/// a `&'static str` - the event it dispatched, or why nothing was emitted.
 /// This is the single vocabulary for the whole dispatch chain: the
 /// sub-dispatchers in `crate::features` return it directly, and the top-level
 /// `dispatch_app_state_mutation` logs it per mutation.
 ///
 /// `Event` means an event (or a persisted internal effect) was applied.
 /// `Malformed` means the command is known but its action payload was absent,
-/// so no event was emitted — still claimed, since no other dispatcher owns
+/// so no event was emitted - still claimed, since no other dispatcher owns
 /// the command. `Skipped` means claimed without an effect for a benign reason
 /// (bad index, redundant state). `Unclaimed` means no dispatcher recognized
 /// the command; the next one should try. `EmptyIndex` is the degenerate case
@@ -3972,11 +3540,11 @@ impl AppStateDispatchOutcome {
     }
 }
 
-/// What counts as unsafe for a log line — anything that can break the
-/// line discipline or drive a terminal — in one place so `sanitize_command`
+/// What counts as unsafe for a log line - anything that can break the
+/// line discipline or drive a terminal - in one place so `sanitize_command`
 /// here and its twin in `wacore-appstate`'s processor can never disagree:
 ///
-/// - C0 + DEL (`\u{0}..=\u{1F}`, `\u{7F}` — which covers `\n\r\t`),
+/// - C0 + DEL (`\u{0}..=\u{1F}`, `\u{7F}` - which covers `\n\r\t`),
 /// - C1 (`\u{80}..=\u{9F}`, including the SS2/CSI-adjacent controls),
 /// - the Unicode line/paragraph separators (`U+2028`/`U+2029`),
 /// - the bidirectional embedding/override controls
@@ -3989,7 +3557,7 @@ impl AppStateDispatchOutcome {
 /// Plain `char::is_control` would also strip `\u{200B}`-style formatting
 /// characters that are harmless in a log; matching the
 /// line/terminal-affecting set explicitly keeps zero-width text intact while
-/// closing the spoofing surface. Keep the processor copy in sync — both are
+/// closing the spoofing surface. Keep the processor copy in sync - both are
 /// covered by the hostile-verb tests.
 fn is_log_unsafe(c: char) -> bool {
     matches!(
@@ -4008,7 +3576,7 @@ fn is_log_unsafe(c: char) -> bool {
 
 /// Renders `index[0]` for a log line. Empty renders `<no-command>`. A verb
 /// no dispatcher claimed renders verbatim only if the protocol declares it
-/// (protocol-known but unhandled, e.g. `settings_sync` — worth naming so
+/// (protocol-known but unhandled, e.g. `settings_sync` - worth naming so
 /// the gap is visible); anything else becomes `unknown=<fingerprint>`.
 /// Routing keys on the raw verb, so unknown commands still reach `Unclaimed`.
 fn render_command(command: &str, outcome: AppStateDispatchOutcome) -> String {
@@ -4028,8 +3596,8 @@ fn render_command(command: &str, outcome: AppStateDispatchOutcome) -> String {
 
 fn sanitize_command(command: &str) -> String {
     const MAX_COMMAND_CHARS: usize = 48;
-    // Single-pass and bounded: sanitize and cap while iterating — memory
-    // O(48), CPU O(49) no matter how long the wire value is — stopping one
+    // Single-pass and bounded: sanitize and cap while iterating - memory
+    // O(48), CPU O(49) no matter how long the wire value is - stopping one
     // char past the cap only to learn whether the ellipsis is needed.
     // Materializing the whole wire string first would let a multi-MB verb
     // dictate the allocation for a ~48-char log token. Kept next to the
@@ -4061,12 +3629,12 @@ fn sanitize_command(command: &str) -> String {
 /// timestamp-like quick-reply ids) are enumerable offline, so a plain hash
 /// would let an observer precompute candidates and match logged prefixes.
 /// The key is generated once per process from OS randomness, so fingerprints
-/// correlate within one run's logs but are meaningless across runs — which is
+/// correlate within one run's logs but are meaningless across runs - which is
 /// exactly the window correlation needs. (Cross-run correlation would require
 /// a persisted secret; deliberately not done: it would turn the log into a
 /// long-lived join key for guessable ids.)
 ///
-/// Module-private like every other projection here — except the
+/// Module-private like every other projection here - except the
 /// sub-dispatchers reuse it for their own WARNs (see the re-export through
 /// `crate::client`): a malformed wire value must never reach the log
 /// verbatim either.
@@ -4092,7 +3660,7 @@ pub(crate) fn fingerprint_id(id: &str) -> String {
 
 /// The kind a single index element has for logging: either a JID-shaped
 /// account reference or an opaque identifier. Decided by schema position,
-/// never by sniffing the value for `@` — an opaque id may legally contain
+/// never by sniffing the value for `@` - an opaque id may legally contain
 /// one (e.g. a caller-provided label id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexLogKind {
@@ -4110,13 +3678,13 @@ enum IndexLogKind {
 /// of the account. Typed, not stringly: callers holding a validated `Jid`
 /// redact through here instead of re-rendering it into the log.
 ///
-/// Module-private like every other projection here — except the
+/// Module-private like every other projection here - except the
 /// sub-dispatchers reuse it for their own `debug!`s (see the re-export
 /// through `crate::client`): an outgoing action log must never print the
 /// account it acts on either.
 pub(crate) fn redact_jid(jid: &Jid) -> String {
     use std::fmt::Write;
-    // `Server::as_str` is a static table — no wire text reaches the line —
+    // `Server::as_str` is a static table - no wire text reaches the line -
     // so the surviving server half needs no sanitization, and the masked
     // user half is a fixed literal.
     let server = jid.server.as_str();
@@ -4131,7 +3699,7 @@ pub(crate) fn redact_jid(jid: &Jid) -> String {
 /// a value that parses as a JID with a known server redacts to
 /// `…@server`, anything else (corrupt wire data, a future shape, an opaque
 /// value where a JID was expected) fingerprints instead of leaking verbatim.
-/// Parsing — not `contains('@')` — is the trust boundary: `x@CUSTOMER_ID`
+/// Parsing - not `contains('@')` - is the trust boundary: `x@CUSTOMER_ID`
 /// has an `@` but is not a JID, and must never keep its suffix. The `"0"`
 /// participant sentinel passes through: it means "no participant", not an
 /// identifier.
@@ -4158,7 +3726,7 @@ fn redact_jid_or_fingerprint(arg: &str) -> String {
 ///
 /// Unknown commands are conservative: the verb plus redacted/fingerprinted
 /// elements, with no positional labels invented for a shape nobody declared
-/// and — critically — no assumption that `index[1]` is a JID. Any element
+/// and - critically - no assumption that `index[1]` is a JID. Any element
 /// that is not JID-shaped fingerprints, so an opaque
 /// TRACE must never serialize `m.index` verbatim: past the target it can
 /// carry chat JIDs, message ids and participant JIDs, which would bypass
@@ -4188,7 +3756,7 @@ fn redacted_index(
         // `from_me=1`, never a fingerprint), `participant` a `Jid` (the
         // `"0"` absent-participant sentinel passes through). Truncating
         // here would leave `"1"` to the fallback and read the same slot
-        // as `"0"`/`id#…` depending on its value — semantically backwards.
+        // as `"0"`/`id#…` depending on its value - semantically backwards.
         "label_message" => &[Opaque, Jid, Opaque, Flag, Jid],
         "label_jid" => &[Opaque, Jid],
         "call_log" => &[Jid, Opaque, Flag],
@@ -4197,7 +3765,7 @@ fn redacted_index(
         // `[cmd, chat, deleteMedia]` and
         // `[cmd, chat, deleteStarred, deleteMedia]`. Declared as `Flag`
         // so TRACE renders `delete_media=1` instead of fingerprinting
-        // `"1"` while `"0"` passes through — the old `&[Jid]` shape
+        // `"1"` while `"0"` passes through - the old `&[Jid]` shape
         // left `"1"` to the fallback and read `false`/`true` as
         // `"0"`/`id#…`, which is semantically backwards.
         "deleteChat" => &[Jid, Flag],
@@ -4272,7 +3840,7 @@ fn redacted_index(
             out.push(render(kind, label, arg));
         } else {
             // Beyond the declared shape (or an unknown command): classify by
-            // element — JID-parsable redacts, anything else fingerprints —
+            // element - JID-parsable redacts, anything else fingerprints -
             // so a future shape leaks nothing either way.
             out.push(redact_jid_or_fingerprint(arg));
         }
@@ -4285,7 +3853,7 @@ fn redacted_index(
 
 /// Render the mutation's routing targets for the semantic line, command-aware
 /// like [`redacted_index`]: JID positions redact, opaque ids fingerprint, so
-/// caller-provided ids (quick-reply ids, label ids — free-form strings via
+/// caller-provided ids (quick-reply ids, label ids - free-form strings via
 /// the public API) never print whole on the DEBUG line either. Multi-target
 /// commands join with spaces (`label=id#… chat=…@g.us`), which also
 /// fixes `label_jid` previously showing only the label id as `target` while
@@ -4429,7 +3997,7 @@ fn mutation_effect_detail(m: &crate::appstate_sync::Mutation) -> Option<Mutation
         // (schemas `DELETE_CHAT`/`CLEAR_CHAT`, dispatcher reads them the
         // same way): the DEBUG line must answer "what was actually
         // deleted", not just which chat. Missing element means the
-        // sender omitted it — same defaults as dispatch (`deleteChat`
+        // sender omitted it - same defaults as dispatch (`deleteChat`
         // defaults media to true, `clearChat` defaults both to false).
         "deleteChat" => v.delete_chat_action.as_option().map(|_| {
             MutationEffectDetail::Bool("delete_media", m.index.get(2).is_none_or(|f| f != "0"))
@@ -4488,7 +4056,7 @@ fn mutation_effect_detail(m: &crate::appstate_sync::Mutation) -> Option<Mutation
 /// Emit the semantic per-mutation line.
 ///
 /// DEBUG carries collection, version/cursor, operation, command, redacted
-/// target, scalar effect and outcome — everything the consumer asked for.
+/// target, scalar effect and outcome - everything the consumer asked for.
 /// TRACE adds the full index, ordinal, timestamp and handler. WARN is reserved
 /// for a known command whose expected payload is absent (protocol drift), and
 /// is emitted by the caller when the outcome is `Malformed`. Never the
@@ -4516,7 +4084,7 @@ fn log_mutation_dispatched(
     // Exactly one record per mutation, at exactly one level. Live sync reports
     // at DEBUG (the processor aggregate plus one line per mutation); full sync
     // replays whole collections, so the aggregate stays DEBUG and each
-    // mutation drops to TRACE. Every path — including empty-index — routes
+    // mutation drops to TRACE. Every path - including empty-index - routes
     // through here, so the policy holds everywhere by construction.
     // `log_full_sync` is the *logging* mode only: event provenance travels
     // separately (see `dispatch_app_state_mutation_inner`), so a snapshot
@@ -4542,7 +4110,7 @@ fn log_mutation_dispatched(
     let command = m.index.first().map(String::as_str).unwrap_or("");
     // `cursor=` names the page end cursor explicitly: the page concatenates
     // snapshot + patches and the processor returns one final state, so this
-    // is the cursor the page ended at — not each mutation's birth version.
+    // is the cursor the page ended at - not each mutation's birth version.
     // Per-patch `Decoded … vN` lines keep the exact granularity.
     // Untrusted verb slot: claimed commands render, anything unclaimed
     // becomes `unknown=id#…`. Routing keys on the raw verb (`Unclaimed`).
@@ -4567,8 +4135,8 @@ fn log_mutation_dispatched(
     line.push_str(&format!(" -> {}", outcome.effect()));
     // One record, one level: DEBUG for live, TRACE for full sync (see the gate
     // at the top of this function). TRACE carries the redacted projection of
-    // the index — never `m.index` verbatim, whose tail can hold chat JIDs,
-    // message ids and participant JIDs — and the DEBUG record carries no index
+    // the index - never `m.index` verbatim, whose tail can hold chat JIDs,
+    // message ids and participant JIDs - and the DEBUG record carries no index
     // at all, so enabling TRACE never duplicates a mutation's line at two
     // levels and never bypasses the redaction. `log_full_sync` reports the
     // logging mode, not event provenance: a snapshot replayed at TRACE is
@@ -4646,8 +4214,8 @@ impl Client {
     /// can assert on it without parsing logs.
     ///
     /// The normal path: event provenance and logging mode agree. The 409
-    /// conflict absorb is the exception — it replays a snapshot at TRACE
-    /// while keeping `event_full_sync=false` — and calls
+    /// conflict absorb is the exception - it replays a snapshot at TRACE
+    /// while keeping `event_full_sync=false` - and calls
     /// `dispatch_app_state_mutation_inner` directly for that.
     pub(crate) async fn dispatch_app_state_mutation(
         &self,
@@ -4664,7 +4232,7 @@ impl Client {
     /// only selects the per-mutation log level (DEBUG vs TRACE). They agree
     /// on every path except the 409 conflict absorb, which replays a
     /// snapshot's worth of mutations at TRACE volume without claiming the
-    /// events came from a full sync — the base passed `false` there, and
+    /// events came from a full sync - the base passed `false` there, and
     /// this PR is observability-only, so the events must keep saying
     /// `false` too. Separate names so the two can never be confused again.
     async fn dispatch_app_state_mutation_inner(
@@ -4681,7 +4249,7 @@ impl Client {
         // cursor there is no line to write, and without the level there is no
         // reader. Computed once, before dispatch, so the scalar capture below
         // and the `format!`s inside the logger cost nothing when observability
-        // is off — a full-sync snapshot can carry thousands of mutations.
+        // is off - a full-sync snapshot can carry thousands of mutations.
         // Gated on the *logging* mode: a snapshot replayed at TRACE volume
         // still carries `event_full_sync=false` on the event.
         let wants_semantic_log = ctx.is_some()
@@ -4754,7 +4322,7 @@ impl Client {
             return AppStateDispatchOutcome::EmptyIndex;
         }
 
-        // NCT salt sync — handles both "set" (store salt) and "remove" (clear salt).
+        // NCT salt sync - handles both "set" (store salt) and "remove" (clear salt).
         // Source: WAWebNctSaltSync, syncd collection RegularHigh, action "nct_salt_sync".
         // Only the byte count reaches the log; the salt itself never does.
         if m.index[0] == "nct_salt_sync" {
@@ -5153,8 +4721,8 @@ mod tests {
 
     /// JID redaction keeps routing answerable without leaking accounts:
     /// a value that parses as a JID with a known server redacts to
-    /// `…@server` regardless of user length — even 8 retained digits of an
-    /// 11-digit number leave ~1,000 candidates — while anything else
+    /// `…@server` regardless of user length - even 8 retained digits of an
+    /// 11-digit number leave ~1,000 candidates - while anything else
     /// fingerprints whole instead of leaking a suffix verbatim. The
     /// `"0"` participant sentinel passes through: it means "no
     /// participant", not an identifier.
@@ -5195,7 +4763,7 @@ mod tests {
         assert_eq!(redact_jid_or_fingerprint("0"), "0");
     }
 
-    /// Parsing — not `contains('@')` — is the trust boundary, and it must
+    /// Parsing - not `contains('@')` - is the trust boundary, and it must
     /// be character-safe for any (unvalidated, JSON-decoded) input: a
     /// multibyte user can never land a byte slice inside a code point, and
     /// a control character smuggled into either half can neither forge log
@@ -5210,7 +4778,7 @@ mod tests {
         );
         for c in ['\n', '\u{85}', '\u{2028}', '\u{202E}'] {
             // A control char anywhere in the value must not survive into
-            // the line — either the value redacts to a fixed server that
+            // the line - either the value redacts to a fixed server that
             // cannot carry it, or it fingerprints whole.
             for value in [
                 format!("user{c}name@s.whatsapp.net"),
@@ -5228,14 +4796,14 @@ mod tests {
     /// hold chat JIDs, message ids and participant JIDs.
     ///
     /// Fingerprints are HMAC-SHA256 prefixes under a per-process random
-    /// key: nothing of the input leaks — not even for short ids — while the
+    /// key: nothing of the input leaks - not even for short ids - while the
     /// same id stays correlatable across lines within this process.
     #[test]
     fn fingerprint_id_masks_short_and_long_ids_stably() {
         // Keyed by a process-local secret: stable within this run (so lines
         // correlate), meaningless across runs (so offline enumeration of
         // low-entropy ids buys nothing). Assert shape + stability + masking,
-        // never a fixed digest — the key is random per process.
+        // never a fixed digest - the key is random per process.
         for id in ["MSGID123", "call-42", "abc"] {
             let fp = fingerprint_id(id);
             assert!(fp.starts_with("id#"), "{id} fingerprints, got {fp}");
@@ -5397,7 +4965,7 @@ mod tests {
     /// `deleteChat`/`clearChat` carry their destructive flags in the index
     /// tail, so TRACE must name them: `delete_media=1` instead of a bare
     /// `id#…` (the old `&[Jid]` shape left `"1"` to the JID-or-fingerprint
-    /// fallback, which reads `false`/`true` as `"0"`/`id#…` — backwards).
+    /// fallback, which reads `false`/`true` as `"0"`/`id#…` - backwards).
     /// Labeled `"0"`/`"1"` flags (`from_me`, `writer_flag`) render labeled
     /// too; anything else in a flag slot is opaque wire data and
     /// fingerprints.
@@ -5510,7 +5078,7 @@ mod tests {
     /// `participant`) after the label/chat/msg triple: `from_me` is a
     /// declared flag rendering `from_me=1` (never a fingerprint), the
     /// participant redacts as a JID with the `"0"` sentinel passing
-    /// through — the same positions star already models.
+    /// through - the same positions star already models.
     #[test]
     fn redacted_index_models_label_message_tail() {
         use crate::appstate_sync::Mutation;
@@ -5553,7 +5121,7 @@ mod tests {
 
     /// The line renders `cursor=`, not `@`: the version is the page end
     /// cursor (snapshot + patches concatenate), never each mutation's birth
-    /// version — per-patch `Decoded … vN` lines keep that granularity.
+    /// version - per-patch `Decoded … vN` lines keep that granularity.
     #[test]
     fn mutation_line_names_the_page_end_cursor() {
         let cursor = MutationLine {
@@ -5687,7 +5255,7 @@ mod tests {
     ///
     /// The split-dispatch contract behind this: `event_full_sync=false` +
     /// `log_full_sync=true` (the 409 snapshot-absorb combination) must keep
-    /// `ArchiveUpdate.from_full_sync == false` — logging volume never
+    /// `ArchiveUpdate.from_full_sync == false` - logging volume never
     /// rewrites event provenance. Covered by
     /// `snapshot_conflict_logging_does_not_change_event_full_sync_provenance`
     /// at the bottom of this module, which drives
@@ -5948,7 +5516,7 @@ mod tests {
     /// Neither retry scheduler may keep the client alive while it sleeps.
     ///
     /// The backoff doubles to an hour, so a strong reference held across it
-    /// pins the whole graph — caches, stores, the persistence manager — and
+    /// pins the whole graph - caches, stores, the persistence manager - and
     /// defers the `Drop` that signals shutdown, for as long after the
     /// application let go of the client. Both loops re-acquire a strong
     /// reference for the round they are about to run and release it again.
@@ -6162,15 +5730,15 @@ mod tests {
 // won. WA Web reads exactly that (`WAWebSyncdResponseParser`, fn `h`) and maps
 // it onto `CollectionState.Conflict{,HasMore}`; the collection then goes
 // through `applyAppStateSyncResponse` like any other, and `serverSync` re-queues
-// it for another round as long as pending mutations remain — so the mutation is
+// it for another round as long as pending mutations remain - so the mutation is
 // re-sent on the winner's base instead of being dropped. `400`/`404` map to
 // `ErrorFatal`, anything else to `ErrorRetry`.
 //
 // These tests pin what the send path must make of each response shape: a 409 it
 // can resolve (rebuild and resend), a 409 it cannot (an error, after exhausting
 // the rebuild attempts), a fatal code (an error, not retried), and a response
-// carrying no collection verdict at all (accepted). Discarding the response —
-// which is what made a 409 indistinguishable from success — fails all four.
+// carrying no collection verdict at all (accepted). Discarding the response -
+// which is what made a 409 indistinguishable from success - fails all four.
 #[cfg(test)]
 mod send_patch_response_tests {
     use super::*;
@@ -6262,7 +5830,7 @@ mod send_patch_response_tests {
     const COLLECTION: &str = "regular_low";
 
     /// Answers every IQ the client writes, in order, with whatever `reply`
-    /// returns for it — `Some(code)` for a `<collection type="error">`, `None`
+    /// returns for it - `Some(code)` for a `<collection type="error">`, `None`
     /// for a clean result. Runs forever: callers race it against the send, so a
     /// send that stops writing simply drops this future.
     ///
@@ -6402,13 +5970,13 @@ mod send_patch_response_tests {
     }
 
     /// A 409 means the patch was built on a stale base and did NOT land. A
-    /// server that keeps rejecting must end as an error, never as success — a
+    /// server that keeps rejecting must end as an error, never as success - a
     /// `markChatAsRead` that silently lost must not be reported as done.
     ///
     /// The re-sync between attempts is answered cleanly here, so each rebuild
     /// starts from a base that may have moved and the attempts are worth
     /// spending. When the re-sync fails, is deferred, or is refused, see the
-    /// three `a_conflict_whose_resync_*` tests — those stop at the first attempt.
+    /// three `a_conflict_whose_resync_*` tests - those stop at the first attempt.
     #[tokio::test]
     async fn unresolvable_conflict_is_not_reported_as_success() {
         // attempt 0 is the re-sync between patches; only the patches conflict.
@@ -6638,8 +6206,8 @@ mod send_patch_response_tests {
     }
     /// Production symptom: `regular_low` conflicted on v0, the re-sync that
     /// would have moved the base answered `snapshot MAC mismatch`, and the send
-    /// spent all five attempts re-asking the same question — holding the
-    /// collection's sync reservation for the whole run — before reporting the
+    /// spent all five attempts re-asking the same question - holding the
+    /// collection's sync reservation for the whole run - before reporting the
     /// `markChatAsRead` lost.
     ///
     /// A recovery that failed leaves the base exactly where the refused patch
@@ -6783,7 +6351,7 @@ mod send_patch_response_tests {
         );
     }
 
-    /// 400/404 are `ErrorFatal` in WA Web and `ErrAppStateUpdate` in whatsmeow —
+    /// 400/404 are `ErrorFatal` in WA Web and `ErrAppStateUpdate` in whatsmeow -
     /// never success, and never retried.
     #[tokio::test]
     async fn fatal_collection_error_is_not_reported_as_success() {
@@ -6801,7 +6369,7 @@ mod sync_in_flight_tests {
     use super::*;
 
     /// A consumer-issued full sync must not run alongside a sync already
-    /// writing the collection's version and mutation MACs — and must not be
+    /// writing the collection's version and mutation MACs - and must not be
     /// dropped either, since the snapshot it asks for is not what an
     /// incremental sync in flight is fetching.
     #[tokio::test]
@@ -6955,7 +6523,7 @@ mod sync_in_flight_tests {
             })
         };
 
-        // A parked listener is proof the waiter reached its await point — the
+        // A parked listener is proof the waiter reached its await point - the
         // observable a "still waiting" assertion needs instead of a sleep.
         crate::test_utils::poll_until("the waiter to park on the registry", || {
             registry.released.total_listeners() >= 1
@@ -6984,7 +6552,7 @@ pub(crate) mod batched_sync_outcome_tests {
     use wacore_binary::node::Node;
 
     /// One `<iq result>` answering a whole batch, with each collection either
-    /// clean or carrying an `<error code>` — the shape
+    /// clean or carrying an `<error code>` - the shape
     /// `WAWebSyncdResponseParser` reads.
     pub(crate) fn batch_result(request_id: &str, collections: &[(&str, Option<&str>)]) -> Node {
         let children: Vec<Node> = collections
@@ -7058,7 +6626,7 @@ pub(crate) mod batched_sync_outcome_tests {
     }
 
     /// A refused collection used to be logged and dropped, and the batch still
-    /// reported success — which the initial bootstrap reads as permission to
+    /// reported success - which the initial bootstrap reads as permission to
     /// dispatch Connected.
     #[tokio::test]
     async fn a_refused_collection_is_reported_fatal_not_synced() {
@@ -7078,7 +6646,7 @@ pub(crate) mod batched_sync_outcome_tests {
 
     /// A retryable collection is done for this run. WA Web routes ErrorRetry to
     /// `doneCollections`, never to `refetchCollections`, so it must not be
-    /// re-asked inside the same loop — with a 500-iteration cap that would mean
+    /// re-asked inside the same loop - with a 500-iteration cap that would mean
     /// hammering a failing collection 500 times.
     #[tokio::test]
     async fn a_retryable_collection_is_not_refetched_in_the_same_run() {
@@ -7249,7 +6817,7 @@ mod batched_sync_reconciliation_tests {
 
     /// A `<sync>` that simply leaves a requested collection out parses fine, so
     /// nothing used to record it and `all_synced()` reported a batch that never
-    /// covered it — the same false success this module exists to stop.
+    /// covered it - the same false success this module exists to stop.
     #[tokio::test]
     async fn a_collection_the_response_omits_is_not_reported_synced() {
         let (outcome, _) = sync_against(
@@ -7300,7 +6868,7 @@ mod batched_sync_reconciliation_tests {
     async fn a_wait_that_runs_out_reports_the_collection_retryable() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
         // A patch send is never equivalent work, so the batched sync waits for
-        // it rather than skipping — which is what puts the bound in play.
+        // it rather than skipping - which is what puts the bound in play.
         let _held = client
             .app_state_syncing
             .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
@@ -7403,8 +6971,8 @@ mod background_report_tests {
 
     /// A background sync awaits a round trip before it reports, so its outcome
     /// can belong to a socket that has since been replaced. Publishing it would
-    /// hand a consumer a refusal whose documented response — logout, or forcing
-    /// a recovery — would land on the healthy session that took its place.
+    /// hand a consumer a refusal whose documented response - logout, or forcing
+    /// a recovery - would land on the healthy session that took its place.
     #[tokio::test]
     async fn an_outcome_from_a_retired_connection_is_not_published() {
         let client = crate::test_utils::create_test_client_with_name("bg-report-gen").await;
@@ -7479,7 +7047,7 @@ mod retry_gate_tests {
     }
 
     // Not covered: that the scheduler refuses to run for a retired generation.
-    // Two attempts at it passed with the guard removed — the gate stays armed
+    // Two attempts at it passed with the guard removed - the gate stays armed
     // because the wrongly-attempted sync fails anyway on a socketless client,
     // and the attempt never reaches the capturing transport either. Asserting
     // on the gate or on the wire both hold for the wrong reason, and a test
@@ -7662,7 +7230,7 @@ mod request_hygiene_tests {
     }
 
     /// Nothing reserved a collection we did not ask for, so applying it can
-    /// interleave with a concurrent writer for that collection — and it would
+    /// interleave with a concurrent writer for that collection - and it would
     /// dispatch mutations nobody requested.
     #[tokio::test]
     async fn an_unrequested_collection_in_the_response_is_dropped() {
@@ -7688,8 +7256,8 @@ mod deadline_tests {
     /// An expired deadline stops the batch before it reserves anything, so no
     /// collection is reported synced and nothing reaches the wire.
     ///
-    /// Covers the pre-reservation check only. The second check — after the IQ
-    /// returns and before the response is applied — needs a deadline that
+    /// Covers the pre-reservation check only. The second check - after the IQ
+    /// returns and before the response is applied - needs a deadline that
     /// expires mid-round, which takes a responder driving a paused clock; that
     /// path is unasserted.
     #[tokio::test]
@@ -7756,7 +7324,7 @@ mod sync_scope_tests {
     /// one must not touch it in either direction: clearing lets the live
     /// connection skip a bootstrap it still needs, arming costs it one it does
     /// not. Routing every write through `settle_bootstrap` is what makes that
-    /// check impossible to forget — it was forgotten twice when it was the
+    /// check impossible to forget - it was forgotten twice when it was the
     /// caller's job.
     #[tokio::test]
     async fn a_retired_scope_cannot_move_the_bootstrap_gate() {
@@ -7787,7 +7355,7 @@ mod sync_scope_tests {
         assert!(!client.needs_initial_full_sync.is_armed());
     }
 
-    /// An expired scope still owns its connection, so it may settle the gate —
+    /// An expired scope still owns its connection, so it may settle the gate -
     /// running out of time is exactly when the bootstrap needs to stay armed.
     #[tokio::test]
     async fn an_expired_scope_may_still_arm_the_gate() {
@@ -7844,7 +7412,7 @@ mod task_retry_tests {
     /// without contacting the server, and `expected_disconnect` makes that guard
     /// true for an ordinary reconnect as well as a stop. A retry that attempted
     /// there would read the no-op as a completed sync and drop the consumer's
-    /// request — a `full_sync` snapshot included — without ever asking for it.
+    /// request - a `full_sync` snapshot included - without ever asking for it.
     #[tokio::test]
     async fn a_planned_reconnect_is_not_a_completed_sync() {
         let client = crate::test_utils::create_test_client_with_name("task-retry-reconnect").await;
@@ -7887,7 +7455,7 @@ mod apply_boundary_tests {
     /// `process_one_patch_list` persists the version and mutation MACs before it
     /// returns, so once a collection is applied its cursor has moved and the
     /// server will not send those mutations again. Declining it after that point
-    /// loses them for good — `setting_pushName` and the NCT salt included — so
+    /// loses them for good - `setting_pushName` and the NCT salt included - so
     /// the admission check has to sit before the apply, and dispatching after it
     /// is not optional.
     ///
@@ -7994,8 +7562,8 @@ mod bootstrap_gate_tests {
     /// `current_generation` is a sample, and the tag is shared with `settle`. An
     /// unconditional store could lower a tag a newer connection had already set,
     /// which is the one way arming could make the gate *easier* to clear than it
-    /// was. It also broke the rule `settle_bootstrap` leans on — that the tag
-    /// only ever moves forward — for one of the two writers.
+    /// was. It also broke the rule `settle_bootstrap` leans on - that the tag
+    /// only ever moves forward - for one of the two writers.
     #[test]
     fn pairing_never_lowers_the_gate() {
         let gate = BootstrapGate::new(false);
@@ -8054,7 +7622,7 @@ mod lifecycle_signal_tests {
         client.clear_expected_session_disconnect();
 
         // Turning auto-reconnect off is a preference an application may express
-        // on a healthy connection — "do not come back after this one ends" — and
+        // on a healthy connection - "do not come back after this one ends" - and
         // the run loop does not act on it until the socket exits. On its own it
         // says nothing about the session being over, so the supervision loop has
         // to be up for the scenario to be the one described.
@@ -8065,8 +7633,8 @@ mod lifecycle_signal_tests {
             "a reconnect preference is not a verdict on the current session"
         );
 
-        // The stream errors that really do end one — conflict, 516, an
-        // unrecoverable connect failure — set both, and the pair is what
+        // The stream errors that really do end one - conflict, 516, an
+        // unrecoverable connect failure - set both, and the pair is what
         // separates them from the preference above.
         client.expect_session_disconnect();
         assert!(client.is_terminal());
@@ -8117,7 +7685,7 @@ mod connection_guard_tests {
     /// Not a claim about direct-connect clients. `connect()` without `run()`
     /// leaves `is_running` false, and `send_and_wait_iq` rejects every IQ in
     /// that state (`request.rs`), so no such client can reach the server at all
-    /// — for app state or anything else. An earlier version of this test
+    /// - for app state or anything else. An earlier version of this test
     /// asserted the sync errored and called that support; it errored one layer
     /// down, for that reason, and proved nothing.
     #[tokio::test]
@@ -8189,7 +7757,7 @@ mod await_connection_tests {
 
         // Both stores that `handle_success` makes, in that order: the session,
         // then the generation it is authenticated under. Only the pair is an
-        // answer — the marker alone would leave the wait on a socket that has
+        // answer - the marker alone would leave the wait on a socket that has
         // not authenticated, which is the state above.
         client.set_logged_in_for_test(true, Ordering::Relaxed);
         client.authenticated_generation.store(
@@ -8212,7 +7780,7 @@ mod await_connection_tests {
     ///
     /// Shutdown alone has to end it. An earlier version of this test nudged
     /// `socket_ready_notifier` afterwards and passed on that nudge, hiding a wait
-    /// that in production had nothing left to wake it — no socket is ever
+    /// that in production had nothing left to wake it - no socket is ever
     /// announced again after a shutdown, and the parked task holds the
     /// `Arc<Client>` whose drop would otherwise have been the way out.
     #[tokio::test]
@@ -8318,8 +7886,8 @@ mod await_connection_tests {
         );
     }
 
-    /// A direct-connect client is not finished — its connection is fine and its
-    /// application may still use it — but no `<success>` will ever arrive without
+    /// A direct-connect client is not finished - its connection is fine and its
+    /// application may still use it - but no `<success>` will ever arrive without
     /// a reader, so waiting for one is waiting forever.
     #[tokio::test]
     async fn a_client_without_a_reader_is_not_worth_waiting_for() {
@@ -8360,7 +7928,7 @@ mod sync_outcome_tests {
 
     /// The case every lifecycle-flag proxy missed, because it is the one state
     /// none of them modelled: rate-limited, still connected, still supervised,
-    /// no `expected_disconnect` and no generation change — and no session.
+    /// no `expected_disconnect` and no generation change - and no session.
     ///
     /// `Ok(())` here read as a completed sync, and the caller returned. The
     /// trigger was consumed by then and nothing asks a second time.
@@ -8424,7 +7992,7 @@ mod sync_outcome_tests {
 
         // The window is now closed at the source rather than ordered around:
         // `can_reach_server()` rejects a socket marked for retirement, and every
-        // route into `is_terminal()` marks one — `expected_disconnect` here,
+        // route into `is_terminal()` marks one - `expected_disconnect` here,
         // `is_running` cleared by shutdown, a dead socket for the run loop's
         // exit. The ordering stays as belt and braces; this is what makes it
         // moot, and what fails if the retirement check is dropped.
@@ -8451,7 +8019,7 @@ mod sync_outcome_tests {
 
         // First half of the window: `handle_success` has set `is_logged_in` and
         // has not yet incremented the generation. The marker here is whatever
-        // the constructor left, unretouched — and a marker that starts at a real
+        // the constructor left, unretouched - and a marker that starts at a real
         // generation equals the one a fresh client is on, so equality alone
         // admits the window on the very first connection.
         client.set_logged_in_for_test(true, Ordering::Relaxed);
@@ -8488,7 +8056,7 @@ mod sync_owed_tests {
     /// Only a completed sync discharges the request.
     ///
     /// The first version of this seam listed the ways to fail and requeued for
-    /// those — which put the deferral next to an `Err` branch that still only
+    /// those - which put the deferral next to an `Err` branch that still only
     /// logged, so a connection lost while the collection IQ was in flight was
     /// reported by `send_iq` as an error and dropped there. Every list of
     /// failure modes written so far has been one short; this asks the other
@@ -8507,7 +8075,7 @@ mod sync_owed_tests {
 mod terminal_wake_tests {
     use super::*;
 
-    /// A fatal stream error — conflict, 516, 401, 409 — makes the client
+    /// A fatal stream error - conflict, 516, 401, 409 - makes the client
     /// terminal by setting two flags and then firing only the per-connection
     /// shutdown. Nothing else on that path announces anything.
     ///
@@ -8553,7 +8121,7 @@ mod reconnect_wake_tests {
     ///
     /// The wake carries no verdict: it only says the state is worth re-reading.
     /// A parked waiter is parked *because* `can_reach_server()` was false, and
-    /// nothing about a teardown makes it true — so the re-read parks it again.
+    /// nothing about a teardown makes it true - so the re-read parks it again.
     ///
     /// The reverse case cannot arise either. For the wake to release a waiter
     /// onto a dying socket, the state would have to go unusable → usable while
@@ -8613,8 +8181,8 @@ mod retiring_socket_tests {
     ///
     /// `reconnect_immediately()` sets `expected_disconnect` before its bounded
     /// flushes and closes the transport only afterwards. Every other signal
-    /// still reads healthy through that window — socket up, session
-    /// authenticated, generation final — so a wait released there hands its IQ
+    /// still reads healthy through that window - socket up, session
+    /// authenticated, generation final - so a wait released there hands its IQ
     /// to a connection the run loop has already decided to retire. The server
     /// answers, `handle_success` on the replacement retires the scope, the
     /// answer is dropped and the attempt is charged anyway.
@@ -8659,8 +8227,8 @@ mod batched_attempt_tests {
 
     /// Only a round that sent a collection IQ may spend an attempt.
     ///
-    /// The first version of this asked the outcome buckets — "anything in
-    /// `synced`, `fatal` or `retryable` means the wire was reached" — and that
+    /// The first version of this asked the outcome buckets - "anything in
+    /// `synced`, `fatal` or `retryable` means the wire was reached" - and that
     /// is false. `retryable` also collects the collections a scope loss or a
     /// `ReservationSkip::WaitTimedOut` dropped *before* the send, and the
     /// timeout is exactly the case this predicate exists for: a long patch send
@@ -8699,7 +8267,7 @@ mod batched_attempt_tests {
         assert!(!BatchedSyncOutcome::default().reached_server());
 
         // The send is the only thing that sets it, and it survives whatever the
-        // response turns out to be — including an error, which spent the
+        // response turns out to be - including an error, which spent the
         // attempt just as much as an answer did.
         let mut sent = BatchedSyncOutcome {
             retryable: vec![WAPatchName::Regular],
@@ -9644,7 +9212,7 @@ mod critical_bootstrap_tests {
     }
 
     /// A 409 conflict absorb replays a snapshot's worth of mutations at TRACE
-    /// volume — but the events it emits are conflict resolutions, not a full
+    /// volume - but the events it emits are conflict resolutions, not a full
     /// sync. The base passed `event_full_sync=false` here unconditionally,
     /// and this PR is observability-only, so the split dispatch must keep
     /// `ArchiveUpdate.from_full_sync == false` while `log_full_sync=true`.

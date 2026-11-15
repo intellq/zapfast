@@ -1,5 +1,5 @@
 //! Inbound commit batcher: accumulates decrypted messages during the offline
-//! drain and commits them per batch — pending-inbound buffer, Signal-cache
+//! drain and commits them per batch - pending-inbound buffer, Signal-cache
 //! flush, durability hook, event dispatch and acks all amortize over the
 //! batch. Mirrors WA Web's `MessageProcessorCache` (`createSnapshot`: bulk
 //! message-table write → bulk signal-store commit → aggregate receipts), with
@@ -19,7 +19,7 @@ use wacore::store::traits::{
 };
 use wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
 
-/// WA Web `web_message_processing_cache_size` (400) — the snapshot flush
+/// WA Web `web_message_processing_cache_size` (400) - the snapshot flush
 /// granularity, distinct from the 200-msg offline *pull* size.
 const MAX_BATCH_MESSAGES: usize = 400;
 /// Byte cap so a media-heavy backlog cannot hold multi-MB protos in memory
@@ -140,7 +140,7 @@ pub(crate) struct InboundCommitBatcher {
     /// Set when the end-of-drain flush could not commit its tail: the guard
     /// restored the entries, and switching to live mode anyway would let the
     /// per-stanza full-cache Signal flush persist their ratchet advances with
-    /// no durable rows — redelivery would then be acked as duplicates. The
+    /// no durable rows - redelivery would then be acked as duplicates. The
     /// batcher stays in drain mode instead (entries keep batching, the flush
     /// timer retries the commit) and the next durable flush completes the
     /// deferred transition.
@@ -157,7 +157,7 @@ pub(crate) struct InboundCommitBatcher {
     #[cfg(test)]
     pub(crate) fail_flushes: std::sync::atomic::AtomicBool,
     /// Reusable encode arena for drain commits, which the processing permit
-    /// already serializes — so this lock is never contended there. Live
+    /// already serializes - so this lock is never contended there. Live
     /// commits use a local buffer instead: sharing it would serialize
     /// concurrent live-path hook calls that could previously overlap. Release
     /// this buffer when the drain finishes; live traffic cannot reuse it.
@@ -238,7 +238,7 @@ impl InboundCommitBatcher {
     /// `MAX_BATCH_BYTES` of decoded protos, two orders of magnitude above every
     /// other collection in the report. The byte figure is the same
     /// `message_encoded_len` sum the flush threshold is compared against, so it
-    /// is a proxy for the decoded footprint, not a measurement of it — the
+    /// is a proxy for the decoded footprint, not a measurement of it - the
     /// decoded `wa::Message` graph is larger than its wire form.
     ///
     /// Two exclusions, both deliberate:
@@ -246,8 +246,8 @@ impl InboundCommitBatcher {
     /// - **A batch inside its commit.** [`Self::take`] empties this state
     ///   before `commit_inbound_batch` awaits the backend, the Signal flush and
     ///   the durability hook, all of which still hold the messages. Counting
-    ///   them would mean re-encoding the batch to price it on the commit path —
-    ///   real work on the receive path to sharpen a report — so this reads
+    ///   them would mean re-encoding the batch to price it on the commit path -
+    ///   real work on the receive path to sharpen a report - so this reads
     ///   "waiting to be committed", not "resident". `has_entries` draws the
     ///   same line, for the same reason.
     /// - **The reusable encode arena.** Scratch capacity is reused between
@@ -291,7 +291,7 @@ impl InboundCommitBatcher {
     /// Last-resort drain exit for the unreachable-in-practice case where the
     /// finisher cannot run (`self_weak` upgrade failure): drop any entries
     /// (unacked, so the server redelivers them) and still switch to live mode
-    /// — staying active with a widened semaphore would batch live traffic
+    /// - staying active with a widened semaphore would batch live traffic
     /// while flushes hold only 1 of its permits.
     pub(crate) fn force_live_dropping_entries(&self) {
         let dropped = self.take().mark_dropped();
@@ -306,7 +306,7 @@ impl InboundCommitBatcher {
 
     /// Connection teardown/setup: drop uncommitted entries (they were never
     /// acked, so the server redelivers them) and re-arm accumulation for the
-    /// next connection's drain. Returns whether entries were dropped — the
+    /// next connection's drain. Returns whether entries were dropped - the
     /// caller must drop the Signal cache with them (their cache-only ratchet
     /// advances have no rows; flushing them later would make each redelivery
     /// an ackable duplicate).
@@ -342,7 +342,7 @@ impl Client {
     /// hybrid drain/live state production cannot reach. Kept next to the
     /// production transition (`finish_offline_sync`) so a new step gets added
     /// to both. The `bench-harness` fixture needs it for the same reason a
-    /// test does — a send measured in drain mode is not the steady state.
+    /// test does - a send measured in drain mode is not the steady state.
     pub(crate) fn enter_live_mode_for_tests(&self) {
         self.offline_sync_completed.store(true, Ordering::Release);
         // The guard is a generation stamp now; mark the current one finished.
@@ -359,7 +359,7 @@ impl Client {
 
 /// Restores a taken drain batch if the commit is cancelled (bounded teardown
 /// timeout) or fails before its durable point: taken entries must never
-/// vanish while another path can still flush their ratchet advances — a
+/// vanish while another path can still flush their ratchet advances - a
 /// persisted ratchet without a buffered row makes the redelivery an ackable
 /// duplicate (silent loss for hook consumers).
 struct ReinsertGuard<'a> {
@@ -1171,7 +1171,7 @@ impl Client {
     ///
     /// With `deactivate`, this is the end-of-drain transition: commit the tail
     /// batch and switch the batcher to live mode under the same permit hold.
-    /// That is what makes the transition raceless — no stanza is mid-flight
+    /// That is what makes the transition raceless - no stanza is mid-flight
     /// when the mode flips (a stanza's enqueue and its stanza-end flush always
     /// agree), and every stanza still queued behind this permit commits as
     /// Live strictly AFTER the tail batch, preserving arrival order across the
@@ -1209,7 +1209,7 @@ impl Client {
             // permit. While draining this persists SKDM-only advances (stanzas
             // that mutate Signal state without enqueueing a message), whose
             // buffered receipts flush right after this function's
-            // drain-end/teardown call sites — a failed flush reports
+            // drain-end/teardown call sites - a failed flush reports
             // not-durable to hold them back (the cache keeps its dirty entries
             // for a later retry). When the batcher deactivated between an
             // out-of-band batch-safe caller's is_active() check and this
@@ -1231,7 +1231,7 @@ impl Client {
             // The pre-take check only covers up to the take: a teardown can
             // time out around the awaited commit above and reset the batcher,
             // so mutating the mode now would deactivate (or defer) the NEW
-            // connection's drain. The commit itself was still sound — its
+            // connection's drain. The commit itself was still sound - its
             // entries were taken before the reset and its rows are durable.
             return durable;
         }
@@ -1245,7 +1245,7 @@ impl Client {
                 // The guard restored the entries; switching to live mode now
                 // would let per-stanza full-cache flushes persist their
                 // ratchet advances with no durable rows (acked-duplicate loss
-                // on redelivery). Keep batching — the flush timer and later
+                // on redelivery). Keep batching - the flush timer and later
                 // flushes retry the commit, and the first durable one
                 // completes this transition.
                 self.inbound_commit_batch.defer_live_transition();
@@ -1262,7 +1262,7 @@ impl Client {
 
     /// Finish a drain→live transition that a failed end-of-drain tail commit
     /// deferred: the finisher already published completion but left the
-    /// batcher in drain mode AND the semaphore at one permit — the flush
+    /// batcher in drain mode AND the semaphore at one permit - the flush
     /// invariant (no stanza mid-decrypt while the whole Signal cache is
     /// persisted) only holds while stanzas are serialized. Called with the
     /// permit held and a durable commit just done, so the flip is as raceless
@@ -1283,7 +1283,7 @@ impl Client {
     /// Retry loop for a deferred transition, armed once at defer time: the
     /// guard restored the entries with their timer disarmed and the drain-end
     /// flush has already run, so on an idle connection NOTHING else would
-    /// retry the commit — the tail (or dirty SKDM-only state) would sit
+    /// retry the commit - the tail (or dirty SKDM-only state) would sit
     /// uncommitted until teardown. Exits as soon as the transition completes
     /// (here or via any other durable flush) or a reconnect resets the
     /// batcher.
@@ -1318,8 +1318,8 @@ impl Client {
     /// AND settle the Signal cache (flush-or-drop, then clear) in ONE
     /// permit-held section. Doing these as separate steps released the permit
     /// in between, and an old chat-lane worker (they drain until the
-    /// connection generation changes) could grab it and be mid-decrypt —
-    /// ratchets advanced, entry not yet enqueued — while the raw flush
+    /// connection generation changes) could grab it and be mid-decrypt -
+    /// ratchets advanced, entry not yet enqueued - while the raw flush
     /// persisted its rowless advances; the reset then dropped the entry and
     /// its redelivery was acked as a duplicate.
     ///
@@ -1357,7 +1357,7 @@ impl Client {
                     }
                     // Committed/acked state the server never redelivers: keep
                     // it resident so the next successful flush persists it.
-                    // Safe to carry across the reconnect — the teardown
+                    // Safe to carry across the reconnect - the teardown
                     // generation bump plus the post-permit re-check mean no
                     // late decrypt can mix rowless advances into it.
                     Err(e) => {
@@ -1378,7 +1378,7 @@ impl Client {
         match wacore::runtime::timeout(&*self.runtime, limit, settle).await {
             Ok(outcome) => outcome,
             Err(_) => {
-                // Drop the whole dirty cache — do NOT sample has_entries() (it
+                // Drop the whole dirty cache - do NOT sample has_entries() (it
                 // races the permit holder we timed out on, per the earlier
                 // review). A hook-timeout is the common case: the settle held
                 // the permit and its ReinsertGuard has restored the entries by
@@ -1386,7 +1386,7 @@ impl Client {
                 // never persisted → server redelivers). The rare case is a
                 // worker hung mid-decrypt holding the permit; it may have
                 // advanced a ratchet WITHOUT enqueueing an entry (SKDM-only),
-                // which the reset-coupled clear cannot see — so the only
+                // which the reset-coupled clear cannot see - so the only
                 // rowless-safe action is to clear unconditionally here. The one
                 // thing this can drop is committed state a PRIOR connection's
                 // failed flush retained AND no flush since re-persisted: a
@@ -1405,7 +1405,7 @@ impl Client {
     /// [`flush_inbound_commits_under_permit`](Self::flush_inbound_commits_under_permit)
     /// with a deadline, for pre-close receipt gating: a stalled permit holder
     /// or a hung hook must not wedge disconnect/reconnect. On timeout (or a
-    /// failed durable write) the entries stay in the batcher unacked — the
+    /// failed durable write) the entries stay in the batcher unacked - the
     /// caller must not flush buffered receipts or persist the Signal cache
     /// for them, and the server redelivers them on the next connect.
     pub(crate) async fn flush_inbound_commits_bounded(
@@ -1481,7 +1481,7 @@ impl Client {
         // on a durable commit: the caller holds a permit from the old
         // single-permit semaphore and follows up with a raw whole-cache
         // flush, which is only safe while that permit excludes every other
-        // stanza — widening to 64 permits first would let new workers be
+        // stanza - widening to 64 permits first would let new workers be
         // mid-decrypt under it. The deferred-retry loop completes the
         // transition moments later, outside any raw-flush window.
         self.commit_pending_batch(
@@ -1626,7 +1626,7 @@ impl Client {
     /// signal for teardown's flush-vs-drop decision.
     ///
     /// Returns whether the durable state (buffer rows + Signal flush)
-    /// committed — the gate for flushing buffered offline receipts. A hook
+    /// committed - the gate for flushing buffered offline receipts. A hook
     /// failure still returns `true`: its rows are durable and the replay path
     /// retries it, so already-buffered receipts of other messages stay safe.
     #[cfg(test)]
@@ -1797,14 +1797,14 @@ impl Client {
             // A failed flush reports not-durable so buffered receipts are held
             // back. The guard is still armed: the rows are in place and
             // re-storing them is idempotent (replace-into), so the restored
-            // entries make the batch retryable THIS session — the retry
+            // entries make the batch retryable THIS session - the retry
             // re-runs the full commit (rows → flush → hook → event → cleanup → ACK)
             // instead of parking the messages until a reconnect replay.
             if is_drain && !self.drain_signal_flush_reporting().await {
                 return PendingCommitOutcome::FAILED;
             }
             // Rows durable and Signal flushed: from here on a cancelled
-            // future must not restore the entries — redelivery replays from
+            // future must not restore the entries - redelivery replays from
             // the rows.
             reinsert.mark_durable();
             if !producer_recovery && !has_physical_aliases(&stored) {
@@ -1915,7 +1915,11 @@ impl Client {
             if let Some(items) = unpublished.take() {
                 self.publish_pending_messages(items, origin, hook_committed);
             }
-            std::mem::take(&mut publication).complete();
+            self.complete_dispatch_publication(
+                std::mem::take(&mut publication),
+                pending.iter().map(|item| &item.info),
+                false,
+            );
             self.inbound_commit_batch.live_retention.published(&pending);
             if let Err(error) = self.cleanup_pending_group(rows, Arc::clone(&pending)).await {
                 log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
@@ -1942,7 +1946,11 @@ impl Client {
         if let Some(items) = unpublished {
             self.publish_pending_messages(items, origin, hook_committed);
         }
-        publication.complete();
+        self.complete_dispatch_publication(
+            publication,
+            pending.iter().map(|item| &item.info),
+            false,
+        );
         PendingCommitOutcome::DELIVERED
     }
 
@@ -3191,7 +3199,7 @@ mod tests {
     }
 
     // End-of-drain transition: the tail batch commits first (as OfflineDrain),
-    // the batcher flips to live mode, and anything after commits as Live —
+    // the batcher flips to live mode, and anything after commits as Live -
     // never interleaved ahead of the tail.
     #[tokio::test]
     async fn finish_drain_commits_tail_then_switches_to_live() {
@@ -3445,7 +3453,7 @@ mod tests {
     // finisher can invalidate before it acquires the permit. When the
     // under-permit commit deactivates the batcher (here, by completing a
     // deferred transition), the wrapper must fall through to the raw Signal
-    // flush instead of returning Ok on the stale check — otherwise the
+    // flush instead of returning Ok on the stale check - otherwise the
     // caller's out-of-band advance is silently skipped. This drives that
     // completion through the wrapper and asserts it lands in live mode.
     #[tokio::test]
@@ -3498,7 +3506,7 @@ mod tests {
         );
     }
 
-    // An empty commit must still flush the Signal cache under the permit —
+    // An empty commit must still flush the Signal cache under the permit -
     // this is what lets flush_signal_cache_batch_safe persist an out-of-band
     // advance when the drain finisher deactivated the batcher between its
     // is_active() check and the permit. Observable via the injected flush

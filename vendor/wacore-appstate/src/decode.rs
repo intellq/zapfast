@@ -1,6 +1,7 @@
 use crate::AppStateError;
 use crate::hash::{generate_content_mac, validate_index_mac};
 use crate::keys::ExpandedAppStateKeys;
+use subtle::ConstantTimeEq;
 use wacore_libsignal::crypto::aes_256_cbc_decrypt_into;
 use waproto::whatsapp as wa;
 
@@ -71,7 +72,7 @@ pub fn decode_record(
             key_id,
             &keys.value_mac,
         );
-        if expected != value_mac {
+        if !bool::from(expected.as_slice().ct_eq(value_mac)) {
             return Err(AppStateError::MismatchingContentMAC);
         }
     }
@@ -87,7 +88,7 @@ pub fn decode_record(
 
     // Owned decode (not a view): the `value` sub-message is needed owned, so a
     // view would parse it once into a view and copy it again into the owned
-    // form — two passes over the largest field. Owned decode does it in one.
+    // form - two passes over the largest field. Owned decode does it in one.
     // Via waproto::codec so this crate doesn't instantiate the decode tree.
     let action = waproto::codec::sync_action_data_decode(plaintext.as_slice())
         .map_err(|_| AppStateError::DecodeFailed)?;
@@ -518,7 +519,7 @@ mod tests {
         );
 
         // Drop a single ciphertext byte so the remainder is no longer
-        // block-aligned — an unconditional CBC failure, unlike a bit flip whose
+        // block-aligned - an unconditional CBC failure, unlike a bit flip whose
         // padding can survive by chance.
         map_value_blob(&mut record, |blob| {
             blob.remove(16);
@@ -623,7 +624,7 @@ mod tests {
             &action_data,
         );
 
-        // The index MAC still covers the raw bytes, so the record is authentic —
+        // The index MAC still covers the raw bytes, so the record is authentic -
         // only the component split is skipped.
         let mutation = decode(&record, true).expect("authentic record should decode");
         assert!(mutation.index.is_empty());

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 use sha2::{Sha256, Sha512};
 use std::collections::HashMap;
+use subtle::ConstantTimeEq;
 use wacore_libsignal::crypto::CryptographicMac;
 use waproto::whatsapp as wa;
 
@@ -22,8 +23,8 @@ pub struct HashState {
     /// Mirrors WA Web's `isCollectionInMacMismatchFatal`
     /// (`WAWebGetCollectionVersion`): set the first time a *patch* fails the
     /// snapshotMac comparison, after which the comparison is skipped entirely
-    /// (`WAWebSyncdAntiTampering`, `if (E && k) return null`). `patchMac` — the
-    /// only MAC that proves authorship, since the server cannot compute it —
+    /// (`WAWebSyncdAntiTampering`, `if (E && k) return null`). `patchMac` - the
+    /// only MAC that proves authorship, since the server cannot compute it -
     /// stays enforced on every patch either way.
     ///
     /// Unlike WA Web, which merges the flag forward forever, a snapshot resets it:
@@ -138,10 +139,10 @@ const MAC_DEDUP_SCAN_LIMIT: usize = 64;
 /// `valueMacFromIndexAndValueCipherText` is
 /// `new Uint8Array(v).slice(t - MAC_LENGTH)` with `t = v.byteLength`
 /// (`WAWebSyncdCrypto`), and that subtraction goes negative on a blob shorter
-/// than a MAC — where `Array.prototype.slice` counts a negative start *from the
+/// than a MAC - where `Array.prototype.slice` counts a negative start *from the
 /// end again*, so the length is subtracted twice. A 31-byte blob is therefore
-/// not folded whole; `slice(-1)` folds its last byte. The obvious reading —
-/// "a negative start means the whole buffer" — is right for exactly the lengths
+/// not folded whole; `slice(-1)` folds its last byte. The obvious reading -
+/// "a negative start means the whole buffer" - is right for exactly the lengths
 /// at or below 16, which is why it survived being written down once: 16 and 0
 /// agree with it and 31 does not.
 ///
@@ -184,7 +185,7 @@ impl HashState {
         let index_mode = mutations.iter().all(|m| index_mac_of(m).is_some());
         // Membership set over REMOVE index_macs, which are HMAC outputs (uniformly
         // random). A linear-scan Vec beats a SipHash HashSet at the patch sizes seen
-        // in practice — the same trade-off as detect_duplicate_index_in_patch and
+        // in practice - the same trade-off as detect_duplicate_index_in_patch and
         // collect_unique_index_macs (#856). Only `.contains()` is queried below, so an
         // unconditional push is membership-equivalent to the set (a malformed duplicate
         // REMOVE is rejected by the duplicate-index guard regardless).
@@ -272,13 +273,13 @@ impl HashState {
     /// and folds `[...map.values()]` (`WAWebSyncdAntiTampering`), so when a
     /// snapshot carries the same index twice only the last record counts.
     /// Folding both instead leaves the ltHash one value MAC heavier than the one
-    /// the server signed, and the snapshotMac can then never match — the
+    /// the server signed, and the snapshotMac can then never match - the
     /// collection is unsyncable for good, every recovery path answering
     /// `snapshot MAC mismatch`. The store already keys the same way
     /// (`put_mutation_macs`, `on_conflict((name, index_mac, device_id))`), so
     /// before this the ltHash and the store disagreed about the same snapshot.
     ///
-    /// The key is `hex(index.blob)`, and hex of nothing is the empty string —
+    /// The key is `hex(index.blob)`, and hex of nothing is the empty string -
     /// so a record with no index message, one whose index message carries no
     /// blob, and one whose blob is present but empty are *one* key in that Map,
     /// and only the last of them in list order survives it. Executed against
@@ -293,7 +294,7 @@ impl HashState {
     /// A value blob shorter than a MAC is folded rather than dropped, for the
     /// same reason: `valueMacFromIndexAndValueCipherText` is
     /// `new Uint8Array(v).slice(len - MAC_LENGTH)`, which neither throws nor
-    /// yields 32 bytes on a short buffer — it answers *something*, WA Web folds
+    /// yields 32 bytes on a short buffer - it answers *something*, WA Web folds
     /// it, and the server signed a snapshot that includes it. Dropping it here
     /// is the ltHash disagreeing with the MAC it will be checked against, which
     /// is a judgement about what a MAC ought to look like paid for with the
@@ -311,7 +312,7 @@ impl HashState {
         // Counted here rather than recomputed by a caller, for the reason the
         // fold reports its own total: an unkeyed record is what a snapshot
         // looks like when something upstream lost the index, and after this
-        // fix it is invisible in `folded` — several of them contribute one
+        // fix it is invisible in `folded` - several of them contribute one
         // value MAC between them, exactly as they do at the far end.
         let mut unkeyed = 0usize;
         let mut valueless = 0usize;
@@ -347,7 +348,7 @@ impl HashState {
 
         if indexed.len() <= MAC_DEDUP_SCAN_LIMIT {
             // Index MACs are HMAC outputs (uniformly random), so at these sizes a
-            // linear scan beats a SipHash set — the same trade-off as
+            // linear scan beats a SipHash set - the same trade-off as
             // collect_unique_index_macs (#856). Walking backwards makes the first
             // hit the last record, which is the one WA Web's Map keeps.
             let mut seen: Vec<&[u8]> = Vec::with_capacity(indexed.len());
@@ -359,8 +360,8 @@ impl HashState {
             }
         } else {
             // Above the scan limit the sort wins despite ordering every entry.
-            // `sort_by` is stable, so within one index the encounter order — and
-            // therefore which record is last — survives.
+            // `sort_by` is stable, so within one index the encounter order - and
+            // therefore which record is last - survives.
             indexed.sort_by(|a, b| a.0.cmp(b.0));
             let mut rest = indexed.as_slice();
             while let Some((index_mac, _)) = rest.first() {
@@ -421,13 +422,13 @@ pub fn generate_patch_mac(patch: &wa::SyncdPatch, name: &str, key: &[u8], versio
 /// same blob, and two spellings of one rule are how they come to disagree. The
 /// patch path used to require `blob.len() >= 32` and drop the mutation when it
 /// was not met, which made a patch carrying a short blob MAC as though that
-/// mutation were absent — for a single-mutation patch, the empty patch's MAC.
+/// mutation were absent - for a single-mutation patch, the empty patch's MAC.
 pub(crate) fn value_mac_tail(blob: &[u8]) -> &[u8] {
     &blob[value_mac_start(blob.len())..]
 }
 
 /// Encodes an app-state collection version the way WA Web's
-/// `to64BitNetworkOrder` does — which, despite the name, is *not* a 64-bit
+/// `to64BitNetworkOrder` does - which, despite the name, is *not* a 64-bit
 /// big-endian integer:
 ///
 /// ```js
@@ -441,7 +442,7 @@ pub(crate) fn value_mac_tail(blob: &[u8]) -> &[u8] {
 /// takes its argument modulo 2^32 (WebIDL `unsigned long` conversion). So the
 /// top four bytes are always zero and the version rides in the low four:
 /// `version mod 2^32`, not the version. Same shape as the `octetLength` buffer
-/// in `generate_content_mac` below — eight zero bytes with only the tail
+/// in `generate_content_mac` below - eight zero bytes with only the tail
 /// written.
 ///
 /// Verified by executing the bundle's own function: version `2^32` yields
@@ -453,7 +454,7 @@ pub(crate) fn value_mac_tail(blob: &[u8]) -> &[u8] {
 /// than swallowed. It is not an error: refusing would desynchronize us from a
 /// server whose own client accepts the value, and the MAC we produce is still
 /// the correct one. Real collection versions are small (57, 88, 234, 253
-/// observed), so the branch is never taken in practice — it exists so that if
+/// observed), so the branch is never taken in practice - it exists so that if
 /// it ever is, there is a line saying why the version in the log stopped
 /// agreeing with the version in the MAC.
 fn version_to_64_bit_network_order(version: u64) -> [u8; 8] {
@@ -513,7 +514,11 @@ pub fn validate_index_mac(
     key: &[u8; 32],
 ) -> Result<(), AppStateError> {
     // Compare against the stack array: no heap allocation per validated record.
-    if index_mac_array(index_json_bytes, key) != expected_mac {
+    if !bool::from(
+        index_mac_array(index_json_bytes, key)
+            .as_slice()
+            .ct_eq(expected_mac),
+    ) {
         Err(AppStateError::MismatchingIndexMAC)
     } else {
         Ok(())
@@ -922,7 +927,7 @@ mod tests {
     }
 
     /// A 31-byte blob contributes its last *one* byte, and a 0-byte blob nothing
-    /// — the two ends of the negative-slice rule, both between full-length
+    /// - the two ends of the negative-slice rule, both between full-length
     /// neighbours so a wrong length shifts the whole HMAC input.
     ///
     /// Vectors `short-blob-31-between-two-normal` and
@@ -1491,7 +1496,7 @@ mod tests {
             // The last version a u32 can hold, and the last one that survives
             // the round trip.
             (u32::MAX as u64, "00000000ffffffff"),
-            // 2^32 wraps to zero — the whole of this bug.
+            // 2^32 wraps to zero - the whole of this bug.
             (1u64 << 32, "0000000000000000"),
             ((1u64 << 32) + 1, "0000000000000001"),
             (1u64 << 40, "0000000000000000"),

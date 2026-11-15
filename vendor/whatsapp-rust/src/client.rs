@@ -66,7 +66,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
-use wacore::xml::{DisplayableNode, DisplayableNodeRef};
+use crate::logging::StanzaSummary;
 use wacore_binary::JidExt;
 use wacore_binary::Node;
 use wacore_binary::builder::NodeBuilder;
@@ -237,7 +237,7 @@ impl SentFrameTap {
     /// take the send pipeline down with it, and this runs on the noise sender
     /// task, whose death would end every send on the connection. Containment is
     /// per dispatch, not per handler, so a panicking observer costs this frame
-    /// for the observers behind it — the bus offers no per-handler isolation for
+    /// for the observers behind it - the bus offers no per-handler isolation for
     /// any kind, and plugins already wrap their own handlers. A handler that
     /// *blocks* still stalls sends, the contract every handler has on the read
     /// loop.
@@ -450,7 +450,7 @@ type GroupCache = TypedCache<Jid, Arc<GroupRoutingInfo>>;
 /// Memoized SKDM warm state per group: the `(devices, sender-key map)` Weak
 /// pair + map generation it was computed against, the exact sending identity
 /// the filter ran as (it excludes that device, and own-device classification
-/// depends on it — a mid-session identity change must miss), and the memoized
+/// depends on it - a mid-session identity change must miss), and the memoized
 /// `needs_skdm` targets (empty or own-devices-only). See `skdm_warm_memo`.
 pub(crate) type SkdmWarmMemoEntry = (
     std::sync::Weak<wacore::send::ResolvedGroupDevices>,
@@ -606,9 +606,9 @@ pub use wacore::stats::{
 ///
 /// Counts are approximate (caches may have pending evictions); byte figures
 /// are honest estimates (encoded-size proxies for Signal records, payload
-/// sums elsewhere — see [`wacore::stats::HeapSize`]), suitable for
+/// sums elsewhere - see [`wacore::stats::HeapSize`]), suitable for
 /// per-session attribution and leak detection, not byte-exact accounting.
-/// Store-backed caches report `bytes: 0` — their entries live outside this
+/// Store-backed caches report `bytes: 0` - their entries live outside this
 /// process.
 ///
 /// Call [`Client::memory_report`] to obtain one. Nothing is computed unless
@@ -671,12 +671,12 @@ pub struct MemoryReport {
     /// Delivery receipts held back during an offline drain, to be flushed as
     /// aggregate `<receipt>` stanzas (WA Web `sendAggregateOfflineReceipts`).
     ///
-    /// Bounded by the same commit batch that fills it — the buffer is flushed
-    /// per batch snapshot, so it tops out at the batch's 400 messages — and
+    /// Bounded by the same commit batch that fills it - the buffer is flushed
+    /// per batch snapshot, so it tops out at the batch's 400 messages - and
     /// empty outside the drain. Reported because it is the largest transient
     /// the drain retains after that batch itself.
     pub offline_receipt_buffer: CollectionStats,
-    /// `messageSecret` captures buffered for write-behind persistence — from
+    /// `messageSecret` captures buffered for write-behind persistence - from
     /// live receives and sends as well as an offline drain, so a slow backend
     /// can saturate this with no drain in progress.
     ///
@@ -817,7 +817,7 @@ pub struct MemoryReport {
     /// Interceptors currently registered.
     ///
     /// A handle that outlives its interest leaves one registered, and a leak
-    /// here costs a walk on every stanza — which the count is what makes
+    /// here costs a walk on every stanza - which the count is what makes
     /// visible.
     pub stanza_interceptors: usize,
     /// Registered core-event handler table slots. Closure captures and retired snapshots are not
@@ -916,7 +916,7 @@ impl MemoryReport {
     }
 
     /// The collections whose only bound is a drain or a lifecycle, by name
-    /// and entry count — the set a long-running soak compares between
+    /// and entry count - the set a long-running soak compares between
     /// snapshots. Kept here, beside the fields, so a collection added to the
     /// report is added to the growth check in the same place, rather than to
     /// a hand-copied list in a test that nothing keeps in step.
@@ -1192,7 +1192,7 @@ impl std::fmt::Display for MemoryReport {
 
 /// Unified per-session resource estimate: the client's own collections plus the
 /// components that live *outside* the `Client` and dominate real per-session
-/// RAM — the storage backend, transport, and HTTP client — and an optional
+/// RAM - the storage backend, transport, and HTTP client - and an optional
 /// allocation-churn snapshot.
 ///
 /// Obtain one from [`Client::resource_report`]. Each out-of-client component
@@ -1201,7 +1201,7 @@ impl std::fmt::Display for MemoryReport {
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ResourceReport {
-    /// The client's own in-process collections — identical to
+    /// The client's own in-process collections - identical to
     /// [`Client::memory_report`].
     pub client: MemoryReport,
     /// Storage-backend footprint (SQLite page cache, etc.). All-`None` for
@@ -1283,11 +1283,11 @@ impl std::fmt::Display for ResourceReport {
 /// Shared base error for transport/connection concerns.
 ///
 /// The DRY foundation every per-domain error builds on (each domain embeds it
-/// via `#[from]`): it carries the cases common to every network operation —
+/// via `#[from]`): it carries the cases common to every network operation -
 /// `NotConnected`, `NotLoggedIn`, IQ failures, socket / encrypt-send errors. It
 /// is NOT an umbrella over the whole API; the per-domain typed errors remain
 /// the public return types.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum ClientError {
     #[error("client is not connected")]
@@ -1301,10 +1301,26 @@ pub enum ClientError {
     #[error("IQ request failed: {0}")]
     Iq(#[from] crate::request::IqError),
     /// Last-resort catch-all for internal failures threaded through `?` that do
-    /// not (yet) have a dedicated variant. `Display` forwards to the inner
-    /// error while `source()` still exposes it for downcast.
-    #[error("{0}")]
+    /// not (yet) have a dedicated variant. Formatting retains known typed
+    /// diagnostics; `source()` preserves the complete error for downcast.
+    #[error("internal client error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
     Internal(#[from] anyhow::Error),
+}
+
+impl std::fmt::Debug for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("NotConnected"),
+            Self::NotLoggedIn => f.write_str("NotLoggedIn"),
+            Self::Socket(e) => f.debug_tuple("Socket").field(e).finish(),
+            Self::EncryptSend(e) => f.debug_tuple("EncryptSend").field(e).finish(),
+            Self::Iq(e) => f.debug_tuple("Iq").field(e).finish(),
+            Self::Internal(e) => f
+                .debug_tuple("Internal")
+                .field(&wacore::diagnostics::ErrorSummary(e.as_ref()))
+                .finish(),
+        }
+    }
 }
 
 /// The step of the connect flow a [`ConnectError::Timeout`] refers to.
@@ -1909,6 +1925,7 @@ pub struct Client {
     /// including reconnects, reads this same value, so the policy cannot
     /// change under an in-flight handshake.
     pub(crate) noise_cert_policy: wacore::handshake::NoiseCertPolicy,
+    pub(crate) additional_static_media_hosts: Box<[wacore::download::MediaHost]>,
     /// Terminal shutdown (process-wide). Fired by shutdown, logout or synchronous drop cleanup.
     /// Long-lived subscribers that must outlive reconnect cycles (saver,
     /// device registry cleanup) subscribe here.
@@ -1939,7 +1956,7 @@ pub struct Client {
     pub(crate) transport_events:
         Mutex<Option<async_channel::Receiver<crate::transport::TransportEvent>>>,
     pub(crate) transport_factory: Arc<dyn crate::transport::TransportFactory>,
-    /// Replaced per connection, so not a `OnceLock` — but every critical section
+    /// Replaced per connection, so not a `OnceLock` - but every critical section
     /// is a clone or a store, so a sync lock makes holding it across an `.await`
     /// a compile error on the send path rather than a review question.
     pub(crate) noise_socket: Arc<std::sync::Mutex<Option<Arc<NoiseSocket>>>>,
@@ -1976,7 +1993,7 @@ pub struct Client {
 
     /// In-memory cache for Signal protocol state (sessions, identities, sender keys).
     /// Matches WhatsApp Web's SignalStoreCache pattern: crypto ops read/write this
-    /// cache, and DB writes are flushed out of it — synchronously on the send path
+    /// cache, and DB writes are flushed out of it - synchronously on the send path
     /// and coalesced on the receive path (see `signal_flush.rs`).
     pub(crate) signal_cache: Arc<crate::store::signal_cache::SignalStoreCache>,
 
@@ -2005,7 +2022,7 @@ pub struct Client {
     /// `WAWebManageE2ESessionsJob` (a module-level wid -> promise map, cleared
     /// in a `finally`).
     ///
-    /// Holds only what is in flight — normally empty — so it is a plain map
+    /// Holds only what is in flight - normally empty - so it is a plain map
     /// rather than a capacity-bounded cache.
     pub(crate) ensure_inflight: Arc<sessions::EnsureRegistry>,
 
@@ -2048,7 +2065,7 @@ pub struct Client {
     /// Groups with a participant-device resync in flight, so a divergence that
     /// spans several sends asks the server once instead of once per message.
     /// Separate from `pending_device_sync`, whose entries are users the offline
-    /// drain resolves with a usync — a group JID there would be queried as if it
+    /// drain resolves with a usync - a group JID there would be queried as if it
     /// were a contact.
     pub(crate) pending_group_device_resync: crate::send::group_repair::GroupRepair,
 
@@ -2090,7 +2107,7 @@ pub struct Client {
     /// Per-peer timestamp of the last forced session recreate via the
     /// "no keys + retry≥2 + >1h since last" path (whatsmeow parity).
     /// WA Web's updateLocalSignalSession only deletes on regId mismatch /
-    /// base-key collision — sessions that diverged without either trigger
+    /// base-key collision - sessions that diverged without either trigger
     /// stay stuck. This map throttles the fallback so a noisy peer can't
     /// loop us through prekey fetches.
     pub(crate) session_recreate_history: Cache<Jid, wacore::time::Instant>,
@@ -2126,14 +2143,14 @@ pub struct Client {
     pub(crate) pause_state_notifier: event_listener::Event,
     /// Bumped by every [`Client::pause`]. A connection attempt reads it once at
     /// the start and is refused if it has moved, so an attempt that spanned a
-    /// pause is never published — even when a [`Client::resume`] landed while it
+    /// pause is never published - even when a [`Client::resume`] landed while it
     /// was still handshaking and left the flag reading `false` throughout.
     pub(crate) pause_generation: AtomicU64,
     /// Held across the connect graph's final refusal-check-and-publish and
     /// across [`Client::pause`]'s capture of what it is tearing down, so a pause
     /// cannot read "no connection" from an attempt one statement short of
-    /// publishing one. Deliberately covers flag and slot writes only — never
-    /// network I/O — so it cannot become the kind of wait that parks a caller
+    /// publishing one. Deliberately covers flag and slot writes only - never
+    /// network I/O - so it cannot become the kind of wait that parks a caller
     /// behind an unresponsive socket.
     pub(crate) connection_publish: Mutex<()>,
     pub(crate) needs_initial_full_sync: Arc<app_state::BootstrapGate>,
@@ -2256,7 +2273,7 @@ pub struct Client {
     /// `connected_notifier` fires only after the critical sync, which app-state
     /// work must not sit through because it may *be* that sync. And nothing at
     /// all announces a client that stops without a replacement socket ever
-    /// arriving — the case that leaves a detached retry parked forever, holding
+    /// arriving - the case that leaves a detached retry parked forever, holding
     /// the `Arc<Client>` whose drop would have been the only other way out.
     ///
     /// Every terminal transition must fire this. See [`Client::is_terminal`].
@@ -2309,7 +2326,7 @@ pub struct Client {
         std::sync::OnceLock<Arc<dyn crate::types::durability_hook::HistorySyncCaptureHook>>,
 
     /// Fork receipt policy, independent for each account/client.
-    pub(crate) withhold_receipts: std::sync::atomic::AtomicBool,
+    pub(crate) withhold_receipts: AtomicBool,
     /// Optional retry admission, fixed during assembly.
     pub(crate) retry_admission: Option<Arc<dyn crate::RetryAdmission>>,
 
@@ -2395,8 +2412,8 @@ pub struct Client {
     pub(crate) group_distribution_locks: Cache<Jid, Arc<Mutex<()>>>,
 
     /// Last `(devices, sender-key-device map)` Arc pair whose `needs_skdm`
-    /// was warm — empty, or only our own devices (which are never memoized
-    /// warm and re-receive their SKDM every send; WA Web `!isMeDevice`) —
+    /// was warm - empty, or only our own devices (which are never memoized
+    /// warm and re-receive their SKDM every send; WA Web `!isMeDevice`) -
     /// plus the map's generation and that needs set, so a warm repeat send
     /// skips `filter_skdm_targets` and reuses the memoized targets. `Weak`
     /// keeps the pointer comparison ABA-safe (matching `GroupDevicesMemo`);
@@ -2601,7 +2618,7 @@ fn ack_participant<'node, 'data>(
 ///   ack WA Web builds without one
 ///
 /// For receipt acks, WA Web uses `MAYBE_CUSTOM_STRING(ackString)` where
-/// `ackString = maybeAttrString("type")` — so `type` is only included when
+/// `ackString = maybeAttrString("type")` - so `type` is only included when
 /// explicitly present on the incoming receipt (delivery receipts normally
 /// have no type attribute, meaning the ack also has no type).
 ///

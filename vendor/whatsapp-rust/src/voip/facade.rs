@@ -1490,7 +1490,7 @@ fn group_offer_epoch_update<'a>(
         return None;
     }
     // A transaction-zero roster is the ack's partial one: no roster transaction has been
-    // ordered, so there is no valid key transaction to fan out under — `build_group_enc_rekey`
+    // ordered, so there is no valid key transaction to fan out under - `build_group_enc_rekey`
     // refuses zero and an accepted ack would abort its own call setup. The request is parked
     // on the call at admission instead and taken from there by the first fresh ordered roster
     // on the update path (`take_group_rekey_request_if_current`), whether or not that update
@@ -1500,7 +1500,7 @@ fn group_offer_epoch_update<'a>(
     }
     // The retained-equal/newer suppression answers the ordering question against the
     // transaction that carries the request: the ack's own when it states one, and the overtaking
-    // roster's when the ack's transaction is zero — an ordered roster that arrived first makes
+    // roster's when the ack's transaction is zero - an ordered roster that arrived first makes
     // the ack stale, so nothing parks its request and this comparison is all that answers it;
     // comparing against zero would suppress every fan-out while a retained older epoch sits
     // beside the newer roster.
@@ -3516,7 +3516,7 @@ enum VideoUpgradeRole {
 }
 
 /// Per-call video plumbing shared between the [`CallHandle`], the registry (signaling handler),
-/// and the drive loop. Created for EVERY call at registration time — idle channels cost nothing,
+/// and the drive loop. Created for EVERY call at registration time - idle channels cost nothing,
 /// and a mid-call upgrade must not have to rebuild the media task.
 pub(crate) struct VideoShared {
     /// Mid-call video-plane control into the drive loop (Enable/Disable/SetOrientation).
@@ -3560,7 +3560,7 @@ impl VideoShared {
     }
 
     /// The drive-loop halves. After the one real take (the backend's open), fresh closed
-    /// channels are returned defensively — their arms disable themselves in the driver.
+    /// channels are returned defensively - their arms disable themselves in the driver.
     fn take_receivers(&self) -> VideoReceivers {
         self.receivers
             .lock()
@@ -4435,8 +4435,8 @@ impl CallHandle {
     /// running the change is announced at once, as a `<video state=1>` that
     /// re-states the current state: that is the shape the peer's own rotations
     /// arrive in, and a no-op there beyond the new orientation. A call still
-    /// ringing has nobody to tell — the peer has no call entry to apply it
-    /// against — so the value waits and is announced when they answer.
+    /// ringing has nobody to tell - the peer has no call entry to apply it
+    /// against - so the value waits and is announced when they answer.
     ///
     /// `Err` when the call is over, when the value is out of range, or when the
     /// stanza could not be sent. A value rejected for range is not stored.
@@ -4450,8 +4450,8 @@ impl CallHandle {
         }
 
         // Store and announce under the same lock the state transitions take. Two
-        // handles rotating at once would otherwise interleave — one storing `1`
-        // and pausing while the other stores and sends `2` — and the first would
+        // handles rotating at once would otherwise interleave - one storing `1`
+        // and pausing while the other stores and sends `2` - and the first would
         // then send its stale `1`, leaving the peer at a rotation the registry
         // does not record. The lock also keeps a rotation from putting a
         // `state=1` on the wire after `stop_video`'s `state=6`.
@@ -4474,7 +4474,7 @@ impl CallHandle {
         // nobody to announce it to until the call is answered: a video-from-start
         // offer sets `self_state` to Enabled while the peer is still ringing, and
         // it has no call entry to apply a `<video>` against, so one sent now is
-        // dropped. The value is kept either way — `announce_orientation_on_accept`
+        // dropped. The value is kept either way - `announce_orientation_on_accept`
         // sends it when the peer answers, and the stanza that enables video
         // carries it for every other path.
         let announceable = self
@@ -4849,7 +4849,7 @@ impl CallHandle {
         role: VideoUpgradeRole,
     ) -> Result<(), CallError> {
         // A stale handle (superseded by a same-call-id glare/retry) must not attach endpoints or
-        // send `<video>` for a call it no longer owns — that would mutate the replacement's state.
+        // send `<video>` for a call it no longer owns - that would mutate the replacement's state.
         self.ensure_current()?;
         if source.rtp_timestamp_stride() == 0 {
             return Err(CallError::Media(
@@ -6169,7 +6169,7 @@ mod tests {
     }
 
     /// An accepted ack may arrive with neither update-plane integer and still request a rekey.
-    /// Its roster holds transaction zero — no roster transaction has been ordered — and a key
+    /// Its roster holds transaction zero - no roster transaction has been ordered - and a key
     /// fan-out is built for one transaction id, so the request waits instead of aborting the
     /// offer on a stanza `build_group_enc_rekey` would refuse to build.
     #[test]
@@ -6210,7 +6210,7 @@ mod tests {
 
         // When an ordered roster arrives before the ack, the ack reports stale and parks
         // nothing: the suppression must then be judged against the roster that carries the
-        // request — against zero, every retained epoch would suppress a roster that has none.
+        // request - against zero, every retained epoch would suppress a roster that has none.
         let mut newer = partial(2);
         newer.rekey_requested = false;
         assert_eq!(
@@ -7498,7 +7498,7 @@ mod tests {
     ///
     /// Builds the neutral spec for the shared incoming CID-FACADE call over `sample_relay()`,
     /// installs `factory` as the client's relay provider, and
-    /// drives `open_registered_media` — the `reserve() + backend.open()` production uses. Migrated
+    /// drives `open_registered_media` - the `reserve() + backend.open()` production uses. Migrated
     /// tests keep their asserts; the media startup under them is the one that ships.
     #[cfg(feature = "voip-engine-wacore")]
     async fn spawn_call_via_backend(
@@ -7535,7 +7535,7 @@ mod tests {
     ///
     /// Mirrors `spawn_answered_call` exactly: on success both guards disarm, on failure the armed
     /// teardown terminates the peer. A timeout that drops this future still triggers
-    /// `AnswerTeardown::drop`, which sends the terminate — the same cancel semantics as the old
+    /// `AnswerTeardown::drop`, which sends the terminate - the same cancel semantics as the old
     /// harness, with media startup going through `open_registered_media`.
     #[cfg(feature = "voip-engine-wacore")]
     async fn spawn_answered_via_backend(
@@ -8026,7 +8026,7 @@ mod tests {
     ///
     /// `RELAY_PROVIDER_TIMEOUT` is the floor and not the answer here. `accept()` and the group
     /// starts are *awaited* by their callers, so a wait that watched only the ceiling would be
-    /// the caller's wait too — up to fifteen seconds holding the engine, the audio endpoints and
+    /// the caller's wait too - up to fifteen seconds holding the engine, the audio endpoints and
     /// the call key for a call the peer has already hung up. The production open races the
     /// provider await against the registration's `ended` flag, so the terminate ends it.
     ///
@@ -8167,6 +8167,92 @@ mod tests {
         assert!(
             error.to_string().contains("this browser has no WebRTC"),
             "the provider's own reason has to survive to the caller, got: {error}"
+        );
+    }
+
+    /// Records the relays it is asked for and refuses each, so a test can see the native factory
+    /// dial through it without anything reaching the network.
+    #[cfg(feature = "voip-relay-native")]
+    #[derive(Default)]
+    struct RefusingDialer {
+        dialed: Mutex<Vec<SocketAddr>>,
+    }
+
+    #[cfg(feature = "voip-relay-native")]
+    #[async_trait]
+    impl crate::voip::transport::DatagramDialer for RefusingDialer {
+        async fn dial(
+            &self,
+            relay: SocketAddr,
+        ) -> anyhow::Result<crate::voip::transport::BoxedDatagram> {
+            self.dialed.lock().unwrap().push(relay);
+            anyhow::bail!("refused {relay}")
+        }
+    }
+
+    /// The client's datagram dialer reaches the native factory it hands the call: connecting dials
+    /// every candidate through it, and its refusal fails the connect rather than going direct.
+    #[tokio::test]
+    #[cfg(feature = "voip-relay-native")]
+    async fn an_installed_datagram_dialer_carries_the_native_relay_dial() {
+        let client = make_client().await;
+        let dialer = Arc::new(RefusingDialer::default());
+        client.set_relay_datagram_dialer(dialer.clone());
+
+        let addr: SocketAddr = "203.0.113.7:3478".parse().expect("addr");
+        let endpoint = wacore::voip_control::transport::RelayEndpointParams {
+            addr,
+            ice_ufrag: String::new(),
+            ice_pwd: String::new(),
+        };
+        let Ok(factory) = client.relay_transport_factory(&endpoint).await else {
+            panic!("a native build always has a factory");
+        };
+        // Bounded well inside the connect timeout: a refusal is immediate, so only a direct dial
+        // to the unanswering documentation address could still be running.
+        let error = match tokio::time::timeout(Duration::from_secs(5), factory.connect())
+            .await
+            .expect("a refused dial fails at once")
+        {
+            Ok(_) => panic!("a refusing dialer must not yield a channel"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            dialer.dialed.lock().unwrap().as_slice(),
+            &[addr, "203.0.113.7:3480".parse().expect("addr")],
+            "both raced ports are dialled through the installed dialer"
+        );
+        assert!(error.contains("refused 203.0.113.7:3478"), "got: {error}");
+    }
+
+    /// A provider replaces the native transport outright, so an installed dialer is not consulted.
+    #[tokio::test]
+    #[cfg(feature = "voip-relay-native")]
+    async fn an_installed_provider_wins_over_the_datagram_dialer() {
+        let client = make_client().await;
+        let dialer = Arc::new(RefusingDialer::default());
+        client.set_relay_datagram_dialer(dialer.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        client.set_relay_transport_provider(Arc::new(RecordingProvider {
+            asked: asked.clone(),
+        }));
+
+        let endpoint = wacore::voip_control::transport::RelayEndpointParams {
+            addr: "203.0.113.7:3478".parse().expect("addr"),
+            ice_ufrag: String::new(),
+            ice_pwd: String::new(),
+        };
+        let Ok(factory) = client.relay_transport_factory(&endpoint).await else {
+            panic!("the installed provider answers");
+        };
+        assert!(
+            factory.connect().await.is_ok(),
+            "the provider's factory connects"
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1, "the provider was asked");
+        assert!(
+            dialer.dialed.lock().unwrap().is_empty(),
+            "the dialer must not be consulted while a provider is installed"
         );
     }
 
@@ -12340,7 +12426,7 @@ mod tests {
     }
 
     /// A rotation while video is running is announced on its own, as a `state=1`
-    /// that re-states the direction — which is how the peer's own rotations
+    /// that re-states the direction - which is how the peer's own rotations
     /// arrive, and a no-op there beyond the new orientation.
     #[tokio::test]
     async fn rotating_mid_call_announces_the_new_orientation() {
@@ -12428,7 +12514,7 @@ mod tests {
     }
 
     /// A camera does not un-rotate because a negotiation restarted. Six paths
-    /// rebuild `VideoNegotiation` — a group downgrade among them — and a rotation
+    /// rebuild `VideoNegotiation` - a group downgrade among them - and a rotation
     /// stored before one of them has to still be there for the `<video>` that
     /// starts video again.
     #[tokio::test]
@@ -12468,7 +12554,7 @@ mod tests {
 
     /// A video-from-start offer leaves `self_state` Enabled while the peer is
     /// still ringing, so the direction check alone would send a `<video>` the
-    /// peer has no call entry to apply — dropped, and never resent, because such
+    /// peer has no call entry to apply - dropped, and never resent, because such
     /// a caller sends no further video stanza of its own. The value waits for
     /// the answer instead.
     #[tokio::test]
@@ -13558,7 +13644,7 @@ mod tests {
         assert_eq!(got, vec![1, 2, 3]);
 
         // Ending the call stops the feed even though the source channel stays open: a later AU
-        // must NOT be forwarded. (The channel itself stays open — VideoShared retains a sender —
+        // must NOT be forwarded. (The channel itself stays open - VideoShared retains a sender -
         // so absence of traffic, not closure, is the observable.)
         ended.notify();
         tokio::task::yield_now().await;
@@ -13800,7 +13886,7 @@ mod tests {
 mod invited_group_tests;
 
 /// The control-plane vertical slice: a real `Client` with an injected `FakeMediaBackend`, compiled
-/// **without** the resident engine. This is the architectural gate for the seam — if any production
+/// **without** the resident engine. This is the architectural gate for the seam - if any production
 /// path it exercises reached for `CallEngine` or the engine feature, this module would not build.
 #[cfg(all(test, feature = "voip-control", not(feature = "voip-engine-wacore")))]
 mod control_only_tests {
@@ -13820,7 +13906,7 @@ mod control_only_tests {
     }
 
     /// A sending client with the fake backend: the offer path needs our LID, an ADV account for
-    /// pkmsg devices, a NoiseSocket over an always-ok transport, and a seeded peer session —
+    /// pkmsg devices, a NoiseSocket over an always-ok transport, and a seeded peer session -
     /// the same recipe the engine-gated `make_sending_client` uses, minus the engine.
     async fn sending_client_with_fake_backend() -> (Arc<Client>, Arc<FakeMediaBackend>) {
         use wacore::handshake::NoiseCipher;
@@ -13937,7 +14023,7 @@ mod control_only_tests {
     }
 
     /// Injecting a backend through the builder means the registry reserves a fake session, the
-    /// control plane can drive it, publish events into its stream, read its stats, and close it —
+    /// control plane can drive it, publish events into its stream, read its stats, and close it -
     /// all with the engine feature off.
     #[tokio::test]
     async fn a_fake_backend_drives_the_control_plane_end_to_end() {
@@ -14099,7 +14185,7 @@ mod control_only_tests {
 
     /// A real outgoing call on the fake backend, engine off: `place_call` sends the offer,
     /// `attach_outgoing_relay` opens the fake through the production path, and the dormant
-    /// handle then steers video, reads signaling events and stats, and tears down — proving the
+    /// handle then steers video, reads signaling events and stats, and tears down - proving the
     /// whole control flow reaches the handle without ever naming the engine.
     #[tokio::test]
     async fn a_real_outgoing_call_runs_on_the_fake_backend_end_to_end() {
@@ -14139,7 +14225,7 @@ mod control_only_tests {
             .build();
         let media = backend.session(&key).expect("the fake reserved a session");
 
-        // Commands cross through the registry's production translation — the same
+        // Commands cross through the registry's production translation - the same
         // `send_video_ctl` the signaling handler calls once `voip-runtime` accepts the peer's
         // upgrade (that handler path is covered by the fixture suite, which runs with the
         // runtime on; here there is no runtime, only the seam).

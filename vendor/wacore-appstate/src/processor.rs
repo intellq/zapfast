@@ -4,6 +4,8 @@
 //! All functions are synchronous and take callbacks for key lookup, making them
 //! suitable for use in both async and sync contexts.
 
+use subtle::ConstantTimeEq;
+
 use crate::AppStateError;
 use crate::decode::{Mutation, decode_record};
 use crate::hash::{HashState, generate_patch_mac, value_mac_tail};
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use waproto::whatsapp as wa;
 
 /// `command` is the mutation's verb (`index[0]`): `archive`, `pin`,
-/// `contact`, ... Untrusted wire text — only declared verbs (see
+/// `contact`, ... Untrusted wire text - only declared verbs (see
 /// `is_known_app_state_command`) render; anything else aggregates as
 /// `<unknown-command>`, which also keeps a multi-MB hostile verb out of
 /// the `HashMap` key. `operation` is syncd `SET`/`REMOVE`. No payload, no
@@ -70,10 +72,10 @@ impl<'a> MutationSummary<'a> {
     }
 }
 
-/// What counts as unsafe for a log line — anything that can break the
-/// line discipline or drive a terminal — in one place so this module and
+/// What counts as unsafe for a log line - anything that can break the
+/// line discipline or drive a terminal - in one place so this module and
 /// the client's `sanitize_command` can never disagree. See the client's
-/// `is_log_unsafe` for the set rationale; keep the two in sync — both are
+/// `is_log_unsafe` for the set rationale; keep the two in sync - both are
 /// covered by the hostile-verb tests.
 fn is_log_unsafe(c: char) -> bool {
     matches!(
@@ -92,12 +94,12 @@ fn is_log_unsafe(c: char) -> bool {
 
 fn sanitize_command(command: &str) -> String {
     const MAX_COMMAND_CHARS: usize = 48;
-    // Single-pass and bounded: sanitize and cap while iterating — memory
-    // O(48), CPU O(49) no matter how long the wire value is — stopping one
+    // Single-pass and bounded: sanitize and cap while iterating - memory
+    // O(48), CPU O(49) no matter how long the wire value is - stopping one
     // char past the cap only to learn whether the ellipsis is needed.
     // Materializing the whole wire string first would let a multi-MB verb
     // dictate the allocation for a ~48-char log token. Kept next to the
-    // `Display` impl it protects — the summary below is the only writer.
+    // `Display` impl it protects - the summary below is the only writer.
     let mut out = String::new();
     let mut chars = command.chars();
     for _ in 0..MAX_COMMAND_CHARS {
@@ -134,8 +136,8 @@ const MUTATION_SUMMARY_ENTRY_CAP: usize = 12;
 /// Render a decoded mutation batch as a compact semantic summary.
 ///
 /// The integrity line above answers "did the hash hold"; this answers the
-/// question consumers actually ask — "which app state commands did the server
-/// send" — without dumping the IQ payload `node_io` deliberately hides.
+/// question consumers actually ask - "which app state commands did the server
+/// send" - without dumping the IQ payload `node_io` deliberately hides.
 /// Counts aggregate globally per `(operation, command)` (`contact×721`), so
 /// interleaved batches compress as well as adjacent runs do; an empty index,
 /// which no handler can dispatch, shows as `<no-command>` rather than
@@ -340,7 +342,7 @@ where
         };
         let keys = get_keys(key_id)?;
         let computed = initial_state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
-        if computed != *mac_expected {
+        if !bool::from(computed.as_slice().ct_eq(mac_expected)) {
             // Two things can produce this, and they need opposite fixes: the key
             // we derived is wrong, or the ltHash we folded is. They are
             // indistinguishable from the MACs alone, and the MAC is checked
@@ -538,7 +540,7 @@ where
 
     let patch_version = patch.version.version.unwrap_or(0);
 
-    // WA Web: validatePatchVersion — strict monotonic version check.
+    // WA Web: validatePatchVersion - strict monotonic version check.
     // Patch version must be exactly local_version + 1.  If not, WA Web throws
     // "syncd-version-check-error-local-version-{greater|less}-than-expected".
     // Skip this check when we have no prior state (version=0, empty hash),
@@ -552,11 +554,29 @@ where
     }
 
     // SyncdOperation is an open enum: reject unknown operations up front,
-    // before any state is mutated — the LTHash math below can only add
+    // before any state is mutated - the LTHash math below can only add
     // (SET) or subtract (REMOVE), so guessing at an unknown op corrupts the
     // hash in a way that only surfaces later as MismatchingLTHash.
     for m in &patch.mutations {
         known_op(m.operation)?;
+    }
+
+    // Reject missing authentication material before changing the caller's state.
+    if validate_macs {
+        patch
+            .key_id
+            .id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .ok_or(AppStateError::MissingKeyId)?;
+        patch
+            .patch_mac
+            .as_ref()
+            .ok_or(AppStateError::PatchMACMismatch)?;
+        patch
+            .snapshot_mac
+            .as_ref()
+            .ok_or(AppStateError::PatchSnapshotMACMismatch)?;
     }
 
     state.version = patch_version;
@@ -694,7 +714,7 @@ where
 
     // Semantic summary of what the patch carried: the command is index[0],
     // already decoded above, so no extra crypto or parsing. Gated so a quiet
-    // logger pays for nothing — particularly on full-sync snapshots, where
+    // logger pays for nothing - particularly on full-sync snapshots, where
     // this would otherwise format thousands of entries per patch.
     if log_enabled!(target: "AppState", Level::Debug) {
         debug!(
@@ -725,7 +745,7 @@ where
 fn detect_duplicate_index_in_patch(mutations: &[wa::SyncdMutation]) -> Result<(), AppStateError> {
     // index_macs are HMAC outputs (uniformly random), so a HashSet only buys
     // SipHash setup plus an allocation for no distribution benefit. A linear scan
-    // wins at the patch sizes seen in practice — the same trade-off measured for
+    // wins at the patch sizes seen in practice - the same trade-off measured for
     // collect_unique_index_macs (#856). Set and Remove are deduped independently:
     // a Set and a Remove may legitimately carry the same index within one patch.
     let mut seen_set: Vec<&[u8]> = Vec::new();
@@ -754,7 +774,7 @@ fn detect_duplicate_index_in_patch(mutations: &[wa::SyncdMutation]) -> Result<()
 /// Outcome of validating a patch's two aggregate MACs.
 ///
 /// Only `patchMac` failures are errors. A `snapshotMac` failure is reported here
-/// instead, because it is not a statement about the patch — see
+/// instead, because it is not a statement about the patch - see
 /// [`validate_patch_macs`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PatchMacVerdict {
@@ -774,13 +794,13 @@ pub struct PatchMacVerdict {
 ///   mismatch is fatal. WA Web checks it first (`WAWebSyncdAntiTampering`, `K`).
 /// * `snapshotMac` is an HMAC over the *sender's* post-patch ltHash. It agrees
 ///   only while the receiver's aggregate state is byte-identical to the
-///   sender's, so once a collection diverges it can never match again — for any
+///   sender's, so once a collection diverges it can never match again - for any
 ///   patch, from any device, forever. Rejecting on it would freeze the
 ///   collection on the base already proven unusable, so WA Web reports it and
 ///   keeps going (`z`: "skip fatal after snapshot mac mismatch"), which is what
 ///   [`PatchMacVerdict::snapshot_mac_diverged`] carries back to the caller.
 ///   Because `patchMac` covers `snapshotMac`, a valid `patchMac` also proves the
-///   `snapshotMac` is the one the legitimate sender wrote — a server cannot
+///   `snapshotMac` is the one the legitimate sender wrote - a server cannot
 ///   forge a divergence.
 ///
 /// # Arguments
@@ -805,7 +825,7 @@ pub fn validate_patch_macs(
     state: &HashState,
     keys: &ExpandedAppStateKeys,
     collection_name: &str,
-    had_no_prior_state: bool,
+    _had_no_prior_state: bool,
     has_missing_remove: bool,
 ) -> Result<PatchMacVerdict, AppStateError> {
     match patch.patch_mac.as_ref() {
@@ -813,7 +833,7 @@ pub fn validate_patch_macs(
             let version = patch.version.version.unwrap_or(0);
             let computed_patch =
                 generate_patch_mac(patch, collection_name, &keys.patch_mac, version);
-            if computed_patch != *patch_mac {
+            if !bool::from(computed_patch.as_slice().ct_eq(patch_mac)) {
                 debug!(
                     target: "AppState",
                     "Patch {} v{} patchMAC MISMATCH, hasMissingRemove={}",
@@ -824,12 +844,11 @@ pub fn validate_patch_macs(
                 return Err(AppStateError::PatchMACMismatch);
             }
         }
-        // WA Web treats a missing patchMac as a failed comparison (fatal). A genesis
-        // patch that omits it is exactly the curated-baseline case, so reject rather
-        // than accept an unauthenticated record set. Non-genesis patches keep the
-        // prior lenient behavior (patchMac only enforced when present).
-        None if had_no_prior_state => return Err(AppStateError::PatchMACMismatch),
-        None => {}
+        None => return Err(AppStateError::PatchMACMismatch),
+    }
+
+    if patch.snapshot_mac.is_none() {
+        return Err(AppStateError::PatchSnapshotMACMismatch);
     }
 
     // Already known to be diverged: WA Web short-circuits before recomputing.
@@ -849,7 +868,7 @@ pub fn validate_patch_macs(
             hex::encode(&computed_snap),
             hex::encode(snap_mac)
         );
-        if computed_snap != *snap_mac {
+        if !bool::from(computed_snap.as_slice().ct_eq(snap_mac)) {
             debug!(
                 target: "AppState",
                 "Patch {} v{} snapshotMAC MISMATCH! ltHash=...{}, hasMissingRemove={}",
@@ -862,9 +881,8 @@ pub fn validate_patch_macs(
                 snapshot_mac_diverged: true,
             });
         }
-    } else if had_no_prior_state {
-        // A genesis patch that supplies patchMac but strips snapshotMac has no
-        // aggregate to anchor at all; that is omission, not divergence.
+    } else {
+        // Omission is not aggregate divergence; no patch may skip authentication.
         return Err(AppStateError::PatchSnapshotMACMismatch);
     }
 
@@ -929,7 +947,7 @@ pub fn validate_snapshot_mac(
         return Err(AppStateError::SnapshotMACMissing);
     };
     let computed = state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
-    if computed != *mac_expected {
+    if !bool::from(computed.as_slice().ct_eq(mac_expected)) {
         return Err(AppStateError::SnapshotMACMismatch);
     }
     Ok(())
@@ -1267,7 +1285,7 @@ mod tests {
             &key_id,
             1234567890,
         );
-        // Snapshot WITHOUT a `mac` field — must fail validation, not be accepted.
+        // Snapshot WITHOUT a `mac` field - must fail validation, not be accepted.
         let snapshot = {
             let mut proto = wa::SyncdSnapshot::default();
             proto.version = buffa::MessageField::some({
@@ -1390,7 +1408,7 @@ mod tests {
             &key_id,
             1234567890,
         );
-        // mac present but top-level key_id absent — the other branch of the gate.
+        // mac present but top-level key_id absent - the other branch of the gate.
         let snapshot = {
             let mut proto = wa::SyncdSnapshot::default();
             proto.version = buffa::MessageField::some({
@@ -1419,7 +1437,7 @@ mod tests {
     /// has been processed, when a heavy history sync saturates the stream at
     /// pairing time. The SAME snapshot fails to decode with `KeyNotFound` while
     /// the key is still in flight, and decodes cleanly the instant the key lands
-    /// — proving the failure is purely a key-ORDERING race, not a bad snapshot.
+    /// - proving the failure is purely a key-ORDERING race, not a bad snapshot.
     ///
     /// Mirrors the field symptom: `critical_unblock_low v3: N records` failing
     /// with "didn't find app state key" (`AppStateProcessor::get_app_state_key`
@@ -1455,7 +1473,7 @@ mod tests {
             proto
         };
 
-        // Leg 1 — key-share NOT yet processed: the decode fails with KeyNotFound,
+        // Leg 1 - key-share NOT yet processed: the decode fails with KeyNotFound,
         // exactly the "didn't find app state key" the paired companion hits.
         let key_missing = |_: &[u8]| -> Result<Arc<ExpandedAppStateKeys>, AppStateError> {
             Err(AppStateError::KeyNotFound)
@@ -1474,8 +1492,8 @@ mod tests {
             "expected KeyNotFound (the 'didn't find app state key' failure), got {err:?}"
         );
 
-        // Leg 2 — key-share lands: the SAME snapshot decodes cleanly. The failure
-        // was ordering, not the snapshot — so the fix is about ensuring the key is
+        // Leg 2 - key-share lands: the SAME snapshot decodes cleanly. The failure
+        // was ordering, not the snapshot - so the fix is about ensuring the key is
         // present (event-driven), never about the snapshot or a longer fixed wait.
         let key_present = |_: &[u8]| Ok(Arc::new(keys.clone()));
         let mut state2 = HashState::default();
@@ -1637,7 +1655,7 @@ mod tests {
         assert!(verdict.snapshot_mac_diverged);
     }
 
-    /// Once the collection is latched, the comparison is skipped entirely —
+    /// Once the collection is latched, the comparison is skipped entirely -
     /// WA Web's `if (E && k) return null`.
     #[test]
     fn validate_patch_macs_skips_snapshot_comparison_once_latched() {
@@ -1691,7 +1709,7 @@ mod tests {
 
     // F2: WA Web validates the aggregate MACs on every patch, genesis included.
     // A genesis patch that OMITS one is the curated-baseline attack and stays
-    // fatal — omission is not divergence.
+    // fatal - omission is not divergence.
 
     #[test]
     fn validate_patch_macs_rejects_genesis_tampered_patch_mac() {
@@ -1749,6 +1767,66 @@ mod tests {
         let err = validate_patch_macs(&patch, &state_at(1, 3), &keys, "regular", true, false)
             .expect_err("genesis patch without snapshotMAC must be rejected");
         assert!(matches!(err, AppStateError::PatchSnapshotMACMismatch));
+    }
+
+    #[test]
+    fn non_genesis_patch_requires_authentication_before_state_changes() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        for missing in ["key", "patch", "snapshot"] {
+            let mut patch = wa::SyncdPatch::default();
+            patch.version = buffa::MessageField::some({
+                let mut v = wa::SyncdVersion::default();
+                v.version = Some(2);
+                v
+            });
+            patch.key_id = buffa::MessageField::some({
+                let mut v = wa::KeyId::default();
+                v.id = Some(vec![1]);
+                v
+            });
+            patch.patch_mac = Some(vec![0; 32]);
+            patch.snapshot_mac = Some(vec![0; 32]);
+            match missing {
+                "key" => patch.key_id = Default::default(),
+                "patch" => patch.patch_mac = None,
+                _ => patch.snapshot_mac = None,
+            }
+            let mut state = state_at(1, 3);
+            let hash = state.hash;
+            let result = process_patch(
+                &patch,
+                &mut state,
+                |_| Ok(Arc::new(keys.clone())),
+                |_| Ok(None),
+                true,
+                "regular",
+            );
+            assert!(result.is_err(), "missing {missing} must fail");
+            assert_eq!(state.version, 1);
+            assert_eq!(state.hash, hash);
+        }
+    }
+
+    #[test]
+    fn latched_non_genesis_patch_still_requires_macs() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let mut state = state_at(2, 3);
+        state.mac_mismatch_fatal = true;
+        let mut patch = wa::SyncdPatch::default();
+        patch.version = buffa::MessageField::some({
+            let mut v = wa::SyncdVersion::default();
+            v.version = Some(2);
+            v
+        });
+        assert!(matches!(
+            validate_patch_macs(&patch, &state, &keys, "regular", false, false),
+            Err(AppStateError::PatchMACMismatch)
+        ));
+        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
+        assert!(matches!(
+            validate_patch_macs(&patch, &state, &keys, "regular", false, false),
+            Err(AppStateError::PatchSnapshotMACMismatch)
+        ));
     }
 
     #[test]
@@ -2674,7 +2752,7 @@ mod tests {
     }
 
     /// When local version is 0 (no prior state), any patch version should be
-    /// accepted — we can't validate version continuity without a baseline.
+    /// accepted - we can't validate version continuity without a baseline.
     /// WA Web: "empty lthash" is retryable, but the patch still applies.
     #[test]
     fn test_patch_version_check_skipped_when_no_prior_state() {
@@ -2691,10 +2769,10 @@ mod tests {
             8000,
         );
 
-        // Fresh state — version 0, empty hash
+        // Fresh state - version 0, empty hash
         let mut state = HashState::default();
 
-        // Patch version 42 — should be accepted since no prior state
+        // Patch version 42 - should be accepted since no prior state
         let patch = {
             let mut proto = wa::SyncdPatch::default();
             proto.version = buffa::MessageField::some({
@@ -2751,7 +2829,7 @@ mod tests {
         );
     }
 
-    /// Repeats collapse so a 12-mutation patch still fits on one line —
+    /// Repeats collapse so a 12-mutation patch still fits on one line -
     /// including interleaved ones, which adjacent-run compression would miss.
     #[test]
     fn mutation_summary_aggregates_repeats_globally() {

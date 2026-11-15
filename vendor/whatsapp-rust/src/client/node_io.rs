@@ -6,7 +6,7 @@ use crate::client::{PhashWaiter, ResponseWaiter, StreamedResponse};
 use wacore::net::DisconnectReason;
 use wacore::stanza::wire_tags::StanzaTag;
 
-/// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
+/// Non-error exits of [`Client::read_messages_loop`] - `ServerRecycle` keeps the
 /// routine reconnect path out of `Err`, so severity consumers (logs, error
 /// trackers) only fire for genuine failures.
 pub(crate) enum ReadLoopExit {
@@ -16,7 +16,7 @@ pub(crate) enum ReadLoopExit {
     ServerRecycle(DisconnectReason),
 }
 
-/// Genuine failures of [`Client::read_messages_loop`] — everything here is worth
+/// Genuine failures of [`Client::read_messages_loop`] - everything here is worth
 /// reporting loudly, unlike [`ReadLoopExit`].
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum ReadLoopError {
@@ -71,7 +71,7 @@ fn from_jid_matches(
 ///
 /// `success` and `failure` settle authentication, `stream:error` drives
 /// shutdown and reconnection, and `ack` resolves the waiters a send is blocked
-/// on. Letting a consumer take one would not extend the client — it would leave
+/// on. Letting a consumer take one would not extend the client - it would leave
 /// it authenticated-but-unaware, or never reconnecting, or waiting forever on a
 /// send that already completed.
 ///
@@ -87,7 +87,7 @@ fn is_connection_critical(node: &wacore_binary::NodeRef<'_>) -> bool {
 /// A server-initiated ping, which this client owes a pong.
 ///
 /// Type-agnostic on an absent type, like WA Web's `handleIq`, but never a
-/// `type="result"`/`"error"` ping — that is a response to our own ping, and
+/// `type="result"`/`"error"` ping - that is a response to our own ping, and
 /// ponging it back is wrong.
 fn is_ping_request(node: &wacore_binary::NodeRef<'_>) -> bool {
     node.get_attr("type").is_none_or(|s| s.as_str() == "get")
@@ -185,7 +185,7 @@ impl Client {
     /// instance for the drain-flush safety argument to hold.
     pub(crate) async fn acquire_message_processing_permit(&self) -> async_lock::SemaphoreGuardArc {
         // A holder stalling while the drain semaphore is at 1 permit freezes
-        // every lane and sender with no other signal — surface long waits
+        // every lane and sender with no other signal - surface long waits
         // instead of hanging silently. The slow path keeps ONE acquire future
         // alive across warn ticks so the waiter never loses its queue position.
         const PERMIT_WAIT_WARN: Duration = Duration::from_secs(10);
@@ -222,8 +222,8 @@ impl Client {
     /// Read until the connection ends, reporting how it ended.
     ///
     /// Deliberately NOT instrumented, on the same grounds as `keepalive_loop`
-    /// and `run`: a span opened here lives for the whole connection — days on a
-    /// long-lived session — so nothing exports until the disconnect, every
+    /// and `run`: a span opened here lives for the whole connection - days on a
+    /// long-lived session - so nothing exports until the disconnect, every
     /// per-frame span hangs off a parent that never closes, and any duration
     /// histogram over it measures uptime rather than work. The loop's entry and
     /// exit are events instead, and the per-frame spans (`wa.conn.node`,
@@ -235,7 +235,7 @@ impl Client {
         let outcome = self.read_messages_loop_inner().await;
         // The exit reason at the same level as the entry: with the span gone,
         // this is what pairs a loop that started with the connection that ended
-        // it. Severity stays with the callers — `drive_connection` decides
+        // it. Severity stays with the callers - `drive_connection` decides
         // which of these is worth an event and which is routine.
         match &outcome {
             Ok(ReadLoopExit::Expected) => {
@@ -257,7 +257,7 @@ impl Client {
         drop(rx_guard);
 
         // The noise socket is installed before this loop starts (connect_internal)
-        // and replaced only across reconnects, which tear this loop down first —
+        // and replaced only across reconnects, which tear this loop down first -
         // so resolve it once instead of locking the mutex per frame.
         let noise_socket = self
             .get_noise_socket()
@@ -312,14 +312,14 @@ impl Client {
                                     // Check if we should exit after processing (e.g., after 515 stream error)
                                     if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
                                         debug!("Expected disconnect signaled during frame processing. Exiting message loop.");
-                                        // The batch (this frame included — its counter
+                                        // The batch (this frame included - its counter
                                         // increment is below) must not vanish from the
                                         // wire counters on this exit path.
                                         self.stats.record_recv_batch_with(wire_bytes, frames_in_batch + 1, || self.runtime.monotonic_time());
                                         return Ok(ReadLoopExit::Expected);
                                     }
 
-                                    // Cooperative yield — frequency and behavior are runtime-defined.
+                                    // Cooperative yield - frequency and behavior are runtime-defined.
                                     frames_in_batch += 1;
                                     if frames_in_batch.is_multiple_of(self.runtime.yield_frequency())
                                         && let Some(yield_fut) = self.runtime.yield_now()
@@ -338,7 +338,7 @@ impl Client {
                             Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
                                 if !self.expected_session_disconnect(Ordering::Relaxed) {
                                     // A routine server recycle (clean EOF / normal close) is not
-                                    // an error — quiet log, Ok exit. A real transport error stays
+                                    // an error - quiet log, Ok exit. A real transport error stays
                                     // WARN + Err so it's never hidden behind reconnect noise.
                                     if reason.is_clean_shutdown() {
                                         info!("Connection closed by server ({reason}); reconnecting.");
@@ -351,7 +351,7 @@ impl Client {
                                     return Ok(ReadLoopExit::Expected);
                                 }
                             }
-                            // Event channel closed (no DisconnectReason available) — the
+                            // Event channel closed (no DisconnectReason available) - the
                             // transport task ended without reporting why. No reason means we
                             // can't prove it was a clean recycle, so it stays loud (WARN),
                             // matching the conservative `Unknown` rule in is_clean_shutdown.
@@ -500,8 +500,8 @@ impl Client {
             && self.node_waiter_count.load(Ordering::Acquire) == 0
             && !self.offline_sync_metrics.active.load(Ordering::Acquire)
         {
-            use wacore::xml::DisplayableNodeRef;
-            debug!(target: "Client/Recv", "{}", DisplayableNodeRef(node.get()));
+            use crate::logging::StanzaSummary;
+            debug!(target: "Client/Recv", "{}", StanzaSummary::from(node.get()));
             self.handle_ack_response_owned(node);
             return;
         }
@@ -556,7 +556,7 @@ impl Client {
         enqueue_group: bool,
     ) {
         let generation = self.connection_generation.load(Ordering::Acquire);
-        use wacore::xml::DisplayableNodeRef;
+        use crate::logging::StanzaSummary;
         let nr = node.get();
         // Classified once; every gate below dispatches on the enum instead of
         // re-comparing the tag string.
@@ -679,7 +679,7 @@ impl Client {
             let name = name.as_deref().unwrap_or("<unknown>");
             debug!(target: "Client/Recv", "Received app state sync response for '{name}' (hiding content).");
         } else {
-            debug!(target: "Client/Recv","{}", DisplayableNodeRef(nr));
+            debug!(target: "Client/Recv","{}", StanzaSummary::from(nr));
         }
 
         // Emit raw node before any early returns so all decoded stanzas
@@ -767,7 +767,7 @@ impl Client {
         tag: Option<StanzaTag>,
         generation: u64,
     ) {
-        use wacore::xml::DisplayableNodeRef;
+        use crate::logging::StanzaSummary;
         let nr = node.get();
         let mut cancelled = false;
 
@@ -812,7 +812,7 @@ impl Client {
             // A tag the client models but answers some other way gets nothing
             // here: a direct <message> draws a delivery <receipt>, an <iq>
             // draws an <iq type="result">, and a generic <ack class="message">
-            // is neither. Inventing one is worse than silence — whoever claimed
+            // is neither. Inventing one is worse than silence - whoever claimed
             // the stanza took on the reply. The tags `should_ack` covers are
             // unaffected; they were already answered above.
             //
@@ -898,7 +898,7 @@ impl Client {
                 if !handled {
                     warn!(
                         "Received unknown top-level node: {}",
-                        DisplayableNodeRef(node.get())
+                        StanzaSummary::from(node.get())
                     );
                     // The nack is this stanza's acknowledgement.
                     cancelled |= self.nack_unrecognized_stanza(node.get());
@@ -920,7 +920,7 @@ impl Client {
     /// Offer a stanza to the registered interceptors.
     ///
     /// Returns whether one took it. The first to claim the stanza wins, so an
-    /// interceptor registered earlier can shadow a later one — registration
+    /// interceptor registered earlier can shadow a later one - registration
     /// order is the priority order.
     fn intercept_stanza(
         self: &Arc<Self>,
@@ -1467,7 +1467,7 @@ impl Client {
             // WA Web bumps `lc` after each successful auth (Start/Backend.js
             // listener on `onOpenSocketStream`). The Comms `onConnect` handler
             // gates the trigger on `isRegistered()`, so the bump only happens
-            // for already-paired logins — never during the pairing XX
+            // for already-paired logins - never during the pairing XX
             // handshake. We mirror that by skipping when `device.pn` is None.
             let already_paired = client_clone
                 .persistence_manager
@@ -1524,12 +1524,12 @@ impl Client {
                 return;
             }
             // WA Web PassiveTasks: the pre-key upload is a passive task, not a gate
-            // on going active — it only publishes keys for peers' FUTURE sessions
+            // on going active - it only publishes keys for peers' FUTURE sessions
             // (the offline backlog uses keys we already hold, and a fresh device's
             // server pool is empty). Awaiting it here just delayed offline delivery,
             // so spawn it like RotateKeyJob below.
             // Pre-key upload then RotateKeyJob, ordered on ONE detached task.
-            // Both re-declare the signed pre-key to the server — the upload bundles
+            // Both re-declare the signed pre-key to the server - the upload bundles
             // the CURRENT one with its one-time keys, rotation uploads a freshly
             // promoted one. Run as two independent tasks they can overlap, and if
             // rotation lands first, the upload (built from a pre-rotation snapshot)
@@ -1552,7 +1552,7 @@ impl Client {
                         return;
                     }
 
-                    // Diagnostics only — it reads two session rows and logs what it
+                    // Diagnostics only - it reads two session rows and logs what it
                     // found, establishing nothing (the PN→LID migration is lazy, on
                     // the first message). It used to sit between `<success>` and the
                     // `set_passive(false)` that gates offline delivery, where its two
@@ -1734,7 +1734,7 @@ impl Client {
                 // inlined here, the fresh-pairing arm's watchdog handle,
                 // key-share listener, batched-sync future, outcome and plan
                 // added ~7 KB to a task that is spawned on every connection and
-                // stays parked through the whole offline drain — for a branch
+                // stays parked through the whole offline drain - for a branch
                 // that runs once per device lifetime.
                 Box::pin(client_clone.run_initial_app_state_sync(
                     task_generation,
@@ -1773,7 +1773,7 @@ impl Client {
     /// app-state collections (WA Web's `syncCriticalData`) under a 180 s
     /// watchdog, then hand the rest to a background sync.
     ///
-    /// Its own `async fn` so the caller can box it — see the call site in
+    /// Its own `async fn` so the caller can box it - see the call site in
     /// [`Self::handle_success`]. Returning early here is what returning from
     /// the post-login task was before the extraction: nothing follows this arm.
     async fn run_initial_app_state_sync(
@@ -1831,7 +1831,7 @@ impl Client {
             #[cfg(feature = "bench-harness")]
             let _startup_task = timeout_startup;
             timeout_client.runtime.sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS)).await;
-            // Check generation — if connection was replaced, this timeout is stale
+            // Check generation - if connection was replaced, this timeout is stale
             if timeout_client.connection_generation.load(Ordering::SeqCst)
                 != timeout_generation
             {
@@ -1849,7 +1849,7 @@ impl Client {
                      Reconnecting to retry."
                 );
                 // WhatsApp Web does socketLogout here which clears device identity.
-                // We reconnect instead — preserving credentials and keeping the
+                // We reconnect instead - preserving credentials and keeping the
                 // run loop active so auto-reconnect can retry the sync.
                 timeout_client.reconnect_immediately().await;
             }
@@ -1857,7 +1857,7 @@ impl Client {
 
         // Brief grace for the auto-shared key that the primary sends at pairing
         // (the WA Web primary path). The listener is registered before the flag
-        // check because the notifier is not sticky — a key-share landing in the
+        // check because the notifier is not sticky - a key-share landing in the
         // load→listen gap would otherwise be missed. This wait is only an
         // optimization to avoid a redundant explicit key request in the common
         // fast case; if the key is late (heavy history sync) or never
@@ -2217,8 +2217,8 @@ impl Client {
     fn warn_ack_waiter_dropped(rejected: &Arc<wacore_binary::OwnedNodeRef>) {
         warn!(
             target: "Client/Ack",
-            "Failed to send ACK response to waiter for ID {:?}. Receiver was likely dropped.",
-            rejected.get().get_attr("id")
+            "Failed to send ACK response to waiter: {}. Receiver was likely dropped.",
+            StanzaSummary::from(rejected.get())
         );
     }
 
@@ -2236,32 +2236,31 @@ impl Client {
         // resolves Ok to the caller, so without this the failure is invisible.
         if let Some(error_code) = &ack_error {
             let code = error_code.as_str();
-            let id = ack_id.as_ref().map(|v| v.as_str());
             match code.as_ref() {
                 "463" => {
                     warn!(
                         target: "Client/Ack",
-                        "Received 463 (MissingTcToken) nack for msg {:?}. \
+                        "Received 463 (MissingTcToken) nack: {}. \
                          The recipient requires a valid tctoken or cstoken. \
                          This may indicate a reachout timelock on the account.",
-                        id
+                        StanzaSummary::from(node)
                     );
                 }
                 "479" => {
                     warn!(
                         target: "Client/Ack",
-                        "Received 479 (SmaxInvalid) nack for msg {:?}. \
+                        "Received 479 (SmaxInvalid) nack: {}. \
                          A stanza field has an incorrect format (e.g. wrong JID format or content type).",
-                        id
+                        StanzaSummary::from(node)
                     );
                 }
-                other => {
+                _ => {
                     warn!(
                         target: "Client/Ack",
-                        "Received {other} nack for msg {:?}; the message was likely \
+                        "Received nack: {}; the message was likely \
                          not delivered (e.g. 400 = malformed stanza, 404 = recipient \
                          not found, 503 = service unavailable).",
-                        id
+                        StanzaSummary::from(node)
                     );
                 }
             }
@@ -2333,7 +2332,7 @@ impl Client {
             self.record_protocol_terminal_reason(ProtocolTerminalReason::Conflict(kind));
             info!(
                 "Got stream error indicating client was removed or replaced (conflict={}). Logging out.",
-                conflict_type
+                wacore_binary::diagnostics::ProtocolText::new(&conflict_type)
             );
             self.expect_session_disconnect();
             self.stop_auto_reconnect_permanently();
@@ -2421,7 +2420,7 @@ impl Client {
                     self.apply_reconnect_penalty(5);
                     // Not fidelity: WA Web (Handle/StreamError.js) special-cases
                     // only 500..600, so 429 is indistinguishable from any other
-                    // reconnect there — survivable because a human watches the UI.
+                    // reconnect there - survivable because a human watches the UI.
                     // An embedder has none, so report the rate limit through
                     // `StreamError`. Dispatched after the stores so a handler
                     // sees the rate-limited session.
@@ -2441,7 +2440,7 @@ impl Client {
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
                     // code (e.g. <ack/>): treat as informational so we don't trigger reconnect
-                    // storms. is_logged_in stays true on purpose — whatsmeow clears it eagerly,
+                    // storms. is_logged_in stays true on purpose - whatsmeow clears it eagerly,
                     // but here is_fully_ready() gates prekey uploads and we want them to keep
                     // working while the socket is still alive. Severity is warn!, not error!,
                     // because the connection is intentionally preserved.
@@ -2461,21 +2460,14 @@ impl Client {
                         self.invalidate_session_authentication();
                         should_disconnect = true;
                     } else if let Some(ack) = node.get_optional_child("ack") {
-                        let id = ack
-                            .get_attr("id")
-                            .map(|v| v.as_str().to_string())
-                            .unwrap_or_default();
-                        let class = ack
-                            .get_attr("class")
-                            .map(|v| v.as_str().to_string())
-                            .unwrap_or_default();
                         warn!(
-                            "Stream error carrying <ack> (class={class:?}, id={id}): the server is \
+                            "Stream error carrying {}: the server is \
                              still owed a transport ack for that stanza and recycles the stream \
-                             until it arrives; reconnect follows on stream end"
+                             until it arrives; reconnect follows on stream end",
+                            StanzaSummary::from(ack)
                         );
                     } else {
-                        warn!("Unknown stream error: {}", DisplayableNodeRef(node));
+                        warn!("Unknown stream error: {}", StanzaSummary::from(node));
                     }
                     self.core.event_bus.dispatch(Event::StreamError(
                         crate::types::events::StreamError::builder()
@@ -2525,20 +2517,20 @@ impl Client {
         }
         // Announced after the classification, not before it. This notify is what
         // wakes work parked in `await_connection`, and that work answers by
-        // reading the state — so announcing first offers it the state of a
+        // reading the state - so announcing first offers it the state of a
         // client that has not yet decided, and the decision that follows makes
         // no sound of its own. Nothing awaits between the stores and here, so
         // the pair is what a waiter observes.
         self.notify_connection_shutdown();
 
         // Every branch below keeps the stanza on its event. The server states
-        // things here exactly once — an account lock's one-time `appeal_token`,
-        // a ban's support URL — and a `warn!` line is not a delivery channel.
+        // things here exactly once - an account lock's one-time `appeal_token`,
+        // a ban's support URL - and a `warn!` line is not a delivery channel.
         if reason.is_logged_out() {
             // `location` (e.g. "rva") is a routing token, not the cause.
             warn!(
                 "Got {reason:?} connect failure, logging out: {}",
-                DisplayableNodeRef(node)
+                StanzaSummary::from(node)
             );
             self.core.event_bus.dispatch(Event::LoggedOut(Box::new(
                 crate::types::events::LoggedOut::builder()
@@ -2556,7 +2548,7 @@ impl Client {
         {
             warn!(
                 "Temporary ban connect failure: {}",
-                DisplayableNodeRef(node)
+                StanzaSummary::from(node)
             );
             self.core.event_bus.dispatch(Event::TemporaryBan(Box::new(
                 crate::types::events::TemporaryBan::builder()
@@ -2579,7 +2571,7 @@ impl Client {
             // or does not fit a `Duration`: WA Web errors out there instead of
             // reporting a zero-length ban, so the raw stanza is all we can
             // honestly hand over.
-            warn!("Unknown connect failure: {}", DisplayableNodeRef(node));
+            warn!("Unknown connect failure: {}", StanzaSummary::from(node));
             self.core.event_bus.dispatch(Event::ConnectFailure(
                 crate::types::events::ConnectFailure::builder()
                     .reason(reason)
@@ -2921,7 +2913,7 @@ mod tests {
     ///
     /// `size_of_val` on the unsized `dyn Future` behind the `Pin<Box<_>>` reads
     /// the vtable, so what it reports is exactly the coroutine layout the boxing
-    /// allocated — the thing a task's resident cost is made of.
+    /// allocated - the thing a task's resident cost is made of.
     struct SizingRuntime {
         inner: TokioRuntime,
         sizes: Arc<std::sync::Mutex<Vec<usize>>>,

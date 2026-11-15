@@ -2,7 +2,7 @@
 
 Cópia de `wacore/appstate` de
 [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) no commit
-`66a6aa479b79cde35be6d05da0fa987a4b574d46` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
+`e634d245f71d66e2ae55f79ef714c4ca01615ed8` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
 `Cargo.toml` do ZapFast. O manifesto troca os campos herdados do workspace
 pelos valores desse commit e os crates irmãos (`wacore-binary`,
 `wacore-libsignal`, `waproto`) pela fonte git do mesmo commit. Sem `benches` ou testes de integração. As fixtures sintéticas exigidas

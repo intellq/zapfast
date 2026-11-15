@@ -69,7 +69,7 @@ impl Client {
     /// decrypt at all: the consumer that registered the handler already sees
     /// its own `Err` directly, the handler runs in a detached task, and
     /// reporting from there would break the one ordering this event does
-    /// promise — that a stanza's events all come from its receive task.
+    /// promise - that a stanza's events all come from its receive task.
     ///
     /// Deliberately *not* deduplicated: `UndecryptableMessage` is single-flight
     /// per [`SenderMessageId`] because a UI must not show two placeholders for one
@@ -99,7 +99,7 @@ impl Client {
     }
 
     /// Same, for a classification-time failure where the `type` attribute is
-    /// whatever the wire carried — a type this build does not implement, or
+    /// whatever the wire carried - a type this build does not implement, or
     /// none at all. The copy is made past the gate, so an unheld lease still
     /// costs one atomic load.
     pub(crate) fn report_raw_enc_decrypt_failure(
@@ -165,7 +165,7 @@ impl Client {
         // careful thing to do, and it is a trap: the resolution depends on a
         // LID mapping that is learned at runtime, so the key moves when the
         // mapping appears. Chasing that with a second alias key spawns a
-        // problem per direction it can move — the chat migrates too in a 1:1,
+        // problem per direction it can move - the chat migrates too in a 1:1,
         // hosted namespaces are outside `swap_pn_lid_namespace`, two keys
         // cannot be claimed under one atomic reservation, and every entry
         // costs two slots of a bounded cache.
@@ -174,8 +174,8 @@ impl Client {
         // redelivery that switches namespace mid-flight dispatches a second
         // `UndecryptableMessage` for one message. That is the lesser harm.
         // A duplicate placeholder is visible and recoverable; the alternative
-        // this replaced — one sender's message swallowing another's because
-        // they share an id — loses a message with nothing to say so.
+        // this replaced - one sender's message swallowing another's because
+        // they share an id - loses a message with nothing to say so.
         let dedup_key = wacore::types::message::SenderMessageId::new(
             info.source.chat.clone(),
             info.id.clone(),
@@ -261,7 +261,7 @@ impl Client {
             // server's queue and leave the message undecryptable.
             if client
                 .withhold_receipts
-                .load(std::sync::atomic::Ordering::Acquire)
+                .load(Ordering::Acquire)
             {
                 client
                     .send_transport_ack(&info, ack_recipient.as_ref())
@@ -339,7 +339,7 @@ impl Client {
         msg_id: &str,
         sender: &Jid,
     ) -> String {
-        // Two independent LID/PN resolves for different JIDs — run concurrently.
+        // Two independent LID/PN resolves for different JIDs - run concurrently.
         let (chat, sender) = futures::join!(
             self.resolve_encryption_jid(chat),
             self.resolve_encryption_jid(sender),

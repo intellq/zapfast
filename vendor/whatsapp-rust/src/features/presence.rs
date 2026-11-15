@@ -134,7 +134,7 @@ impl<'a> Presence<'a> {
     /// ```
     pub async fn subscribe(&self, jid: impl Into<Jid>) -> Result<(), PresenceError> {
         let jid = &jid.into();
-        debug!("presence subscribe: subscribing to {}", jid);
+        debug!("presence subscribe: subscribing to {}", jid.observe());
         let node = self.build_subscription_node(jid).await;
         self.client.send_node(node).await?;
         self.client.track_presence_subscription(jid.clone());
@@ -155,7 +155,7 @@ impl<'a> Presence<'a> {
         // Re-read after the token lookup, which awaits. An `unsubscribe` landing
         // in that window has already sent its own stanza, so subscribing now
         // would leave the peer subscribed while we no longer track it. This
-        // narrows the window rather than closing it — `send_node` awaits too —
+        // narrows the window rather than closing it - `send_node` awaits too -
         // but the lookup is the wide half and the re-read costs an uncontended
         // lock.
         if !self.client.is_presence_subscription_tracked(jid) {
@@ -174,7 +174,7 @@ impl<'a> Presence<'a> {
     /// <presence type="unsubscribe" to="user@s.whatsapp.net"/>
     /// ```
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
-        debug!("presence unsubscribe: unsubscribing from {}", jid);
+        debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
         let node = self.build_unsubscription_node(jid);
         self.client.send_node(node).await?;
         self.client.untrack_presence_subscription(jid);
@@ -220,7 +220,7 @@ impl Client {
     /// tcToken lookup is one store read per contact, and the whole window's
     /// worth collapses into a single backend call. And awaiting each
     /// `send_node` in turn guarantees the noise sender never has more than one
-    /// job queued, so every stanza became its own transport write — one TLS
+    /// job queued, so every stanza became its own transport write - one TLS
     /// record, one WebSocket frame and one syscall per contact; issuing a
     /// window at once is what lets the sender coalesce them, exactly as the
     /// transport-ack worker does.
@@ -256,7 +256,7 @@ impl Client {
             }
 
             // An `unsubscribe` may land at any point in the walk, so the
-            // tracking set is re-read here and again after the lookup — never
+            // tracking set is re-read here and again after the lookup - never
             // taken from the snapshot above, which would let this undo it.
             let pending: Vec<Jid> = window
                 .iter()
@@ -277,7 +277,10 @@ impl Client {
                     let node = Presence::subscription_node_with_token(jid, token);
                     async move {
                         if let Err(err) = self.send_node(node).await {
-                            warn!("Failed to re-subscribe to presence for {jid}: {err:?}");
+                            warn!(
+                                "Failed to re-subscribe to presence for {}: {err:?}",
+                                jid.observe()
+                            );
                         }
                     }
                 })
@@ -696,7 +699,7 @@ mod tests {
         }
         // The set is not modified between this read and the walk's own, and a
         // `HashSet` iterates one state in one order, so this is the order the
-        // walk will use — which is what makes "in the second window" true.
+        // walk will use - which is what makes "in the second window" true.
         let walk_order = client.tracked_presence_subscriptions();
         let unsubscribed = walk_order[RESUBSCRIBE_WINDOW].clone();
 

@@ -192,7 +192,7 @@ pub(crate) async fn handle_group_notification(
         if !scope.is_current(client) {
             return false;
         }
-        // Granularly patch group cache instead of invalidating — matches WA Web's
+        // Granularly patch group cache instead of invalidating - matches WA Web's
         // addParticipantInfo / removeParticipantInfo pattern and avoids a
         // group metadata IQ round-trip.
         match &action {
@@ -276,7 +276,7 @@ pub(crate) async fn handle_group_notification(
                 // unconditionally. We can't granularly patch (the action
                 // carries only the new participants, not the old JID), so drop
                 // the now-stale metadata blob and force-rotate our own sender
-                // key so the next send regenerates and redistributes — matching
+                // key so the next send regenerates and redistributes - matching
                 // WA Web's forward-secrecy rotation and clearing the stale
                 // has_key tracking for the departed number.
                 debug!(
@@ -380,7 +380,7 @@ pub(crate) async fn handle_group_notification(
 /// It goes through `lock_group_metadata` rather than dropping the cache entry
 /// directly, because that lane *is* the invalidation protocol. A cold
 /// `routing_info` holds the guard across its IQ precisely so an invalidation
-/// cannot be lost against it — with no cached `Arc` to compare, the lane is
+/// cannot be lost against it - with no cached `Arc` to compare, the lane is
 /// the only thing that distinguishes "still absent" from "a notification
 /// invalidated an already-absent snapshot", and it publishes its result
 /// unconditionally. An eviction taken outside the lane is invisible to that
@@ -390,7 +390,7 @@ pub(crate) async fn handle_group_notification(
 ///
 /// It is spawned, because `Client::process_node` defers this stanza's
 /// transport `<ack>` until the router's dispatch returns, and one notification
-/// may name up to 10 000 groups — WA Web's parser bounds the `<group>`
+/// may name up to 10 000 groups - WA Web's parser bounds the `<group>`
 /// children at `1..1e4`. A lane acquisition and a storage round trip each,
 /// drained serially, is long enough for the server to retransmit and start the
 /// work over.
@@ -401,7 +401,7 @@ pub(crate) async fn handle_group_notification(
 /// `handleGroupsDirtyNotificationJob` queues a persisted job and does not run
 /// it until `waitForOfflineDeliveryEnd()` and `waitForConnection()` have both
 /// resolved. Closing it entirely needs an invalidation generation the cache
-/// does not have — see the PR discussion.
+/// does not have - see the PR discussion.
 ///
 /// Deliberately unguarded, unlike the dirty-bit resync in `handlers/ib.rs`.
 /// That one sends an IQ whose result belongs to the connection that asked for
@@ -415,8 +415,8 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
     use futures::StreamExt;
 
     // Each group's work sits behind its own per-JID lane, so entries never
-    // contend with one another; this bounds how many storage round trips — and,
-    // for a custom cache store, remote ones — are in flight at once. Draining
+    // contend with one another; this bounds how many storage round trips - and,
+    // for a custom cache store, remote ones - are in flight at once. Draining
     // serially would make a group's stale window the sum of every entry ahead
     // of it, which with the parser's 10 000-group ceiling is a tail measured in
     // whole round-trip multiples rather than one.
@@ -537,7 +537,7 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         warn!(
             target: "Client/Mex",
             "mex notification missing <update> child: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };
@@ -546,7 +546,7 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         warn!(
             target: "Client/Mex",
             "mex notification <update> missing op_name attribute: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };
@@ -627,7 +627,7 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         });
 }
 
-/// Handle `<notification type="disappearing_mode">` — a contact changed
+/// Handle `<notification type="disappearing_mode">` - a contact changed
 /// their default disappearing messages setting.
 ///
 /// WA Web: `WAWebHandleDisappearingModeNotification` parses the
@@ -644,20 +644,20 @@ pub(crate) fn handle_disappearing_mode_notification(client: &Arc<Client>, node: 
     let Some(dm_node) = node.get_optional_child("disappearing_mode") else {
         warn!(
             "disappearing_mode notification missing <disappearing_mode> child: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };
 
     let mut dm_attrs = dm_node.attrs();
 
-    // WA Web: `t.attrInt("duration", 0)` — defaults to 0 (disabled).
+    // WA Web: `t.attrInt("duration", 0)` - defaults to 0 (disabled).
     let duration = dm_attrs
         .optional_string("duration")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
 
-    // WA Web: `t.attrTime("t")` — required, no default.
+    // WA Web: `t.attrTime("t")` - required, no default.
     let Some(setting_timestamp) = dm_attrs
         .optional_string("t")
         .and_then(|s| s.parse::<i64>().ok())
@@ -665,7 +665,7 @@ pub(crate) fn handle_disappearing_mode_notification(client: &Arc<Client>, node: 
     else {
         warn!(
             "disappearing_mode notification missing or invalid 't' attribute: {}",
-            wacore::xml::DisplayableNodeRef(node)
+            crate::logging::StanzaSummary::from(node)
         );
         return;
     };

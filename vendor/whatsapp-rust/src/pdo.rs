@@ -320,7 +320,7 @@ pub(crate) fn test_pending(
 }
 
 /// Peer-message destination keyed by the namespace the phone's Signal
-/// store actually uses — LID after migration, PN before. Mirrors
+/// store actually uses - LID after migration, PN before. Mirrors
 /// whatsmeow's `SendPeerMessage` → `cli.getOwnID().ToNonAD()`. WA Web's
 /// PN-only target leaves the LID slot stranded post-migration.
 fn self_peer_target(device: &wacore::store::Device) -> Result<Jid, crate::client::ClientError> {
@@ -1695,13 +1695,13 @@ impl Client {
                     .messages(Arc::from([wacore::types::events::InboundMessage::builder(
                     )
                     .message(Arc::from(message))
-                    .info(message_info)
+                    .info(Arc::clone(&message_info))
                     .maybe_ephemeral_expiration(ephemeral_expiration)
                     .build()]))
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
-        publication.complete();
+        self.complete_dispatch_publication(publication, [&message_info], true);
     }
 
     async fn obsolete_pdo_response(
@@ -1948,7 +1948,7 @@ mod tests {
 
     /// LID-migrated bots must address peer messages over LID so the
     /// pkmsg emitted alongside the PDO refreshes the phone's LID-keyed
-    /// Signal slot — sending the same pkmsg to PN leaves the LID slot
+    /// Signal slot - sending the same pkmsg to PN leaves the LID slot
     /// on a diverged ratchet and the inbound side never recovers.
     /// Whatsmeow's `SendPeerMessage` picks the same way via
     /// `cli.getOwnID().ToNonAD()` (`Store.GetJID()` returns LID
@@ -2423,7 +2423,7 @@ mod tests {
     /// The pending map is keyed by `(chat, id)` and its slot expires and can be
     /// evicted, so the entry present when a response lands is not necessarily
     /// the one it answers. Adopting it anyway would dispatch one sender's
-    /// recovered content under the other's identity — worse than the missing
+    /// recovered content under the other's identity - worse than the missing
     /// placeholder this change set out to fix.
     #[tokio::test]
     async fn a_response_does_not_adopt_another_senders_pending_entry() {
@@ -2506,7 +2506,7 @@ mod tests {
     }
 
     /// The phone answers in PN while a LID-addressed group stored the LID, and
-    /// that is the same author — the entry must be kept.
+    /// that is the same author - the entry must be kept.
     ///
     /// Comparing one spelling would reject every genuine entry from a LID
     /// group and fall back to rebuilding, discarding the addressing mode,
@@ -2892,7 +2892,7 @@ mod tests {
     }
 
     /// Two directions of one DM can share an id, and both their responses omit
-    /// the participant — so direction is the only thing left to agree on.
+    /// the participant - so direction is the only thing left to agree on.
     #[tokio::test]
     async fn a_participant_less_response_checks_the_direction() {
         use buffa::Message as _;

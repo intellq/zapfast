@@ -3,6 +3,88 @@ use std::sync::Arc;
 use crate::Client;
 use wacore_binary::{Jid, Node, OwnedNodeRef};
 
+#[cfg(test)]
+pub(crate) fn adv_test_account() -> &'static wacore::libsignal::protocol::KeyPair {
+    static KEY: std::sync::OnceLock<wacore::libsignal::protocol::KeyPair> =
+        std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        wacore::libsignal::protocol::KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>())
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn seed_adv_primary(client: &Client, user: &Jid) {
+    use wacore::types::jid::JidExt;
+    client
+        .signal_cache
+        .put_identity(
+            &user.with_device(0).to_protocol_address(),
+            adv_test_account().public_key.public_key_bytes(),
+        )
+        .await;
+}
+
+#[cfg(test)]
+pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
+    let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+    signed.account_signature = Some(
+        adv_test_account()
+            .private_key
+            .calculate_signature(
+                &[&[6, 2], details.as_slice()].concat(),
+                &mut rand::make_rng::<rand::rngs::StdRng>(),
+            )
+            .unwrap()
+            .to_vec(),
+    );
+    signed.details = Some(details);
+    waproto::codec::adv_signed_key_index_list_to_vec(&signed)
+}
+
+#[cfg(test)]
+pub(crate) async fn signed_device_add(
+    client: &Client,
+    user: &str,
+    device: &wacore::stanza::devices::DeviceElement,
+) {
+    seed_adv_primary(client, &device.jid).await;
+    let Some(mut record) = client.load_device_record(user).await else {
+        client.patch_device_add(user, device, None).await;
+        return;
+    };
+    record.edit_devices(|devices| {
+        for old in devices {
+            if old.device_id() != 0 && old.key_index().is_none() {
+                *old = wacore::store::traits::DeviceInfo::new(
+                    old.device_id(),
+                    Some(u32::from(old.device_id())),
+                )
+                .with_hosting(old.is_hosted());
+            }
+        }
+    });
+    client.update_device_list(record.clone()).await.unwrap();
+    let mut device = device.clone();
+    let index = *device.key_index.get_or_insert(u32::from(device.jid.device));
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = record.raw_id.or(Some(1));
+    details.timestamp = Some(100);
+    details.valid_indexes = record
+        .devices
+        .iter()
+        .filter_map(|old| old.key_index())
+        .chain([index])
+        .collect();
+    details.current_index = details.valid_indexes.iter().copied().max();
+    let signed = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 100,
+        signed_bytes: Some(sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    client.patch_device_add(user, &device, Some(&signed)).await;
+}
+
 /// Marshal a `Node` into an `Arc<OwnedNodeRef>` for use in tests, through the
 /// same unpack step the receive path takes.
 pub fn node_to_owned_ref(node: &Node) -> Arc<OwnedNodeRef> {
@@ -159,7 +241,7 @@ pub async fn poll_until(what: &str, mut cond: impl FnMut() -> bool) {
 ///
 /// Retry receipts, PDO fallbacks and transport acks are all spawned there, and
 /// the guard is taken synchronously by the spawn, so a drained scope proves the
-/// spawned side effect completed — including the cases where it must
+/// spawned side effect completed - including the cases where it must
 /// deliberately do nothing.
 pub async fn wait_for_outbound_tasks(client: &Arc<Client>) {
     poll_until("the outbound flush scope to drain", || {
@@ -172,7 +254,7 @@ pub async fn wait_for_outbound_tasks(client: &Arc<Client>) {
 ///
 /// Every waiter in this codebase registers its listener before re-checking the
 /// condition it waits on, so a registered listener is proof the task reached its
-/// await point — the observable a "still waiting" assertion needs instead of a
+/// await point - the observable a "still waiting" assertion needs instead of a
 /// sleep long enough to hope the scheduler got there.
 pub async fn wait_for_notifier_listeners(notifier: &event_listener::Event, count: usize) {
     poll_until(&format!("{count} task(s) parked on the notifier"), || {
@@ -405,7 +487,7 @@ async fn create_test_client_from_backend(
 }
 
 /// Build an isolated in-memory test client over a caller-supplied transport
-/// factory, for tests that need to decide when — or whether — a connection
+/// factory, for tests that need to decide when - or whether - a connection
 /// attempt gets as far as a socket.
 #[cfg(test)]
 pub(crate) async fn create_test_client_with_transport_factory(
@@ -565,14 +647,25 @@ pub mod log_capture {
     use std::sync::{LazyLock, Mutex, OnceLock};
 
     /// The targets tests assert on. A target absent from here is not buffered,
-    /// so [`Session::records_for`] would report it as silent — add it before
+    /// so [`Session::records_for`] would report it as silent - add it before
     /// asserting on it.
     const CAPTURED_TARGETS: &[&str] = &[
         "MessageQueue",
+        "Client/PairCode",
+        "Client/Send",
+        "Client/Recv",
+        "whatsapp_rust::logging",
+        "whatsapp_rust::handlers::iq",
+        "whatsapp_rust::client::node_io",
+        "whatsapp_rust::client::lid_pn",
+        "whatsapp_rust::client::device_registry",
         "Client/Keepalive",
         "whatsapp_rust::client::lifecycle",
         "whatsapp_rust::history_sync",
         "whatsapp_rust::message::receive",
+        "whatsapp_rust::send",
+        "whatsapp_rust::retry",
+        "whatsapp_rust::handlers::notification::device",
         "whatsapp_rust::handlers::ib",
     ];
 
@@ -624,16 +717,16 @@ pub mod log_capture {
     /// Whether this process is running exactly one test, which is what makes an
     /// assertion about the buffer an assertion about the test that filled it.
     ///
-    /// The sink is process-wide and its targets are generic — half the suite
-    /// builds a client and disconnects it — so a sibling test running
+    /// The sink is process-wide and its targets are generic - half the suite
+    /// builds a client and disconnects it - so a sibling test running
     /// concurrently contributes records indistinguishable from the caller's.
     /// Serialising the *asserting* tests is not enough, because the siblings
     /// that pollute never ask for the lock. Isolation is the only guarantee
     /// that holds, so it is required rather than hoped for.
     ///
     /// `cargo nextest`, which is what CI runs, gives every test its own process
-    /// and says so in the environment. Everything else — a threaded
-    /// `cargo test --lib` above all — earns isolation by re-running in a child.
+    /// and says so in the environment. Everything else - a threaded
+    /// `cargo test --lib` above all - earns isolation by re-running in a child.
     fn runs_this_test_alone() -> bool {
         std::env::var_os(CHILD_MARKER).is_some() || std::env::var_os("NEXTEST").is_some()
     }
@@ -686,8 +779,8 @@ pub mod log_capture {
     /// What makes "nothing announced a reconnect" a statement about the test's
     /// own client is [`delegated_to_child`]: the assertions only ever run in a
     /// process running this one test, so nothing else can be logging. The lock
-    /// here covers the remaining case within such a process — a test that
-    /// itself asserts twice — and the empty buffer keeps a record from before
+    /// here covers the remaining case within such a process - a test that
+    /// itself asserts twice - and the empty buffer keeps a record from before
     /// the client existed out of the answer. Records are readable only through
     /// this, so there is no way to assert without both.
     pub struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
