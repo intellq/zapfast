@@ -148,15 +148,15 @@ dependencies = [
 
 [[package]]
 name = "fastframe-dirs"
-version = "0.8.1"
-source = "git+https://github.com/crmne/fastframe?rev=6699f993d61af09719d8d61a02a345119226b056#6699f993d61af09719d8d61a02a345119226b056"
+version = "0.16.1"
+source = "git+https://github.com/crmne/fastframe?rev=ebc7cecb7cfb229e3d6849abd17bff953506fdb8#ebc7cecb7cfb229e3d6849abd17bff953506fdb8"
 dependencies = [
  "directories",
 ]
 
 [[package]]
 name = "fastframe-update"
-version = "0.1.7"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "fastframe-dirs",

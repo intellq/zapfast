@@ -15,11 +15,13 @@ use crate::stage::{
     self, HELPER_LOG, Handoff, INSTALLER_LOG, JOB, PREVIOUS, Prepared, READY, RESULT, STARTED,
     Staged,
 };
-use crate::{APPLY_UPDATE_FLAG, UPDATE_ERROR_FLAG, UPDATE_RECEIPT_FLAG, UpdateConfig};
+use crate::{
+    APPLY_UPDATE_FLAG, UPDATE_ERROR_FLAG, UPDATE_FAILURE_FLAG, UPDATE_RECEIPT_FLAG, UpdateConfig,
+};
 
-/// What a restored app is told. Old helpers send the same text.
+/// What a restored app is told.
 pub(crate) const RESTORED: &str =
-    "The update could not start. The previous version has been restored.";
+    "The update did not finish, so nothing changed. Restart to try again.";
 
 /// Starts the helper and returns once it is watching this process. The app
 /// must quit soon after: the helper waits one minute.
@@ -60,7 +62,9 @@ pub(crate) fn handoff(
             });
             let running = host.current_exe()?;
             fs::copy(&running, &helper).context("Could not prepare the update helper")?;
-            if cfg!(windows) {
+            // Its libraries come along: Windows looks beside the program,
+            // and a Linux program linked with `$ORIGIN` does too.
+            if cfg!(any(windows, target_os = "linux")) {
                 copy_libraries(&running, &staged.directory)
                     .context("Could not prepare the update helper")?;
             }
@@ -109,11 +113,23 @@ pub(crate) fn handoff(
     bail!("The update helper did not start. Try again.")
 }
 
-/// Copies the DLLs beside the running `executable` into `directory`, beside
-/// the helper's copy. Windows looks for a program's DLLs in its own folder,
-/// then the system's, then the working directory, so without them the helper
-/// either fails to start or loads the app's own DLLs from its working
-/// directory and holds them while the installer has to replace them.
+/// A shared library this system loads from beside a program: `.dll` on
+/// Windows, `.so` (or a versioned `.so.1`) on Linux.
+fn is_library(name: &str) -> bool {
+    if cfg!(windows) {
+        name.to_ascii_lowercase().ends_with(".dll")
+    } else {
+        name.ends_with(".so") || name.contains(".so.")
+    }
+}
+
+/// Copies the shared libraries beside the running `executable` into
+/// `directory`, beside the helper's copy. Windows looks for a program's DLLs
+/// in its own folder, then the system's, then the working directory, so
+/// without them the helper either fails to start or loads the app's own DLLs
+/// from its working directory and holds them while the installer has to
+/// replace them. A Linux program linked with an `$ORIGIN` run path (Solco's
+/// Dawn) finds its libraries only beside itself.
 fn copy_libraries(executable: &Path, directory: &Path) -> Result<()> {
     let Some(folder) = executable.parent() else {
         return Ok(());
@@ -121,9 +137,7 @@ fn copy_libraries(executable: &Path, directory: &Path) -> Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
-        let library = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+        let library = is_library(&entry.file_name().to_string_lossy());
         if library && entry.file_type()?.is_file() {
             fs::copy(&path, directory.join(entry.file_name()))?;
         }
@@ -169,8 +183,9 @@ pub(crate) fn run(config: &UpdateConfig, host: &dyn Host, job: &Path) -> Result<
                 installed: Option<&Path>|
      -> Result<()> {
         restore(config, &original, installed)?;
-        fs::write(original.file(RESULT), format!("{message}: {error:#}"))?;
-        restart_with_error(host, &original.installation.executable, arguments)?;
+        let failure = format!("{message}: {error:#}");
+        fs::write(original.file(RESULT), &failure)?;
+        restart_with_error(host, &original.installation.executable, arguments, &failure)?;
         Err(error)
     };
     let executable = match replace(config, host, &original) {
@@ -204,8 +219,8 @@ pub(crate) fn run(config: &UpdateConfig, host: &dyn Host, job: &Path) -> Result<
             if started.is_file() {
                 return Ok(());
             }
-            if child.try_wait()?.is_some() {
-                bail!("The updated app exited before opening its window");
+            if let Some(status) = child.try_wait()? {
+                bail!("The updated app exited before opening its window ({status})");
             }
             if start.elapsed() >= timing.app_start {
                 child.kill();
@@ -350,10 +365,17 @@ fn restore(config: &UpdateConfig, staged: &Staged, installed: Option<&Path>) -> 
     Ok(())
 }
 
-fn restart_with_error(host: &dyn Host, executable: &Path, arguments: &[String]) -> Result<()> {
+fn restart_with_error(
+    host: &dyn Host,
+    executable: &Path,
+    arguments: &[String],
+    failure: &str,
+) -> Result<()> {
     let mut arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
     arguments.push(UPDATE_ERROR_FLAG.into());
     arguments.push(RESTORED.into());
+    arguments.push(UPDATE_FAILURE_FLAG.into());
+    arguments.push(failure.into());
     host.spawn(executable, &arguments, app_directory(executable), None)
         .context("Could not restart the previous app")?;
     Ok(())
@@ -506,14 +528,26 @@ mod tests {
         fs::write(app.join("webgpu_dawn.dll"), b"dawn").unwrap();
         fs::write(app.join("VCRUNTIME140.DLL"), b"runtime").unwrap();
         fs::write(app.join("solco-installer.txt"), b"marker").unwrap();
+        fs::write(app.join("libwebgpu_dawn.so"), b"linux dawn").unwrap();
+        fs::write(app.join("libonnx.so.1"), b"versioned").unwrap();
+        fs::write(app.join("solco.sources"), b"not a library").unwrap();
         copy_libraries(&app.join("solco.exe"), &staging).unwrap();
         let mut copied: Vec<_> = fs::read_dir(&staging)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         copied.sort();
-        assert_eq!(copied, ["VCRUNTIME140.DLL", "webgpu_dawn.dll"]);
-        assert_eq!(fs::read(staging.join("webgpu_dawn.dll")).unwrap(), b"dawn");
+        if cfg!(windows) {
+            assert_eq!(copied, ["VCRUNTIME140.DLL", "webgpu_dawn.dll"]);
+            assert_eq!(fs::read(staging.join("webgpu_dawn.dll")).unwrap(), b"dawn");
+        } else {
+            // A Linux app linked with `$ORIGIN` finds them beside itself.
+            assert_eq!(copied, ["libonnx.so.1", "libwebgpu_dawn.so"]);
+            assert_eq!(
+                fs::read(staging.join("libwebgpu_dawn.so")).unwrap(),
+                b"linux dawn"
+            );
+        }
     }
 
     #[test]
@@ -681,7 +715,9 @@ mod tests {
                 [
                     OsString::from("--verbose"),
                     "--update-error".into(),
-                    RESTORED.into()
+                    RESTORED.into(),
+                    "--update-failure".into(),
+                    result.into()
                 ]
             );
             assert_eq!(spawned[1].executable, staged.installation.executable);

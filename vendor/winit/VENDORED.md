@@ -1,7 +1,7 @@
 # winit (cópia do fork crmne/winit)
 
 Cópia de [crmne/winit](https://github.com/crmne/winit) `apps-0.30` no commit
-`ed7caa9` (o que o upstream do ZapFast fixa), ligada pelo `[patch.crates-io]`
+`ed7caa9`, ligada pelo `[patch.crates-io]`
 do `Cargo.toml` do ZapFast. Os manifestos (`Cargo.toml` e `dpi/Cargo.toml`)
 trocam os campos herdados do workspace pelos valores do commit; sem
 `examples`, `tests` nem `docs`.
@@ -27,3 +27,17 @@ Mudança de comportamento (`src/platform_impl/linux/wayland/seat/dnd.rs`):
 Quando o `Cargo.toml` mudar o commit do fork, copiar de novo e reaplicar. Se
 o fork passar a repassar a posição do arrasto, apagar esta cópia e voltar à
 fonte git.
+
+## Compatibilidade com egui 0.36.2 e macOS
+
+Aplicados seletivamente de crmne/winit, até `59ebfb727b8c83fcd28f8ca59c3733e32b4b4e9b`:
+
+- `59ebfb72`: evento `Ime::DeleteSurrounding` e substituição do caractere
+  pelo seletor de acentos do macOS, usado pelo egui `1cc61c8`.
+- `63c7c72a`: ao sair do loop, fechar somente janelas do winit para preservar
+  o item de bandeja do macOS.
+- `0bed9dc0`: inicializar corretamente após o lançamento anterior do AppKit.
+
+Não aplicado `3f3bbca5`, que muda a leitura do clipboard Wayland. Os arquivos
+Wayland, incluindo `seat/dnd.rs`, permanecem iguais à versão local anterior.
+A mudança de clipboard segue adiada por decisão do usuário.

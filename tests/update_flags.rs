@@ -76,3 +76,25 @@ fn update_receipt_and_error_are_taken_off_the_command_line() {
     );
     assert_eq!(entries(home.path()), Vec::<String>::new());
 }
+
+#[test]
+fn update_failure_details_are_consumed_before_version_or_user_state() {
+    let home = tempfile::tempdir().unwrap();
+    let output = zapfast(
+        home.path(),
+        &[
+            "--update-error",
+            fastframe_update::Launch::RESTORED,
+            "--update-failure",
+            "Update failed: the replacement executable did not acknowledge startup",
+            "--version",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("zapfast {}", env!("CARGO_PKG_VERSION")),
+    );
+    assert_eq!(entries(home.path()), Vec::<String>::new());
+}

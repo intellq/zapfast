@@ -13,6 +13,9 @@ use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
 
 /// ZapFast's releases and the names its installations have had.
 pub const CONFIG: UpdateConfig = UpdateConfig {
+    // The fork does not publish signed AppImage assets. Preserve the previous
+    // policy instead of inheriting fastframe 0.16's AppImage default.
+    appimage: false,
     // Cask and bundle names from before the rename. This also accepts
     // fastsapp-* marker files and `fastsapp <version>` answers, which no
     // release produces.

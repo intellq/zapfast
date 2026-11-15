@@ -111,9 +111,9 @@ pub(crate) enum Behaviour {
 struct FakeChild(Behaviour);
 
 impl Child for FakeChild {
-    fn try_wait(&mut self) -> Result<Option<bool>> {
+    fn try_wait(&mut self) -> Result<Option<String>> {
         Ok(match self.0 {
-            Behaviour::Exit(success) => Some(success),
+            Behaviour::Exit(success) => Some(format!("exit status: {}", i32::from(!success))),
             _ => None,
         })
     }
@@ -148,9 +148,12 @@ pub(crate) struct FakeHost {
     user_id: Option<u32>,
     owners: Vec<String>,
     queries: Mutex<Vec<String>>,
+    answers: HashMap<String, String>,
+    files: HashMap<PathBuf, String>,
     entries: HashMap<String, Vec<u8>>,
     version: Option<String>,
     probes: Mutex<Vec<PathBuf>>,
+    probe_libraries: Mutex<Vec<Option<PathBuf>>>,
     behaviour: Behaviour,
     spawned: Mutex<Vec<Spawned>>,
     waited: Mutex<Vec<u32>>,
@@ -175,9 +178,12 @@ impl Default for FakeHost {
             user_id: None,
             owners: Vec::new(),
             queries: Mutex::default(),
+            answers: HashMap::new(),
+            files: HashMap::new(),
             entries: HashMap::new(),
             version: None,
             probes: Mutex::default(),
+            probe_libraries: Mutex::default(),
             behaviour: Behaviour::Hang,
             spawned: Mutex::default(),
             waited: Mutex::default(),
@@ -218,6 +224,17 @@ impl FakeHost {
         self
     }
 
+    /// What `program first-argument ...` prints, keyed `"program first"`.
+    pub(crate) fn answering(mut self, command: &str, output: &str) -> Self {
+        self.answers.insert(command.to_owned(), output.to_owned());
+        self
+    }
+
+    pub(crate) fn with_file(mut self, path: &str, text: &str) -> Self {
+        self.files.insert(PathBuf::from(path), text.to_owned());
+        self
+    }
+
     pub(crate) fn package_queries(&self) -> Vec<String> {
         lock(&self.queries).clone()
     }
@@ -234,6 +251,11 @@ impl FakeHost {
 
     pub(crate) fn version_probes(&self) -> Vec<PathBuf> {
         lock(&self.probes).clone()
+    }
+
+    /// The library folder each version probe was given.
+    pub(crate) fn probe_libraries(&self) -> Vec<Option<PathBuf>> {
+        lock(&self.probe_libraries).clone()
     }
 
     pub(crate) fn on_spawn(mut self, behaviour: Behaviour) -> Self {
@@ -371,6 +393,18 @@ impl Host for FakeHost {
         self.owners.iter().any(|owner| owner == program)
     }
 
+    fn query(&self, program: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
+        let first = args
+            .first()
+            .map(|a| a.to_string_lossy())
+            .unwrap_or_default();
+        self.answers.get(&format!("{program} {first}")).cloned()
+    }
+
+    fn read_text(&self, path: &Path) -> Option<String> {
+        self.files.get(path).cloned()
+    }
+
     fn extract(&self, _archive: &Path, entry: &str, destination: &Path) -> Result<()> {
         let contents = self
             .entries
@@ -384,8 +418,9 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn version_output(&self, executable: &Path) -> Result<String> {
+    fn version_output(&self, executable: &Path, libraries: Option<&Path>) -> Result<String> {
         lock(&self.probes).push(executable.to_owned());
+        lock(&self.probe_libraries).push(libraries.map(Path::to_path_buf));
         self.version
             .clone()
             .ok_or_else(|| anyhow!("The downloaded app failed its startup check"))

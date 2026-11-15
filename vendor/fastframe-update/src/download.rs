@@ -27,6 +27,259 @@ pub(crate) struct Inputs<'a> {
     pub(crate) arch: &'a str,
 }
 
+/// The publisher keys the configuration trusts, the first one first.
+fn keys(config: &UpdateConfig) -> Result<Vec<[u8; 32]>> {
+    config
+        .publisher_key
+        .into_iter()
+        .chain(config.additional_publisher_keys.iter().copied())
+        .map(signing::decode_key)
+        .collect()
+}
+
+/// The release's `checksums.txt` and, with a publisher key, its signature,
+/// once that verifies with one of the trusted keys. Nothing in it may be
+/// read before this returns.
+fn signed_manifest(
+    config: &UpdateConfig,
+    transport: &dyn Transport,
+    source: &Source,
+    metadata: &release::Metadata,
+    version: &str,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let keys = keys(config)?;
+    let checksums = metadata.asset("checksums.txt")?;
+    let signature = (!keys.is_empty())
+        .then(|| metadata.asset("checksums.txt.sig"))
+        .transpose()?;
+    ensure!(
+        checksums.size <= MANIFEST_LIMIT && signature.is_none_or(|signature| signature.size == 64),
+        "Invalid signed update metadata size"
+    );
+    for asset in [Some(checksums), signature].into_iter().flatten() {
+        let url = Url::parse(&asset.browser_download_url)?;
+        ensure!(
+            source.owns_asset(config, &url, version, &asset.name),
+            "Update asset does not belong to this release"
+        );
+    }
+    let mut manifest = Vec::new();
+    fetch(
+        transport,
+        source,
+        config,
+        &checksums.browser_download_url,
+        BINARY,
+    )?
+    .take(MANIFEST_LIMIT + 1)
+    .read_to_end(&mut manifest)?;
+    ensure!(
+        manifest.len() as u64 == checksums.size,
+        "Invalid update checksum download size"
+    );
+    let Some(signature) = signature else {
+        return Ok((manifest, None));
+    };
+    let mut bytes = Vec::new();
+    fetch(
+        transport,
+        source,
+        config,
+        &signature.browser_download_url,
+        BINARY,
+    )?
+    .take(65)
+    .read_to_end(&mut bytes)?;
+    // Any trusted key will do: during a key rotation releases are signed
+    // with one while installs trust both.
+    let mut result = signing::verify(&manifest, &bytes, &keys[0]);
+    for other in &keys[1..] {
+        if result.is_ok() {
+            break;
+        }
+        result = signing::verify(&manifest, &bytes, other);
+    }
+    result?;
+    Ok((manifest, Some(bytes)))
+}
+
+/// A release whose `checksums.txt` verified with the publisher key and
+/// names a download of its version for this system. What a copy that
+/// can't install it may announce, and what [`Updater::installable`]
+/// checks a copy's download against.
+///
+/// [`Updater::installable`]: crate::Updater::installable
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRelease {
+    release: Release,
+    files: Vec<String>,
+    /// Who verified it: the publisher key and the source, so a release
+    /// verified by another updater isn't taken for this one's.
+    verifier: Verifier,
+}
+
+impl VerifiedRelease {
+    /// The release.
+    pub fn release(&self) -> &Release {
+        &self.release
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listing(release: Release, files: &[&str], config: &UpdateConfig) -> Self {
+        Self {
+            release,
+            files: files.iter().map(|file| (*file).to_owned()).collect(),
+            verifier: Verifier::of(config, &Source::github()),
+        }
+    }
+
+    /// Whether `config` and `source` are the ones that verified it.
+    pub(crate) fn verified_by(&self, config: &UpdateConfig, source: &Source) -> bool {
+        self.verifier == Verifier::of(config, source)
+    }
+
+    /// Whether the signed `checksums.txt` lists the file `name`.
+    pub fn lists(&self, name: &str) -> bool {
+        self.files.iter().any(|file| file == name)
+    }
+}
+
+/// Who verified a release: the repository, the source, and the keys trusted
+/// (decoded and sorted, so equivalent spellings and orders match).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Verifier {
+    repository: &'static str,
+    source: Source,
+    keys: Vec<[u8; 32]>,
+}
+
+impl Verifier {
+    fn of(config: &UpdateConfig, source: &Source) -> Self {
+        let mut keys: Vec<[u8; 32]> = trusted(config)
+            .into_iter()
+            .filter_map(|key| signing::decode_key(key).ok())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Self {
+            repository: config.repository,
+            source: source.clone(),
+            keys,
+        }
+    }
+}
+
+/// Every key the configuration trusts, the primary one first.
+pub(crate) fn trusted(config: &UpdateConfig) -> Vec<&'static str> {
+    config
+        .publisher_key
+        .into_iter()
+        .chain(config.additional_publisher_keys.iter().copied())
+        .collect()
+}
+
+/// The names `checksums.txt` lists with a well-formed digest, once each,
+/// by the rules a download checks its file with.
+fn signed_files(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(_), Some(file), None) => Some(file.trim_start_matches('*').to_owned()),
+                _ => None,
+            }
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names.retain(|name| release::checksum(text, name).is_ok());
+    names
+}
+
+/// Checks `release` without downloading it: its `checksums.txt` must
+/// verify with the publisher key and list a file of that version for this
+/// system (`<slug>-v<version>-<target>...` or its AppImage).
+pub(crate) fn verify(
+    config: &UpdateConfig,
+    transport: &dyn Transport,
+    source: &Source,
+    platform: Platform,
+    arch: &str,
+    release: &Release,
+) -> Result<VerifiedRelease> {
+    ensure!(
+        config.publisher_key.is_some(),
+        "Verifying a release needs a publisher key"
+    );
+    ensure!(
+        config.accepts_version(&release.version),
+        "Invalid release version"
+    );
+    let target = release::target(platform, arch, config.mac_target)?;
+    let metadata = release::metadata(config, transport, source, &release.version)?;
+    let (manifest, _) = signed_manifest(config, transport, source, &metadata, &release.version)?;
+    let text = std::str::from_utf8(&manifest).context("Invalid update checksum text")?;
+    // The files the release both signs (one well-formed line each, as a
+    // download requires) and has attached, as a download finds them.
+    let files: Vec<String> = signed_files(text)
+        .into_iter()
+        .filter(|file| {
+            metadata.asset(file).is_ok_and(|asset| {
+                Url::parse(&asset.browser_download_url)
+                    .is_ok_and(|url| source.owns_asset(config, &url, &release.version, &asset.name))
+            })
+        })
+        .collect();
+    let stem = release::stem(config, &release.version, target);
+    let appimage = release::appimage_name(config, &release.version, target);
+    let ours = files.iter().any(|file| {
+        file.starts_with(&format!("{stem}."))
+            || *file == format!("{stem}-setup.exe")
+            || *file == appimage
+    });
+    ensure!(
+        ours,
+        "The signed checksums list no download of version {} for this system",
+        release.version
+    );
+    Ok(VerifiedRelease {
+        release: release.clone(),
+        files,
+        verifier: Verifier::of(config, source),
+    })
+}
+
+/// Whether `version`'s release has this processor's AppImage and its
+/// (signed, with a publisher key) `checksums.txt` lists it. What a check
+/// learns for an AppImage copy, so an app that never calls
+/// [`Updater::installable`] still hears "can't update here" from
+/// [`Updater::installation`] instead of a failed download.
+///
+/// [`Updater::installable`]: crate::Updater::installable
+/// [`Updater::installation`]: crate::Updater::installation
+pub(crate) fn appimage_listed(
+    config: &UpdateConfig,
+    transport: &dyn Transport,
+    source: &Source,
+    platform: Platform,
+    arch: &str,
+    version: &str,
+) -> Result<bool> {
+    let target = release::target(platform, arch, config.mac_target)?;
+    let name = release::appimage_name(config, version, target);
+    let metadata = release::metadata(config, transport, source, version)?;
+    let (manifest, _) = signed_manifest(config, transport, source, &metadata, version)?;
+    let text = std::str::from_utf8(&manifest).context("Invalid update checksum text")?;
+    // As a download would find it: one attached asset of a plausible size,
+    // and one well-formed signed line.
+    let attached = metadata.asset(&name).is_ok_and(|asset| {
+        Url::parse(&asset.browser_download_url)
+            .is_ok_and(|url| source.owns_asset(config, &url, version, &asset.name))
+    });
+    Ok(attached && release::checksum(text, &name).is_ok())
+}
+
 /// Downloads `release` for `installation` and verifies it. Nothing is
 /// written before the checksum file's publisher signature checks out, and
 /// a failure removes the staging folder again.
@@ -48,43 +301,27 @@ pub(crate) fn download(
         config.accepts_version(&release.version),
         "Invalid release version"
     );
-    let keys = config
-        .publisher_key
-        .into_iter()
-        .chain(config.additional_publisher_keys.iter().copied())
-        .map(signing::decode_key)
-        .collect::<Result<Vec<_>>>()?;
-    let key = keys.first().copied();
+    // A bad key fails before anything is fetched.
+    keys(config)?;
     let target = release::target(platform, arch, config.mac_target)?;
     let metadata = release::metadata(config, transport, source, &release.version)?;
     let stem = release::stem(config, &release.version, target);
-    let mut name = release::asset_name(
-        config,
-        &release.version,
-        target,
-        installation.kind,
-        platform,
-    );
-    // A release that ships a Windows Installer package installs through it;
-    // older releases only have the setup program.
-    if installation.kind == Kind::WindowsInstaller {
-        let msi = release::msi_name(&stem);
-        if metadata.assets.iter().any(|asset| asset.name == msi) {
-            name = msi;
-        }
-    }
-    let package = metadata.asset(&name)?;
-    let checksums = metadata.asset("checksums.txt")?;
-    let signature = key
-        .map(|_| metadata.asset("checksums.txt.sig"))
-        .transpose()?;
-    ensure!(
-        checksums.size <= MANIFEST_LIMIT && signature.is_none_or(|signature| signature.size == 64),
-        "Invalid signed update metadata size"
-    );
-    for asset in [Some(package), Some(checksums), signature]
-        .into_iter()
-        .flatten()
+    // A download the release attaches from outside itself is refused before
+    // anything is fetched.
+    let candidates = [
+        release::asset_name(
+            config,
+            &release.version,
+            target,
+            installation.kind,
+            platform,
+        ),
+        release::msi_name(&stem),
+    ];
+    for asset in metadata
+        .assets
+        .iter()
+        .filter(|asset| candidates.contains(&asset.name))
     {
         let url = Url::parse(&asset.browser_download_url)?;
         ensure!(
@@ -92,48 +329,42 @@ pub(crate) fn download(
             "Update asset does not belong to this release"
         );
     }
-    let mut manifest = Vec::new();
-    fetch(
-        transport,
-        source,
+    // Which download, and whether there is one, only once checksums.txt
+    // verifies.
+    let (manifest, signature_bytes) =
+        signed_manifest(config, transport, source, &metadata, &release.version)?;
+    let text = std::str::from_utf8(&manifest).context("Invalid update checksum text")?;
+    let signed = signed_files(text);
+    let mut name = release::asset_name(
         config,
-        &checksums.browser_download_url,
-        BINARY,
-    )?
-    .take(MANIFEST_LIMIT + 1)
-    .read_to_end(&mut manifest)?;
-    ensure!(
-        manifest.len() as u64 == checksums.size,
-        "Invalid update checksum download size"
+        &release.version,
+        target,
+        installation.kind,
+        platform,
     );
-    if let (Some(_), Some(signature)) = (key, signature) {
-        let mut bytes = Vec::new();
-        fetch(
-            transport,
-            source,
-            config,
-            &signature.browser_download_url,
-            BINARY,
-        )?
-        .take(65)
-        .read_to_end(&mut bytes)?;
-        // Do not parse a checksum, download a package or create staging
-        // files until the manifest is authorized by the embedded key.
-        // Any trusted key will do: during a key rotation releases are
-        // signed with one while installs trust both.
-        let mut result = signing::verify(&manifest, &bytes, &keys[0]);
-        for other in &keys[1..] {
-            if result.is_ok() {
-                break;
-            }
-            result = signing::verify(&manifest, &bytes, other);
+    // A release that signs a Windows Installer package installs through it;
+    // older releases only have the setup program.
+    if installation.kind == Kind::WindowsInstaller {
+        let msi = release::msi_name(&stem);
+        if signed.contains(&msi) && metadata.asset(&msi).is_ok() {
+            name = msi;
         }
-        result?;
     }
-    let expected = release::checksum(
-        std::str::from_utf8(&manifest).context("Invalid update checksum text")?,
-        &name,
-    )?;
+    // A release that doesn't sign this installation's download (an AppImage
+    // left out of checksums.txt), or hasn't attached it, is out, just not
+    // installable from here: say so in a way the app can tell from a failed
+    // download.
+    ensure!(
+        signed.contains(&name) && metadata.asset(&name).is_ok(),
+        crate::detect::Unsupported::MissingAsset
+    );
+    let package = metadata.asset(&name)?;
+    let url = Url::parse(&package.browser_download_url)?;
+    ensure!(
+        source.owns_asset(config, &url, &release.version, &package.name),
+        "Update asset does not belong to this release"
+    );
+    let expected = release::checksum(text, &name)?;
     let directory = stage::staging(config, &installation)?;
     let result = (|| -> Result<Staged> {
         let archive = directory.join(&name);
@@ -190,7 +421,7 @@ pub(crate) fn download(
                 // The replacement keeps the running AppImage's permissions.
                 let permissions = fs::metadata(&installation.executable)?.permissions();
                 fs::set_permissions(&archive, permissions)?;
-                check_version(config, host, &archive, &release.version)?;
+                check_version(config, host, &archive, &release.version, None)?;
                 archive
             }
             Kind::Portable => {
@@ -202,18 +433,32 @@ pub(crate) fn download(
                     use std::os::unix::fs::PermissionsExt;
                     fs::set_permissions(&payload, fs::Permissions::from_mode(0o755))?;
                 }
-                check_version(config, host, &payload, &release.version)?;
+                check_version(
+                    config,
+                    host,
+                    &payload,
+                    &release.version,
+                    installation.executable.parent(),
+                )?;
                 fs::remove_file(&archive)?;
                 payload
             }
         };
-        Ok(Staged {
+        let staged = Staged {
             sha256: stage::hash(&payload)?,
             installation,
             directory: directory.clone(),
             payload,
             version: release.version.clone(),
-        })
+        };
+        // Kept for a later run that installs it (`Updater::kept`): the
+        // signed manifest, so that run can check the package again.
+        fs::write(directory.join(stage::MANIFEST), &manifest)?;
+        if let Some(bytes) = &signature_bytes {
+            fs::write(directory.join(stage::SIGNATURE), bytes)?;
+        }
+        stage::keep(&staged)?;
+        Ok(staged)
     })();
     match result {
         Ok(staged) => Ok(Prepared {
@@ -227,6 +472,167 @@ pub(crate) fn download(
     }
 }
 
+/// The newest update an earlier run downloaded and never installed, checked
+/// again: it must sit in an unused staging folder beside `installation`,
+/// be for that installation and newer than this version, hash as it did
+/// when it was downloaded, and pass the download's checks once more (the
+/// publisher signature and the package's listed checksum, or the
+/// executable's `--version`). `Ok(None)` when nothing is kept. A kept update
+/// that fails is removed, and the error says why.
+pub(crate) fn kept(inputs: &Inputs<'_>, installation: &Installation) -> Result<Option<Prepared>> {
+    let config = inputs.config;
+    let parent = installation
+        .root(config)?
+        .parent()
+        .context("Missing installation directory")?
+        .to_path_buf();
+    let Ok(entries) = fs::read_dir(&parent) else {
+        return Ok(None);
+    };
+    let mut newest: Option<(String, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| stage::is_staging_name(config, name));
+        if !ours || !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !stage::unused(&directory)
+        {
+            continue;
+        }
+        let Ok(staged) = stage::read_kept(&directory) else {
+            continue;
+        };
+        if !newer_than_running(config, &staged.version) {
+            continue;
+        }
+        let newer = newest.as_ref().is_none_or(|(version, _)| {
+            match (
+                crate::version::Semver::parse(&staged.version),
+                crate::version::Semver::parse(version),
+            ) {
+                (Some(candidate), Some(best)) => candidate > best,
+                _ => false,
+            }
+        });
+        if newer {
+            newest = Some((staged.version, directory));
+        }
+    }
+    let Some((_, directory)) = newest else {
+        return Ok(None);
+    };
+    match check_kept(inputs, installation, &directory) {
+        Ok(staged) => Ok(Some(Prepared {
+            staged,
+            sample: false,
+        })),
+        Err(error) => {
+            stage::discard(&directory);
+            Err(error)
+        }
+    }
+}
+
+/// Whether `version` is newer than the running app, on the app's channel.
+fn newer_than_running(config: &UpdateConfig, version: &str) -> bool {
+    if !config.accepts_version(version) {
+        return false;
+    }
+    match (
+        crate::version::Semver::parse(version),
+        crate::version::Semver::parse(config.current_version),
+    ) {
+        (Some(candidate), Some(current)) => {
+            candidate > current && (config.prerelease_channel() || !candidate.is_prerelease())
+        }
+        _ => false,
+    }
+}
+
+fn check_kept(
+    inputs: &Inputs<'_>,
+    installation: &Installation,
+    directory: &Path,
+) -> Result<Staged> {
+    let Inputs { config, host, .. } = *inputs;
+    let staged = stage::read_kept(directory)?;
+    staged.check_layout(config, &directory.join(stage::JOB))?;
+    ensure!(
+        staged.directory == directory,
+        "The kept update names another folder"
+    );
+    ensure!(
+        staged.installation == *installation,
+        "The kept update is for another installation"
+    );
+    ensure!(
+        newer_than_running(config, &staged.version),
+        "The kept update is not newer than this version"
+    );
+    ensure!(
+        stage::hash(&staged.payload)? == staged.sha256,
+        "The kept update changed. It will be downloaded again."
+    );
+    let mut manifest = Vec::new();
+    File::open(directory.join(stage::MANIFEST))
+        .context("The kept update has no checksum file")?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut manifest)?;
+    ensure!(
+        manifest.len() as u64 <= MANIFEST_LIMIT,
+        "Invalid kept checksum file"
+    );
+    let keys = config
+        .publisher_key
+        .into_iter()
+        .chain(config.additional_publisher_keys.iter().copied())
+        .map(signing::decode_key)
+        .collect::<Result<Vec<_>>>()?;
+    if !keys.is_empty() {
+        let mut signature = Vec::new();
+        File::open(directory.join(stage::SIGNATURE))
+            .context("The kept update has no signature")?
+            .take(65)
+            .read_to_end(&mut signature)?;
+        ensure!(
+            keys.iter()
+                .any(|key| signing::verify(&manifest, &signature, key).is_ok()),
+            "The kept update's signature does not verify"
+        );
+    }
+    match staged.installation.kind {
+        // The package itself is the payload: its checksum is listed.
+        Kind::MacBundle | Kind::WindowsInstaller | Kind::AppImage => {
+            let name = staged
+                .payload
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("Invalid kept package name")?;
+            let expected = release::checksum(
+                std::str::from_utf8(&manifest).context("Invalid update checksum text")?,
+                name,
+            )?;
+            ensure!(
+                expected == staged.sha256,
+                "The kept update does not match its signed checksum"
+            );
+            if staged.installation.kind == Kind::AppImage {
+                check_version(config, host, &staged.payload, &staged.version, None)?;
+            }
+        }
+        // The unpacked executable: it must still say what it is.
+        Kind::Portable => check_version(
+            config,
+            host,
+            &staged.payload,
+            &staged.version,
+            staged.installation.executable.parent(),
+        )?,
+    }
+    Ok(staged)
+}
+
 /// Runs `executable --version` and expects `<slug> <version>`, or a legacy
 /// name in place of the slug.
 pub(crate) fn check_version(
@@ -234,8 +640,9 @@ pub(crate) fn check_version(
     host: &dyn Host,
     executable: &Path,
     version: &str,
+    libraries: Option<&Path>,
 ) -> Result<()> {
-    let output = host.version_output(executable)?;
+    let output = host.version_output(executable, libraries)?;
     ensure!(
         config
             .names()
@@ -365,6 +772,106 @@ mod tests {
         }
     }
 
+    fn verify_fixture(fixture: &Fixture, config: &UpdateConfig) -> Result<VerifiedRelease> {
+        verify(
+            config,
+            &fixture.transport(),
+            &Source::github(),
+            fixture.platform,
+            fixture.arch,
+            &Release {
+                version: fixture.version.into(),
+                url: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn an_appimage_the_release_does_not_sign_is_missing_not_failed() {
+        // The release publishes only the portable archive.
+        let fixture = Fixture::default();
+        let folder = tempfile::tempdir().unwrap();
+        let error = run(
+            &fixture,
+            &config(),
+            &FakeHost::default(),
+            Installation {
+                executable: folder.path().join("ZapFast.AppImage"),
+                kind: Kind::AppImage,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::Unsupported>(),
+            Some(&crate::Unsupported::MissingAsset)
+        );
+    }
+
+    #[test]
+    fn a_signed_release_verifies_without_downloading_its_package() {
+        let fixture = Fixture::default();
+        let transport = fixture.transport();
+        let verified = verify(
+            &config(),
+            &transport,
+            &Source::github(),
+            Platform::Linux,
+            "x86_64",
+            &Release {
+                version: VERSION.into(),
+                url: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(verified.lists(&fixture.name()));
+        // Signed but not attached: not a download.
+        assert!(!verified.lists("checksums-other.txt"));
+        assert!(!verified.lists("zapfast-0.17.0-x86_64.AppImage"));
+        assert_eq!(verified.release().version, VERSION);
+        assert!(
+            !transport
+                .requested()
+                .iter()
+                .any(|url| url.contains("release-assets")),
+            "the package was fetched: {:?}",
+            transport.requested()
+        );
+    }
+
+    #[test]
+    fn verifying_refuses_other_keys_changed_manifests_and_other_versions() {
+        let mut other = config();
+        other.publisher_key = Some("11".repeat(32).leak());
+        assert!(verify_fixture(&Fixture::default(), &other).is_err());
+        let changed = Fixture {
+            signed_manifest: Some("something else".into()),
+            ..Fixture::default()
+        };
+        assert!(verify_fixture(&changed, &config()).is_err());
+        let unsigned = Fixture {
+            signature: false,
+            ..Fixture::default()
+        };
+        assert!(verify_fixture(&unsigned, &config()).is_err());
+        // Without a publisher key there's nothing to verify against.
+        assert!(verify_fixture(&Fixture::default(), &ZAPFAST).is_err());
+        // checksums.txt must list a download of this version for this system.
+        let transport = Fixture::default().transport();
+        let error = verify(
+            &config(),
+            &transport,
+            &Source::github(),
+            Platform::Windows,
+            "x86_64",
+            &Release {
+                version: VERSION.into(),
+                url: String::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no download"), "{error:#}");
+    }
+
     fn run(
         fixture: &Fixture,
         config: &UpdateConfig,
@@ -388,6 +895,180 @@ mod tests {
             },
             |_, _| {},
         )
+    }
+
+    fn find_kept(
+        config: &UpdateConfig,
+        host: &FakeHost,
+        installation: &Installation,
+        platform: Platform,
+    ) -> Result<Option<Prepared>> {
+        kept(
+            &Inputs {
+                config,
+                transport: &FakeTransport::default(),
+                source: &Source::github(),
+                host,
+                platform,
+                arch: "x86_64",
+            },
+            installation,
+        )
+    }
+
+    fn portable_host() -> FakeHost {
+        FakeHost::default()
+            .with_archive_entry(
+                "zapfast-v0.17.0-x86_64-unknown-linux-gnu/zapfast",
+                b"new executable",
+            )
+            .with_version_output("zapfast 0.17.0")
+    }
+
+    #[test]
+    fn a_download_is_kept_and_checked_again_by_a_later_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let installation = portable(directory.path());
+        let host = portable_host();
+        let downloaded = run(&Fixture::default(), &config(), &host, installation.clone()).unwrap();
+        let folder = downloaded.staged.directory.clone();
+        assert!(folder.join(stage::KEPT).is_file());
+        assert!(folder.join(stage::MANIFEST).is_file());
+        assert!(folder.join(stage::SIGNATURE).is_file());
+        drop(downloaded);
+        // A later run: a fresh `Prepared` for the same folder, probed again.
+        let host = portable_host();
+        let kept = find_kept(&config(), &host, &installation, Platform::Linux)
+            .unwrap()
+            .expect("the download is kept");
+        assert_eq!(kept.version(), "0.17.0");
+        assert_eq!(kept.staged.directory, folder);
+        assert_eq!(kept.staged.payload, folder.join("zapfast"));
+        assert_eq!(host.version_probes(), [folder.join("zapfast")]);
+        assert!(stage::unused(&folder), "checking writes no attempt marker");
+    }
+
+    #[test]
+    fn a_kept_download_is_used_only_while_it_is_unused_and_newer() {
+        let directory = tempfile::tempdir().unwrap();
+        let installation = portable(directory.path());
+        let downloaded = run(
+            &Fixture::default(),
+            &config(),
+            &portable_host(),
+            installation.clone(),
+        )
+        .unwrap();
+        let folder = downloaded.staged.directory.clone();
+        // Already this version, or newer: nothing to install.
+        let current = UpdateConfig {
+            current_version: "0.17.0",
+            ..config()
+        };
+        assert!(
+            find_kept(&current, &portable_host(), &installation, Platform::Linux)
+                .unwrap()
+                .is_none()
+        );
+        // Another installation's folder is not this one's update.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(
+            find_kept(
+                &config(),
+                &portable_host(),
+                &portable(elsewhere.path()),
+                Platform::Linux
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Handed to a helper once: never again.
+        fs::write(folder.join(stage::READY), b"").unwrap();
+        assert!(
+            find_kept(&config(), &portable_host(), &installation, Platform::Linux)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_kept_download_that_changed_is_removed() {
+        for tamper in ["payload", "signature", "probe", "record"] {
+            let directory = tempfile::tempdir().unwrap();
+            let installation = portable(directory.path());
+            let downloaded = run(
+                &Fixture::default(),
+                &config(),
+                &portable_host(),
+                installation.clone(),
+            )
+            .unwrap();
+            let folder = downloaded.staged.directory.clone();
+            let mut host = portable_host();
+            match tamper {
+                "payload" => fs::write(folder.join("zapfast"), b"something else").unwrap(),
+                "signature" => fs::write(folder.join(stage::SIGNATURE), [0; 64]).unwrap(),
+                "probe" => host = host.with_version_output("zapfast 0.16.0"),
+                _ => {
+                    // A record pointing outside its folder.
+                    let mut staged = stage::read_kept(&folder).unwrap();
+                    staged.payload = directory.path().join("zapfast");
+                    fs::write(
+                        folder.join(stage::KEPT),
+                        serde_json::to_vec(&staged).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(
+                find_kept(&config(), &host, &installation, Platform::Linux).is_err(),
+                "{tamper}"
+            );
+            assert!(!folder.exists(), "{tamper}: the folder is removed");
+            untouched(directory.path());
+        }
+    }
+
+    #[test]
+    fn a_kept_installer_is_checked_against_its_signed_checksum() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("zapfast.exe");
+        fs::write(&executable, b"the running app").unwrap();
+        let installation = Installation {
+            executable,
+            kind: Kind::WindowsInstaller,
+        };
+        let fixture = Fixture {
+            kind: Kind::WindowsInstaller,
+            platform: Platform::Windows,
+            package: b"setup program".to_vec(),
+            ..Fixture::default()
+        };
+        let downloaded = run(
+            &fixture,
+            &config(),
+            &FakeHost::default(),
+            installation.clone(),
+        )
+        .unwrap();
+        let payload = downloaded.staged.payload.clone();
+        let host = FakeHost::default();
+        let kept = find_kept(&config(), &host, &installation, Platform::Windows)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.staged.payload, payload);
+        assert!(host.version_probes().is_empty());
+        // A same-hash record for a package the manifest does not list.
+        let mut staged = stage::read_kept(&kept.staged.directory).unwrap();
+        let renamed = staged.directory.join("zapfast-v0.17.0-other.exe");
+        fs::rename(&staged.payload, &renamed).unwrap();
+        staged.payload = renamed;
+        fs::write(
+            staged.directory.join(stage::KEPT),
+            serde_json::to_vec(&staged).unwrap(),
+        )
+        .unwrap();
+        assert!(find_kept(&config(), &host, &installation, Platform::Windows).is_err());
     }
 
     fn portable(directory: &Path) -> Installation {
@@ -440,6 +1121,12 @@ mod tests {
             "the archive is removed after unpacking"
         );
         assert_eq!(host.version_probes(), std::slice::from_ref(&staged.payload));
+        // It finds the libraries beside the installed copy, which a
+        // portable update keeps, not beside itself in the staging folder.
+        assert_eq!(
+            host.probe_libraries(),
+            [Some(directory.path().to_path_buf())]
+        );
         assert_eq!(staged.directory.parent(), Some(directory.path()));
     }
 

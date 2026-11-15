@@ -1,8 +1,8 @@
 # fastframe-update (cópia do fork intellq)
 
 Cópia de `crates/fastframe-update` de
-[crmne/fastframe](https://github.com/crmne/fastframe) na tag `v0.8.1`
-(commit `6699f99`), usada pelo ZapFast do fork no lugar da dependência git.
+[crmne/fastframe](https://github.com/crmne/fastframe) na tag `v0.16.1`
+(commit `ebc7cec`), usada pelo ZapFast do fork no lugar da dependência git.
 
 Mudanças de comportamento:
 
@@ -20,7 +20,7 @@ sistema, atualiza-se sozinho sem o arquivo `zapfast-portable.txt`. É onde o
   demais (falhas, downloads não instalados). `stage::UPDATED` passou a ser o
   começo do `result.txt` de sucesso escrito em `src/helper.rs`.
 
-O manifesto troca os campos herdados do workspace pelos valores da v0.1.7. A dependência
+O manifesto troca os campos herdados do workspace pelos valores da v0.16.1. A dependência
 `fastframe-dirs` (caminho relativo no workspace original) aponta para o git do
 fastframe na mesma revisão do `Cargo.toml` do app.
 

@@ -25,6 +25,7 @@ use super::app_state::{ApplicationDelegate, HandlePendingUserEvents};
 use super::event::dummy_event;
 use super::monitor::{self, MonitorHandle};
 use super::observer::setup_control_flow_observers;
+use super::window::WinitWindow;
 use crate::error::EventLoopError;
 use crate::event::Event;
 use crate::event_loop::{
@@ -293,6 +294,8 @@ impl<T> EventLoop<T> {
                     debug_assert!(!self.delegate.is_running());
                     self.delegate.set_is_running(true);
                     self.delegate.dispatch_init_events();
+                } else {
+                    self.delegate.launch_if_already_finished();
                 }
 
                 // SAFETY: We do not run the application re-entrantly
@@ -327,9 +330,11 @@ impl<T> EventLoop<T> {
                 if !self.delegate.is_launched() {
                     debug_assert!(!self.delegate.is_running());
 
-                    self.delegate.set_stop_on_launch();
-                    // SAFETY: We do not run the application re-entrantly
-                    unsafe { self.app.run() };
+                    if !self.delegate.launch_if_already_finished() {
+                        self.delegate.set_stop_on_launch();
+                        // SAFETY: We do not run the application re-entrantly
+                        unsafe { self.app.run() };
+                    }
 
                     // Note: we dispatch `NewEvents(Init)` + `Resumed` events after the application
                     // has launched
@@ -428,8 +433,13 @@ pub(super) fn stop_app_immediately(app: &NSApplication) {
 /// This ensures that no windows linger on after the event loop has exited,
 /// see <https://github.com/rust-windowing/winit/issues/4135>.
 pub(super) fn notify_windows_of_exit(app: &NSApplication) {
+    // Only close the windows winit made. The application can own others that
+    // must outlive the event loop: a status item's window is one, and closing
+    // it leaves the menu-bar item drawn but deaf to clicks.
     for window in app.windows() {
-        window.close();
+        if window.is_kind_of::<WinitWindow>() {
+            window.close();
+        }
     }
 }
 
