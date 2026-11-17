@@ -10,6 +10,7 @@ use egui::{
 };
 
 use crate::app::App;
+use crate::emoji;
 use crate::i18n::{gettext, n_};
 use crate::model::{Action, Dialog, PickerTab, StickerPack, StickerShelf};
 use crate::theme::{self, Icon, Palette};
@@ -179,13 +180,13 @@ fn usable_recent(recent: &[String]) -> Vec<&'static str> {
     let mut seen = HashSet::new();
     recent
         .iter()
-        .filter_map(|emoji| emojis::get(emoji).map(|emoji| emoji.as_str()))
+        .filter_map(|emoji| emoji::lookup(emoji).map(|emoji| emoji.as_str()))
         .filter(|emoji| seen.insert(crate::app::emoji_family(emoji)))
         .collect()
 }
 
 fn tone_variants(value: &str) -> Option<Vec<&'static emojis::Emoji>> {
-    emojis::get(value)?.skin_tones().map(Iterator::collect)
+    emoji::lookup(value)?.skin_tones().map(Iterator::collect)
 }
 
 fn rows_for(
@@ -209,7 +210,7 @@ fn rows_for(
         }
     };
     if !query.is_empty() {
-        let found: Vec<&'static str> = emojis::iter()
+        let found: Vec<&'static str> = emoji::catalogue()
             .filter(|emoji| {
                 emoji.name().to_lowercase().contains(&query)
                     || emoji
@@ -238,7 +239,11 @@ fn rows_for(
         rows.push(Row::Header(group_name(group)));
         chunk(
             &mut rows,
-            group.emojis().map(|emoji| emoji.as_str()).collect(),
+            group
+                .emojis()
+                .filter(|emoji| emoji::offered(emoji))
+                .map(|emoji| emoji.as_str())
+                .collect(),
             false,
         );
     }
@@ -398,7 +403,7 @@ fn shows_recent(app: &App) -> bool {
     app.emoji_recent_shown
         .iter()
         .flatten()
-        .any(|emoji| emojis::get(emoji).is_some())
+        .any(|emoji| emoji::lookup(emoji).is_some())
 }
 
 fn reaction_picker(app: &mut App, ctx: &egui::Context) {
