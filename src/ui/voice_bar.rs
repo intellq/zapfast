@@ -10,11 +10,12 @@ use crate::model::Action;
 use crate::theme::{self, Icon};
 use crate::ui::widgets;
 
-const HEIGHT: f32 = 44.0;
+const HEIGHT: f32 = 48.0;
 const INSET: f32 = 12.0;
 const BUTTON: f32 = 28.0;
-/// The line along the bottom that fills as the clip plays.
-const PROGRESS: f32 = 2.0;
+/// The interactive progress strip along the bottom of the bar.
+const PROGRESS: f32 = 3.0;
+const SEEK_HIT_HEIGHT: f32 = 14.0;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let Some((chat, message)) = app.voice_elsewhere() else {
@@ -25,16 +26,50 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let title = app.voice_chat_title(&chat);
     let (bar, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
+    let seek_rect = Rect::from_min_max(
+        pos2(bar.left(), bar.bottom() - SEEK_HIT_HEIGHT),
+        pos2(bar.right(), bar.bottom()),
+    );
+    let seek_response = ui
+        .interact(
+            seek_rect,
+            ui.id().with("voice-bar-seek"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let status_fraction = if status.total.is_zero() {
+        0.0
+    } else {
+        (status.position.as_secs_f32() / status.total.as_secs_f32()).clamp(0.0, 1.0)
+    };
+    let seek_pointed = if (seek_response.dragged()
+        || seek_response.drag_stopped()
+        || seek_response.clicked())
+        && bar.width() > 0.0
+    {
+        seek_response
+            .interact_pointer_pos()
+            .map(|pointer| ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let scrubbing = seek_response.dragged();
+    let fraction = if scrubbing {
+        seek_pointed.unwrap_or(status_fraction)
+    } else {
+        status_fraction
+    };
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter().rect_filled(
         bar,
         0.0,
-        if response.hovered() {
+        if response.hovered() && !seek_response.hovered() && !scrubbing {
             palette.surface_hover
         } else {
             palette.panel
         },
     );
+    let content_center_y = bar.top() + (HEIGHT - SEEK_HIT_HEIGHT * 0.5) * 0.5;
     let playing = status.state == State::Playing;
     let (icon, tooltip) = if playing {
         (Icon::Pause, "Pause")
@@ -43,7 +78,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     };
     let button_at = |left: f32| {
         Rect::from_center_size(
-            pos2(left + BUTTON / 2.0, bar.center().y),
+            pos2(left + BUTTON / 2.0, content_center_y),
             egui::Vec2::splat(BUTTON),
         )
     };
@@ -83,7 +118,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .clicked();
         },
     );
-    let clock = crate::util::duration(status.position.as_secs() as u32);
+    let shown_secs = if scrubbing && !status.total.is_zero() {
+        (status.total.as_secs_f32() * fraction).round() as u32
+    } else {
+        status.position.as_secs() as u32
+    };
+    let clock = crate::util::duration(shown_secs);
     let clock = widgets::line(
         ui,
         &crate::markup::plain(&clock, &[]),
@@ -95,7 +135,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let clock_left = stop_left - 8.0 - clock.size().x;
     clock.paint(
         ui,
-        pos2(clock_left, bar.center().y - clock.size().y / 2.0),
+        pos2(clock_left, content_center_y - clock.size().y / 2.0),
         palette.secondary,
     );
     let text_left = bar.left() + INSET + BUTTON + 10.0;
@@ -109,22 +149,32 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
     label.paint(
         ui,
-        pos2(text_left, bar.center().y - label.size().y / 2.0),
+        pos2(text_left, content_center_y - label.size().y / 2.0),
         palette.text,
     );
-    let fraction = if status.total.is_zero() {
-        0.0
-    } else {
-        (status.position.as_secs_f32() / status.total.as_secs_f32()).clamp(0.0, 1.0)
-    };
+    let track_y = bar.bottom() - 5.0;
+    let track = Rect::from_center_size(
+        pos2(bar.center().x, track_y),
+        vec2(bar.width(), PROGRESS),
+    );
+    ui.painter()
+        .rect_filled(track, 1.5, palette.secondary.gamma_multiply(0.35));
+    let played_x = bar.left() + bar.width() * fraction;
     ui.painter().rect_filled(
-        Rect::from_min_max(
-            pos2(bar.left(), bar.bottom() - PROGRESS),
-            pos2(bar.left() + bar.width() * fraction, bar.bottom()),
-        ),
-        0.0,
+        Rect::from_min_max(track.min, pos2(played_x, track.bottom())),
+        1.5,
         palette.accent,
     );
+    if bar.width() >= 10.0 {
+        let radius = if scrubbing || seek_response.hovered() {
+            5.5
+        } else {
+            4.0
+        };
+        let knob_x = played_x.clamp(bar.left() + radius, bar.right() - radius);
+        ui.painter()
+            .circle_filled(pos2(knob_x, track_y), radius, palette.accent);
+    }
     theme::reveal_focus(&response);
     let described = crate::i18n::gettext(app.locale, "Voice message playing in {chat}")
         .replace("{chat}", &title);
@@ -135,7 +185,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.actions.push(Action::ToggleVoice);
     } else if stopped {
         app.actions.push(Action::StopVoice);
-    } else if response.clicked() {
+    } else if (seek_response.clicked() || seek_response.drag_stopped())
+        && let Some(target) = seek_pointed
+    {
+        app.actions.push(Action::SeekCurrentVoice(target));
+    } else if response.clicked() && !scrubbing {
         app.actions.push(Action::OpenMessage { chat, message });
     }
 }

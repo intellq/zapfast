@@ -364,6 +364,15 @@ impl Player {
         }
     }
 
+    /// Seeks the currently loaded clip to a fraction from 0 to 1.
+    pub fn seek_current(&mut self, fraction: f32) -> Result<(), String> {
+        if self.loaded.is_some() {
+            self.restart(fraction)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Clears the loaded clip and releases the output device.
     pub fn stop(&mut self) {
         self.output = None;

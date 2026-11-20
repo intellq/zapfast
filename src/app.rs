@@ -8347,6 +8347,12 @@ impl App {
                     self.toast_error(error);
                 }
             }
+            Action::SeekCurrentVoice(fraction) => {
+                self.video.stop();
+                if let Err(error) = self.player.seek_current(fraction) {
+                    self.toast_error(error);
+                }
+            }
             Action::ToggleVoice => {
                 if let Err(error) = self.player.toggle_current() {
                     self.toast_error(error);

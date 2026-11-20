@@ -10583,14 +10583,30 @@ fn voice_player(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let (rect, response) =
-                    ui.allocate_exact_size(vec2(wave_width, bar_height), Sense::click());
+                    ui.allocate_exact_size(vec2(wave_width, bar_height), Sense::click_and_drag());
                 wave_middle = Some(rect.center().y);
                 let pitch = 3.0;
                 let count = (rect.width() / pitch).floor() as usize;
-                let fraction = if status.total > Duration::ZERO {
-                    status.position.as_secs_f32() / status.total.as_secs_f32()
+                let status_fraction = if status.total > Duration::ZERO {
+                    (status.position.as_secs_f32() / status.total.as_secs_f32()).clamp(0.0, 1.0)
                 } else {
                     0.0
+                };
+                let pointed = if playable.is_some()
+                    && (response.dragged() || response.drag_stopped() || response.clicked())
+                    && rect.width() > 0.0
+                {
+                    response
+                        .interact_pointer_pos()
+                        .map(|pointer| ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                let dragging = playable.is_some() && response.dragged();
+                let fraction = if dragging {
+                    pointed.unwrap_or(status_fraction)
+                } else {
+                    status_fraction
                 };
                 let played_until = rect.left() + fraction * rect.width();
                 let quiet = palette.secondary.gamma_multiply(0.7);
@@ -10617,11 +10633,12 @@ fn voice_player(
                         let level = f32::from(bars[index * bars.len() / count]) / 100.0;
                         let height = (2.0 + level * (bar_height - 4.0)).max(2.0);
                         let x = rect.left() + index as f32 * pitch + 1.0;
-                        let colour = if status.state != State::Idle && x <= played_until {
-                            palette.accent
-                        } else {
-                            quiet
-                        };
+                        let colour =
+                            if (status.state != State::Idle || dragging) && x <= played_until {
+                                palette.accent
+                            } else {
+                                quiet
+                            };
                         ui.painter().rect_filled(
                             Rect::from_center_size(
                                 egui::pos2(x, rect.center().y),
@@ -10632,26 +10649,32 @@ fn voice_player(
                         );
                     }
                 }
-                if (!voice_note || matches!(status.state, State::Playing | State::Paused))
+                if (!voice_note
+                    || matches!(status.state, State::Playing | State::Paused)
+                    || dragging)
                     && rect.width() >= 10.0
                 {
-                    let knob = played_until.clamp(rect.left() + 5.0, rect.right() - 5.0);
+                    let radius = if dragging || response.hovered() {
+                        6.0
+                    } else {
+                        5.0
+                    };
+                    let knob = played_until.clamp(rect.left() + radius, rect.right() - radius);
                     ui.painter().circle_filled(
                         egui::pos2(knob, rect.center().y),
-                        5.0,
+                        radius,
                         palette.accent,
                     );
                 }
                 if let Some(path) = playable {
-                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if response.clicked()
-                        && let Some(pointer) = response.interact_pointer_pos()
+                    let response = response.on_hover_cursor(if dragging {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::PointingHand
+                    });
+                    if (response.clicked() || response.drag_stopped())
+                        && let Some(fraction) = pointed
                     {
-                        let fraction = if rect.width() > 0.0 {
-                            ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
                         actions.push(Action::SeekVoice {
                             message: message.id.clone(),
                             path: path.clone(),
@@ -10659,17 +10682,22 @@ fn voice_player(
                         });
                     }
                 }
-                // Show playback position while active, otherwise total duration.
-                let shown = match status.state {
-                    State::Playing | State::Paused => {
-                        crate::util::duration(status.position.as_secs() as u32)
+                // Show playback position while active or scrubbing, otherwise total duration.
+                let shown = if dragging && status.total > Duration::ZERO {
+                    crate::util::duration((status.total.as_secs_f32() * fraction).round() as u32)
+                } else {
+                    match status.state {
+                        State::Playing | State::Paused => {
+                            crate::util::duration(status.position.as_secs() as u32)
+                        }
+                        _ => seconds
+                            .or_else(|| {
+                                (status.total > Duration::ZERO)
+                                    .then_some(status.total.as_secs() as u32)
+                            })
+                            .map(crate::util::duration)
+                            .unwrap_or_else(|| crate::util::bytes(media.size)),
                     }
-                    _ => seconds
-                        .or_else(|| {
-                            (status.total > Duration::ZERO).then_some(status.total.as_secs() as u32)
-                        })
-                        .map(crate::util::duration)
-                        .unwrap_or_else(|| crate::util::bytes(media.size)),
                 };
                 let text = match &media.state {
                     MediaState::Failed(error) => format!("{error}. {}", tr("Click to retry.")),

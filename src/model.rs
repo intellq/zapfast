@@ -2696,6 +2696,8 @@ pub enum Action {
         path: PathBuf,
         fraction: f32,
     },
+    /// Seeks the currently playing voice clip (e.g. from the top voice bar).
+    SeekCurrentVoice(f32),
     ToggleVoice,
     StopVoice,
     /// Sets the voice playback speed to one of the supported speeds.

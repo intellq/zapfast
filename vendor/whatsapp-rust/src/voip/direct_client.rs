@@ -101,6 +101,12 @@ impl DirectCallHost for Client {
             .get_user_devices(std::slice::from_ref(peer))
             .await
             .map_err(|error| CallError::Setup(error.to_string()))?;
+        if let Some(lid) = self.lid_pn_cache.get_current_lid(&peer.user).await {
+            return Ok(Jid::new(lid.as_str(), Server::Lid));
+        }
+        // DeviceListSpec only queries DevicesV2 without <lid/>; ask usync via
+        // is_on_whatsapp so a first call to a PN callee learns its LID.
+        let _ = self.contacts().is_on_whatsapp(std::slice::from_ref(peer)).await;
         self.lid_pn_cache
             .get_current_lid(&peer.user)
             .await
