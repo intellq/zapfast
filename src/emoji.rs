@@ -681,14 +681,20 @@ mod tests {
     /// nothing, and not the first part of a sequence the font can't join.
     #[test]
     fn the_bundled_font_draws_every_offered_emoji() {
-        let emoji = bundled();
+        let emoji = load_bytes(BUNDLED.to_vec(), 0, "bundled").expect("bundled font");
+        let font_ref = emoji.font_ref().expect("font ref");
         let mut missing = Vec::new();
         for offered in catalogue() {
             let text = offered.as_str();
-            let picture = emoji.render(text, 16);
+            let chars: Vec<char> = text.chars().collect();
+            let glyph = emoji.glyph(&font_ref, &chars);
+            let picture = glyph.and_then(|id| emoji.image(&font_ref, id));
             let parts = text.chars().filter(|c| *c != '\u{FE0F}').count();
-            let first: String = text.chars().take(1).collect();
-            if picture.is_none() || (parts > 1 && picture == emoji.render(&first, 16)) {
+            let first: Vec<char> = text.chars().take(1).collect();
+            let first_picture = emoji
+                .glyph(&font_ref, &first)
+                .and_then(|id| emoji.image(&font_ref, id));
+            if picture.is_none() || (parts > 1 && picture == first_picture) {
                 missing.push(format!("{text} {}", offered.name()));
             }
         }

@@ -200,8 +200,8 @@ impl Archive {
             "UPDATE OR IGNORE favorites SET chat = ?2 WHERE chat = ?1",
             params![from, to],
         )? > 0;
-        connection.execute("DELETE FROM favorites WHERE chat = ?1", params![from])?;
-        connection.execute(
+        transaction.execute("DELETE FROM favorites WHERE chat = ?1", params![from])?;
+        transaction.execute(
             "UPDATE favorite_changes SET chat = ?2 WHERE chat = ?1",
             params![from, to],
         )?;

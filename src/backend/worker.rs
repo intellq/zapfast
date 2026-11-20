@@ -19056,7 +19056,7 @@ mod tests {
             "@Ada Lovelace @Grace @{} @100000000009 @Carmine, see @all",
             crate::util::phone("4915700000003")
         );
-        let (mut forward, _) = outgoing_forward(&original, None, false);
+        let (mut forward, _) = outgoing_forward(&original, None);
         spell_out_body(&mut forward, &names);
         assert_eq!(forward.text_content(), Some(spelled.as_str()));
         let context = context_of(&forward).expect("forward context");

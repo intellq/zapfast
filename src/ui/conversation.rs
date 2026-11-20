@@ -7935,12 +7935,19 @@ fn album_tile(
     } else if media.path.is_none()
         && matches!(media.state, MediaState::Idle)
         && ui.is_rect_visible(rect)
-        && auto_download_allowed(media, false, view.auto_download)
+        && auto_download_allowed(
+            media,
+            if matches!(message.content, Content::Video { .. }) {
+                crate::settings::AutoDownloadKind::Video
+            } else {
+                crate::settings::AutoDownloadKind::Image
+            },
+            view.download_settings,
+        )
     {
         // A member comes into view as a single photo or video would, and
         // downloads by itself under the same setting and size limit.
         actions.push(Action::Download {
-            manual: false,
             card: None,
             chat: message.chat.clone(),
             message: message.id.clone(),

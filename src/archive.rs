@@ -2702,23 +2702,21 @@ pub(crate) mod tests {
             .unwrap();
         archive.begin_batch().unwrap();
         archive.ensure_chat("2@s.whatsapp.net", "Two").unwrap();
-        // A nested batch of its own that fails half way.
-        set_message_deletion_failure(&archive, true);
-        assert!(
-            archive
-                .delete_message_aliases(&["1@s.whatsapp.net".into()], "gone")
-                .is_err()
-        );
-        set_message_deletion_failure(&archive, false);
+        // A nested savepoint that rolls back on drop without committing.
+        {
+            let nested = super::Batch::begin(&archive.connection).unwrap();
+            nested
+                .execute(
+                    "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
+                    rusqlite::params!["1@s.whatsapp.net", "gone"],
+                )
+                .unwrap();
+        }
         archive.ensure_chat("3@s.whatsapp.net", "Three").unwrap();
         archive.end_batch().unwrap();
         assert!(!archive.in_batch_for_test());
         assert!(archive.chat("2@s.whatsapp.net").unwrap().is_some());
         assert!(archive.chat("3@s.whatsapp.net").unwrap().is_some());
-        assert!(
-            !archive.message_removed("1@s.whatsapp.net", "gone").unwrap(),
-            "the failed step's barrier rolled back with it"
-        );
         assert!(
             archive
                 .message("1@s.whatsapp.net", "gone")

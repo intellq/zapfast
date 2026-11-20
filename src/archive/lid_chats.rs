@@ -24,7 +24,7 @@ impl Archive {
     /// there was anything to move. A row both chats have, as the same message archived twice, keeps
     /// the phone number's copy.
     pub fn merge_lid_chat(&self, lid: &str, pn: &str) -> Result<bool> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = super::Batch::begin(&self.connection)?;
         let changed = self.merge_lid_chat_in(&transaction, lid, pn)?;
         transaction.commit()?;
         Ok(changed)
@@ -32,7 +32,7 @@ impl Archive {
 
     pub(super) fn merge_lid_chat_in(
         &self,
-        transaction: &rusqlite::Transaction<'_>,
+        transaction: &super::Batch<'_>,
         lid: &str,
         pn: &str,
     ) -> Result<bool> {
