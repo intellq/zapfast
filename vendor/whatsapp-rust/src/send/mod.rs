@@ -32,6 +32,7 @@ mod requests;
 pub use requests::{EditRequest, SendRequest};
 pub(crate) mod group_repair;
 mod tctoken_lifecycle;
+mod tctoken_storage;
 pub(crate) use tctoken_lifecycle::is_own_identity;
 
 /// Error returned by the message send path ([`Client::send_message`],
@@ -217,7 +218,7 @@ fn ensure_self_in_group(
 ///
 /// Its own function so the check has exactly one definition. The tests that
 /// pin the memo's behaviour need the same predicate, and a second copy of it
-/// would keep answering "valid" if a fifth term were ever added here - the
+/// would keep answering "valid" if a fifth term were ever added here — the
 /// tests would pass while every send missed the memo, with nothing reporting
 /// it. Pure comparison over an already-loaded tuple, so it adds nothing to the
 /// send path.
@@ -251,7 +252,7 @@ pub(crate) fn skdm_memo_entry_stale_term(
     None
 }
 
-/// SKDM update data - only populated for group sends, deferred until after
+/// SKDM update data — only populated for group sends, deferred until after
 /// send_node(). This matches WhatsApp Web which only calls markHasSenderKey()
 /// after server ACK.
 struct SkdmUpdate {
@@ -365,6 +366,14 @@ where
 /// through here, which is what keeps two sends overlapping on a device from
 /// deadlocking; the DM memo stores the sorted result and serves it as is.
 fn sort_session_lock_keys(keys: &mut Vec<Jid>) {
+    // The primary lock protects the certificate anchor while a companion
+    // bundle is fetched, checked and installed by the core fanout engine.
+    let primaries: Vec<_> = keys
+        .iter()
+        .filter(|jid| jid.device != 0)
+        .map(wacore::types::jid::adv_account_jid)
+        .collect();
+    keys.extend(primaries);
     keys.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
     keys.dedup_by(|a, b| wacore::types::jid::cmp_for_lock_order(a, b).is_eq());
 }
@@ -385,7 +394,7 @@ fn group_distribution_targets(devices: &wacore::send::ResolvedGroupDevices, own:
 /// True when every SKDM target belongs to our own account (PN or LID user).
 /// Own devices are never memoized warm (WA Web's `!isMeDevice` guard on
 /// `markHasSenderKey`), so an own-only `needs` set is the permanent
-/// warm-send steady state - not a cold-group signal.
+/// warm-send steady state — not a cold-group signal.
 fn skdm_needs_only_own_devices(needs: &[Jid], own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
     !needs.is_empty()
         && needs.iter().all(|j| {
@@ -449,9 +458,9 @@ pub struct SendOptions {
     /// Useful for resending a failed message with the same ID or idempotency.
     pub message_id: Option<crate::MessageId>,
     /// Extra XML child nodes on the message stanza. A node the send already
-    /// derives from the message content - `<biz>`, and `<bot>` on a DM - is
-    /// refused with [`SendError::InvalidRequest`] rather than stacked next to
-    /// the derived one, which the receiving client renders as nothing.
+    /// derives from the message content — `<biz>`, and `<bot>` on a DM payment
+    /// flow — is refused with [`SendError::InvalidRequest`] rather than stacked
+    /// next to the derived one, which the receiving client renders as nothing.
     pub extra_stanza_nodes: Vec<Node>,
     /// Ephemeral duration in seconds. Sets `contextInfo.expiration` on the
     /// message (WA Web `EProtoGenerator.js:183` parity).
@@ -521,7 +530,7 @@ pub struct EditOptions {
     /// Override the outer stanza id (default: a fresh id, like
     /// [`Client::edit_message`]). Pinning it to an **existing** message's id is
     /// a best-effort, side-effect-aware operation:
-    /// - No id-keyed local state is bound to the borrowed id - the edit does not
+    /// - No id-keyed local state is bound to the borrowed id — the edit does not
     ///   persist an outbound message secret or a retry-cache entry under it, so
     ///   the original message's secret and retry content are left intact.
     /// - Whether the wire-level collision is honored is server- and
@@ -929,6 +938,9 @@ pub(crate) struct SendPipelineOptions<'a> {
     /// instead of handing over a copy.
     pub(crate) request_id: Option<&'a str>,
     pub(crate) peer: bool,
+    /// A proven companion identity, checked again under the encryption session lock.
+    /// Only valid for peer sends; None preserves ordinary send behavior.
+    pub(crate) expected_peer_identity: Option<[u8; 32]>,
     /// A peer recovery must use the socket its request generation names.
     pub(crate) send_scope: Option<(u64, std::sync::Arc<crate::socket::NoiseSocket>)>,
     pub(crate) send_observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
@@ -1148,7 +1160,7 @@ fn validate_status_message_id(
 const BIZ_PRIVACY_MODE_TS_OFFSET: u64 = 77_980_457;
 
 enum BizCategory<'a> {
-    /// `<biz actual_actors host_storage privacy_mode_ts native_flow_name=X/>` - no children.
+    /// `<biz actual_actors host_storage privacy_mode_ts native_flow_name=X/>` — no children.
     /// The one shape WA Web also emits attrs-only: `createFanoutMsgStanza`
     /// builds exactly these four attrs (and never a child) when the peer
     /// contact carries a `privacyMode`.
@@ -1162,8 +1174,8 @@ enum BizCategory<'a> {
 /// Only the payment family keeps a literal flow name. Every other name routes
 /// through `mixed`, because live probes (issue #1132: fifteen sends from a
 /// Business account to a consumer handset) found that every one of the named
-/// nested shapes is refused - `cta_url`, `call_permission_request` and
-/// `payment_info` with a 473, `open_webview` and `galaxy_message` with a 405 -
+/// nested shapes is refused — `cta_url`, `call_permission_request` and
+/// `payment_info` with a 473, `open_webview` and `galaxy_message` with a 405 —
 /// while `mixed` delivered on all ten of its attempts. Leading an otherwise
 /// byte-identical message with a `quick_reply` re-classified it to `mixed` and
 /// it went through, so the name is the only variable.
@@ -1224,7 +1236,7 @@ fn has_renderable_envelope(im: &wa::message::InteractiveMessage) -> bool {
 ///
 /// That second arm is what makes a carousel work (issue #1133): its buttons
 /// live on the cards, not at the top level, so the button rule never fires and
-/// the message used to leave without a `<biz>` at all - accepted, acked, and
+/// the message used to leave without a `<biz>` at all — accepted, acked, and
 /// then invisible on the handset. A `shopStorefrontMessage` is excluded, as it
 /// is in WA Web.
 fn classify_interactive(im: &wa::message::InteractiveMessage) -> Option<BizCategory<'_>> {
@@ -1244,7 +1256,7 @@ fn classify_interactive(im: &wa::message::InteractiveMessage) -> Option<BizCateg
 /// announces nothing (a storefront, or a payload with neither buttons nor any
 /// renderable envelope). Otherwise returns the assembled `<biz>` node. The
 /// caller is responsible for prepending `<bot biz_bot="1"/>` for DM-bound
-/// sends (see `build_extra_stanza_nodes`).
+/// payment flows (see `build_extra_stanza_nodes`).
 ///
 /// `now_unix_secs` is the current wall-clock time in unix seconds. Taking it
 /// as a parameter keeps the function pure and lets tests pin the resulting
@@ -1325,7 +1337,8 @@ fn reject_duplicate_extra_stanza_node(tag: &str, user_nodes: &[Node]) -> Result<
 
 /// Assemble the `extra_stanza_nodes` vector for a non-newsletter send.
 ///
-/// Order: `inferred_meta`, optional `<bot biz_bot="1"/>` (DM only), `<biz>`,
+/// Order: `inferred_meta`, optional `<bot biz_bot="1"/>` (payment flow in a
+/// DM only), `<biz>`,
 /// then any user-provided extra nodes. Pure so the caller stays trivial and
 /// the assembly logic is unit-testable.
 ///
@@ -1341,7 +1354,14 @@ fn build_extra_stanza_nodes(
     if inferred_meta.is_none() && biz.is_none() {
         return Ok(user_nodes);
     }
-    let bot_emitted = biz.is_some() && !to.is_group();
+    // Only the flat payment `<biz>` keeps the `<bot>`: since 2026-11 the phone
+    // silently drops a DM native-flow message (buttons, lists) that carries it,
+    // while the same stanza without it renders (oxidezap/whatsapp-rust#1881).
+    // WA Web's fanout builder never emits it either.
+    let bot_emitted = !to.is_group()
+        && biz
+            .as_ref()
+            .is_some_and(|node| node.attrs().optional_string("native_flow_name").is_some());
     if biz.is_some() {
         reject_duplicate_extra_stanza_node("biz", &user_nodes)?;
         if bot_emitted {
@@ -1616,7 +1636,7 @@ impl Client {
         // the result once the send returns.
         let result_to = to.clone();
 
-        // Newsletters are not E2E encrypted - send as plaintext via SMAX stanza.
+        // Newsletters are not E2E encrypted — send as plaintext via SMAX stanza.
         // Matches WA Web's OutMessagePublishNewsletterRequest + ContentType mixins.
         if to.is_newsletter() {
             let stanza_type = stanza_type_override
@@ -1768,7 +1788,7 @@ impl Client {
         use std::collections::HashMap;
         // Resolve recipient LIDs concurrently (a status audience can be hundreds of
         // contacts, each a cold-cache DB read). Stream over indices and rebuild
-        // `resolved` in order - assemble_status_participants is position-sensitive.
+        // `resolved` in order — assemble_status_participants is position-sensitive.
         const STATUS_LID_RESOLVE_CONCURRENCY: usize = 16;
         let resolved_indexed: Vec<(usize, Option<Jid>)> =
             futures::stream::iter(0..recipients.len())
@@ -1818,7 +1838,7 @@ impl Client {
                 .signal_cache
                 .get_sender_key(&sender_key_name, &*device_snapshot.backend)
                 .await?
-                .is_some();
+                .is_some_and(|record| !record.is_empty());
 
             if !key_exists {
                 self.reset_sender_key_device_tracking(&to_str).await?;
@@ -1998,7 +2018,7 @@ impl Client {
     ///
     /// Atomic get-or-init: if another task invalidated the cache during our
     /// DB read, get_or_init's single-flight guarantee means the stale data
-    /// won't be inserted - the invalidation wins and the next caller re-inits.
+    /// won't be inserted — the invalidation wins and the next caller re-inits.
     pub(crate) async fn skdm_device_map(
         &self,
         group_jid: &str,
@@ -2111,10 +2131,10 @@ impl Client {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);
                 } else if let Some(cached_map) = cached_map {
                     devices.retain(|device| {
-                        !device.is_hosted()
-                            && !(device.user == own_sending_jid.user
+                        !(device.is_hosted()
+                            || (device.user == own_sending_jid.user
                                 && device.device == own_sending_jid.device)
-                            && !cached_map.device_and_primary_warm(&device.user, device.device)
+                            || cached_map.device_and_primary_warm(&device.user, device.device))
                     });
                 }
                 log::debug!(
@@ -2194,7 +2214,7 @@ impl Client {
                                     // slice, and that clone is exact, so
                                     // reclaiming it as a `Vec` reuses its
                                     // buffer instead of adding a second one.
-                                    // The hit still pays that one clone -
+                                    // The hit still pays that one clone —
                                     // same as the `Vec` this replaced; what
                                     // the boxed form buys is retention, not a
                                     // cheaper hit.
@@ -2242,7 +2262,7 @@ impl Client {
                                     // it for the life of the group. Built
                                     // straight from the slice, so storing
                                     // costs the one exact allocation a
-                                    // `Vec` clone would have cost anyway -
+                                    // `Vec` clone would have cost anyway —
                                     // and the send keeps its own `Vec`
                                     // untouched.
                                     Box::from(needs_skdm.as_slice()),
@@ -2292,7 +2312,7 @@ impl Client {
     /// Excludes our own devices (`exclude_own_devices=true`), mirroring WA Web's
     /// `ParticipantStore` helper, which guards every `markHasSenderKey` mutation
     /// with `!isMeDevice`. Own companions are therefore never memoized as warm, so
-    /// `filter_skdm_targets` re-distributes their SKDM on every send - the same
+    /// `filter_skdm_targets` re-distributes their SKDM on every send — the same
     /// reason WA Web can't orphan its own companions. Marking them here instead
     /// would be one-directional: the retry-receipt forget path also excludes own
     /// devices (to stop an inbound retry tearing down our own session), so an own
@@ -2340,7 +2360,7 @@ impl Client {
 
         // No invalidation on success: set_sender_key_status_for_devices
         // already drops the cached map when it actually writes new warm marks,
-        // and an own-devices-only set (never memoized) writes nothing -
+        // and an own-devices-only set (never memoized) writes nothing —
         // invalidating for it would force a DB re-read on every warm send.
         if let Err(e) = self
             .set_sender_key_status_for_devices(group_jid, devices, true, true)
@@ -2393,7 +2413,7 @@ impl Client {
             let distribution_guard = self.group_distribution_lock(jid).await;
             if let Err(e) = self.reset_sender_key_device_tracking(&jid_str).await {
                 log::warn!(
-                    "phash mismatch: clear_sender_key_devices failed: {e} - \
+                    "phash mismatch: clear_sender_key_devices failed: {e} — \
                      deleting own sender key as fallback to force redistribution"
                 );
                 use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -2573,7 +2593,7 @@ impl Client {
 
     /// Ensure the status stanza has a <participants> node listing all recipient
     /// user JIDs. WhatsApp Web's `participantList` uses bare USER JIDs (not
-    /// device JIDs) - `<to jid="user@s.whatsapp.net"/>` - to tell the server
+    /// device JIDs) — `<to jid="user@s.whatsapp.net"/>` — to tell the server
     /// which users should receive the skmsg. The SKDM distribution list
     /// (already in <participants>) uses device JIDs with <enc> children.
     async fn ensure_status_participants(
@@ -2808,6 +2828,7 @@ impl Client {
             sent_at,
             request_id: request_id_override,
             peer,
+            expected_peer_identity,
             send_scope,
             send_observer,
             edit,
@@ -2833,6 +2854,12 @@ impl Client {
             group_repair::GroupIdentitySnapshot::default()
         };
         validate_extra_stanza_nodes(&extra_stanza_nodes)?;
+        if expected_peer_identity.is_some() && (!peer || to.is_group()) {
+            return Err(SendError::InvalidRequest(
+                "expected identity requires an individual peer send".into(),
+            )
+            .into());
+        }
         if request_id_override.is_some_and(str::is_empty) {
             return Err(SendError::InvalidRequest("message ID must not be empty".into()).into());
         }
@@ -2926,7 +2953,8 @@ impl Client {
             requires_connection_generation_check,
             dm_unreached,
         } = if peer && !to.is_group() {
-            box_send_branch(self.send_peer_branch(to, message, request_id)).await?
+            box_send_branch(self.send_peer_branch(to, message, request_id, expected_peer_identity))
+                .await?
         } else if let Some(recipients) = group_direct_recipients {
             if !to.is_group() {
                 return Err(SendError::InvalidRequest(
@@ -3164,6 +3192,7 @@ impl Client {
         to: Jid,
         message: &wa::Message,
         request_id: &str,
+        expected_identity: Option<[u8; 32]>,
     ) -> Result<SendBranchOutput, anyhow::Error> {
         let node = {
             // Peer messages are only valid for individual users, not groups
@@ -3171,13 +3200,40 @@ impl Client {
             let encryption_jid = self.resolve_encryption_jid(&to).await;
             let signal_addr = encryption_jid.to_protocol_address();
 
+            let _account_guard = self.lock_companion_account(&encryption_jid).await;
+
             let session_mutex = self.session_lock_for(signal_addr.as_str()).await;
             let _session_guard = session_mutex.lock().await;
 
             let mut store_adapter = self.signal_adapter();
 
             let device_snapshot = self.persistence_manager.get_device_snapshot();
-            wacore::send::prepare_peer_stanza(
+            if let Some(expected) = expected_identity {
+                use wacore::libsignal::protocol::SessionStore as _;
+                let cached = self
+                    .signal_cache
+                    .get_identity(&signal_addr, device_snapshot.backend.as_ref())
+                    .await?
+                    .ok_or_else(|| anyhow!("proven peer identity is missing"))?;
+                let record = store_adapter
+                    .session_store
+                    .load_session(&signal_addr)
+                    .await?
+                    .ok_or_else(|| anyhow!("proven peer session is missing"))?;
+                let remote = record
+                    .session_state()
+                    .ok_or_else(|| anyhow!("proven peer session has no current state"))?
+                    .remote_identity_key()
+                    .map_err(|_| anyhow!("proven peer session has an invalid remote identity"))?
+                    .ok_or_else(|| anyhow!("proven peer session has no remote identity"))?;
+                // Both comparisons bind public identity keys to the confirmed peer.
+                if cached.as_ref() != expected.as_slice()
+                    || remote.public_key().public_key_bytes() != expected.as_slice()
+                {
+                    return Err(anyhow!("peer identity changed after proof validation"));
+                }
+            }
+            wacore::send::prepare_peer_stanza_for_role(
                 &mut store_adapter.session_store,
                 &mut store_adapter.identity_store,
                 to,
@@ -3185,6 +3241,7 @@ impl Client {
                 message,
                 request_id,
                 device_snapshot.account.as_deref(),
+                self.sending_identity_role(),
             )
             .await?
         };
@@ -3299,7 +3356,7 @@ impl Client {
                     .signal_cache
                     .get_sender_key(&sender_key_name, &*device_snapshot.backend)
                     .await?;
-                let key_exists = record.is_some();
+                let key_exists = record.as_ref().is_some_and(|record| !record.is_empty());
                 // Read the chain iteration through the shared `Arc` without cloning
                 // the record: borrow the current state instead of `*_mut().cloned()`.
                 let needs_rotation = record
@@ -3386,7 +3443,7 @@ impl Client {
                 match initial_targets {
                     Some((all, needs)) if needs.is_empty() => (Some(all), Some(needs)),
                     // Own devices are never memoized warm, so they re-receive
-                    // their SKDM on every send by design - own-only needs IS
+                    // their SKDM on every send by design — own-only needs IS
                     // the warm steady state, not a cold group: no distribution
                     // guard, no cache invalidation, no re-resolve.
                     Some((all, needs))
@@ -3492,8 +3549,8 @@ impl Client {
             {
                 Ok(prepared) => {
                     // Own devices are never marked warm (see
-                    // `update_sender_key_devices`), so an own-only SKDM set -
-                    // every warm send - would only be filtered back to nothing
+                    // `update_sender_key_devices`), so an own-only SKDM set —
+                    // every warm send — would only be filtered back to nothing
                     // after a device snapshot; skip building the update for it.
                     let devices = if skdm_needs_only_own_devices(
                         &prepared.skdm_devices,
@@ -3778,9 +3835,9 @@ impl Client {
                 debug!(target: "Client/TcToken", "Scheduled tc token issuance after send for {}", to.observe());
             }
 
-            let _session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            let session_guards = self.session_guards_for(addressing.lock_keys()).await;
 
-            let mut store_adapter = self.signal_adapter();
+            let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
             let mut stores = store_adapter.as_signal_stores();
 
@@ -3941,7 +3998,7 @@ impl Client {
         };
         self.ensure_e2e_sessions_resolved(addressing.encryption())
             .await?;
-        let _session_guards = self.session_guards_for(addressing.lock_keys()).await;
+        let session_guards = self.session_guards_for(addressing.lock_keys()).await;
 
         let shared_content = message
             .message_context_info
@@ -3949,7 +4006,7 @@ impl Client {
             .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
         self.add_recent_message(&to, request_id, message, shared_content.clone())
             .await;
-        let mut store_adapter = self.signal_adapter();
+        let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
         let mut stores = store_adapter.as_signal_stores();
         let mut prepared = wacore::send::prepare_dm_stanza(
             &*self.runtime,
@@ -4012,7 +4069,7 @@ impl Client {
 
     /// Persist a generated `MessageContextInfo.message_secret` keyed by
     /// `(chat_non_ad, sender_non_ad, msg_id)`. The sender identity must
-    /// match what `<meta target_sender_jid>` echoes back at GET time -
+    /// match what `<meta target_sender_jid>` echoes back at GET time —
     /// LID for bot chats and LID-mode groups, PN otherwise.
     pub(crate) async fn persist_outbound_msg_secret(
         &self,
@@ -4089,7 +4146,7 @@ impl Client {
     ///
     /// Each mutex is locked as it is resolved rather than resolving the whole
     /// set first: the handles exist only to be locked, so the vector holding
-    /// them was pure staging. The guards themselves must still be collected -
+    /// them was pure staging. The guards themselves must still be collected —
     /// they are what keeps the locks held for the caller's scope.
     pub(crate) async fn session_guards_for(
         &self,
@@ -4381,7 +4438,7 @@ mod tests {
         // LID caller kept on LID wire: unchanged.
         assert_eq!(dm_stanza_to(&lid, &lid), lid);
         // LID caller downgraded to PN wire (unmigrated account): `to` must be
-        // the PN - reusing the caller's LID would mix namespaces.
+        // the PN — reusing the caller's LID would mix namespaces.
         assert_eq!(dm_stanza_to(&pn, &lid), pn);
         // Device-qualified caller jid is normalized to the bare chat jid.
         let pn_device: Jid = "5511987650001:5@s.whatsapp.net".parse().unwrap();
@@ -4474,9 +4531,9 @@ mod tests {
             .build_session_lock_keys(std::slice::from_ref(&device))
             .await;
         let dm_mutexes = client.session_mutexes_for(&keys).await;
-        assert_eq!(dm_mutexes.len(), 1);
+        assert_eq!(dm_mutexes.len(), 2);
         assert!(
-            dm_mutexes[0].try_lock().is_some(),
+            dm_mutexes.iter().all(|mutex| mutex.try_lock().is_some()),
             "uncontended before the group lock"
         );
 
@@ -4485,13 +4542,13 @@ mod tests {
             .lock_device_sessions(std::slice::from_ref(&device))
             .await;
         assert!(
-            dm_mutexes[0].try_lock().is_none(),
+            dm_mutexes.iter().all(|mutex| mutex.try_lock().is_none()),
             "group SKDM fan-out must block the DM per-device session lock"
         );
 
         drop(guard);
         assert!(
-            dm_mutexes[0].try_lock().is_some(),
+            dm_mutexes.iter().all(|mutex| mutex.try_lock().is_some()),
             "the per-device session lock releases when the group guard drops"
         );
     }
@@ -4716,7 +4773,7 @@ mod tests {
 
         /// A group whose participants are LID-addressed, with the LID↔PN pairs
         /// both in the group metadata's map and durably in the client's LID-PN
-        /// cache - the state a client that has already synced the group is in.
+        /// cache — the state a client that has already synced the group is in.
         ///
         /// Not a cosmetic variant of the PN fixture: LID mode is what puts
         /// `GroupRoutingInfo::phone_jid_for_lid_user` on the resolve path (once per
@@ -4761,7 +4818,7 @@ mod tests {
             // Registry records go in under the PN key in both modes: the LID
             // resolve maps each participant back to its PN before querying
             // (LID usync is unreliable), then converts the answer to LID.
-            // `raw_insert_for_tests` rather than `insert` - a seeded cache fill
+            // `raw_insert_for_tests` rather than `insert` — a seeded cache fill
             // must not look like a topology change, or the fixture would start
             // every memo one generation behind for reasons no client has.
             for user in [own.user.as_str()]
@@ -4855,7 +4912,7 @@ mod tests {
         /// it, and return its JID.
         ///
         /// The default fixture has only our primary, which `filter_skdm_targets`
-        /// excludes as the sender - so without this the warm steady state has
+        /// excludes as the sender — so without this the warm steady state has
         /// nothing to distribute and the own-device half of the partition is
         /// never exercised. Production almost always has one (the phone plus
         /// this linked client), and WA Web never marks own devices warm, so a
@@ -4954,7 +5011,7 @@ mod tests {
         /// `member`: the LID↔PN pair its stanza carries, fed through the same
         /// entry point the receive path uses.
         ///
-        /// LID-mode groups only - a PN-addressed group's messages carry no
+        /// LID-mode groups only — a PN-addressed group's messages carry no
         /// second identifier, so there is nothing for the receive path to
         /// learn and nothing that could move the topology generation.
         async fn receive_from_member(&self) {
@@ -4993,6 +5050,39 @@ mod tests {
         /// measured in.
         fn frame_len(&self, index: usize) -> usize {
             self.transport.sent()[index].len()
+        }
+    }
+
+    #[tokio::test]
+    async fn cleared_sender_key_recreates_distribution_on_normal_group_send() {
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        for fixture in [
+            GroupSendFixture::new().await,
+            GroupSendFixture::new_lid(2).await,
+        ] {
+            fixture.send_text("before clear").await;
+            let key = SenderKeyName::from_parts(
+                &fixture.group.to_string(),
+                fixture.own_sending.to_protocol_address().as_str(),
+            );
+            let backend = fixture.client.persistence_manager.backend();
+            fixture
+                .client
+                .signal_cache
+                .clear_sender_key_durable(&key, backend.as_ref())
+                .await
+                .unwrap();
+            let index = fixture.transport.sent_count();
+            fixture.send_text("after clear").await;
+            let owned = fixture.stanza(index).await;
+            let node = owned.get();
+            let participants = node
+                .get_optional_child("participants")
+                .expect("fresh key distribution");
+            assert_eq!(
+                participants.children().unwrap().len(),
+                fixture.recipient_devices
+            );
         }
     }
 
@@ -5258,7 +5348,7 @@ mod tests {
     /// The premise of every "the warm group send is flat in group size" claim:
     /// once the group is warm, `resolve_skdm_targets_memoized` really does take
     /// the memo and skip `filter_skdm_targets`. If it did not, each send would
-    /// pay one hash lookup per device - measured at 655 instructions per member
+    /// pay one hash lookup per device — measured at 655 instructions per member
     /// by `skdm_target_resolution_memo_cold`, which is the exact shape an
     /// external profile attributed to this path.
     ///
@@ -5266,7 +5356,7 @@ mod tests {
     /// memoized `needs` must stay NON-EMPTY: our own companions are never
     /// marked warm (WA Web `!isMeDevice`), so a warm send re-targets them every
     /// time and the memo has to survive being re-inserted carrying them. An
-    /// own companion is seeded here for exactly that reason - with only our
+    /// own companion is seeded here for exactly that reason — with only our
     /// primary device (which the filter excludes as the sender) every send
     /// would memoize an empty list, and a regression that stopped retaining the
     /// own-companion memo would still pass.
@@ -5307,7 +5397,7 @@ mod tests {
     ///
     /// `skdm_target_resolution_warm` and `skdm_target_resolution_memo_cold`
     /// bound the cost of a hit and of a miss, but both force their outcome, so
-    /// neither can say which one a client gets once the group is warm - and an
+    /// neither can say which one a client gets once the group is warm — and an
     /// external profile of a different client implied "miss, on all 30 of 30".
     /// This is the missing middle: N consecutive sends through the real
     /// `send_message`, reading the per-term counters over the window.
@@ -5324,7 +5414,7 @@ mod tests {
         // Two sends before the window, for two different reasons. Send one is
         // cold: `force_skdm` short-circuits the whole memoized path, so it
         // never so much as looks the memos up. Send two is the first that
-        // does, and it necessarily misses - there is nothing stored yet. The
+        // does, and it necessarily misses — there is nothing stored yet. The
         // steady state starts at send three, which is also where
         // `bench_support`'s fixture starts measuring.
         fixture.send_text("cold send").await;
@@ -5364,14 +5454,14 @@ mod tests {
         );
     }
 
-    /// The same window in a LID-addressed group - the mode the external
+    /// The same window in a LID-addressed group — the mode the external
     /// profile ran, and the one PR #1283's PN fixture could not reach.
     ///
     /// It matters beyond coverage: LID mode is what puts
     /// `GroupRoutingInfo::phone_jid_for_lid_user` on the resolve path, once per
     /// participant mapping in and once per resolved device mapping back. That
     /// function only ever runs inside the uncached resolve, so it is a cost
-    /// the memo either pays in full or removes entirely - never something in
+    /// the memo either pays in full or removes entirely — never something in
     /// between, and never a target of its own while the memo hits.
     #[tokio::test]
     async fn repeat_lid_group_sends_hit_both_device_memos_on_every_send() {
@@ -5406,7 +5496,7 @@ mod tests {
     ///
     /// The inbound side here is the LID↔PN learning an inbound group message
     /// performs (`cache_lid_pn_from_message`, called from the receive path for
-    /// every message whose sender carries both identifiers) - not a full
+    /// every message whose sender carries both identifiers) — not a full
     /// decode. That is the only part of an inbound message that reaches the
     /// topology tracker on a steady-state receive; decryption, dispatch and
     /// receipts are not covered, and a regression that made some *other* part
@@ -5653,7 +5743,7 @@ mod tests {
             "a cold flip is the generation term, and nothing else: {window}"
         );
         // Two resolves, not one: the re-cold device puts a non-own target in
-        // the needs set, which takes the single-flight branch - it invalidates
+        // the needs set, which takes the single-flight branch — it invalidates
         // the sender-key map and resolves again. That second resolve is the
         // MissMap, and the group memo hits both times because none of this
         // touched the device topology.
@@ -5699,7 +5789,7 @@ mod tests {
         //    Recorded straight on the tracker rather than through
         //    `invalidate_device_cache`: every registry write funnels into
         //    `record_registry` by construction (that is the whole design of
-        //    `DeviceRegistryCache`), so this is the same signal - and it
+        //    `DeviceRegistryCache`), so this is the same signal — and it
         //    leaves the member's device record in place, where invalidating
         //    would delete it and make every later resolve in this test reach
         //    for a usync the fixture has no server for.
@@ -5744,7 +5834,7 @@ mod tests {
 
     /// The counterpart: a forgotten device (a retry receipt's
     /// `markForgetSenderKey`) flips the map in place, which keeps the `Arc` but
-    /// advances the generation - the one signal pointer identity cannot carry.
+    /// advances the generation — the one signal pointer identity cannot carry.
     /// The memo must miss, or the send would skip a distribution the peer is
     /// asking for. This is why the generation is part of the key, and why an
     /// optimization must not drop it.
@@ -7166,7 +7256,7 @@ mod tests {
 
     /// End-to-end: after a send marks its SKDM targets, our own companion is NOT
     /// memoized (WA Web `!isMeDevice` guard on `markHasSenderKey`), so the next send
-    /// re-distributes its SKDM - it can't be orphaned by a one-off encryption
+    /// re-distributes its SKDM — it can't be orphaned by a one-off encryption
     /// failure (the retry/forget path also excludes own devices). An external member
     /// stays warm and is not re-targeted.
     #[tokio::test]
@@ -7916,7 +8006,7 @@ mod tests {
         }
 
         /// #1133: a carousel's buttons live on its cards, so the button rule
-        /// never fires. Without this the message left with no `<biz>` at all -
+        /// never fires. Without this the message left with no `<biz>` at all —
         /// accepted, acked, and then invisible on the recipient's handset.
         #[test]
         fn carousel_with_body_emits_mixed_biz() {
@@ -7929,7 +8019,7 @@ mod tests {
             assert_nested_biz(&biz, "mixed", "carousel");
         }
 
-        /// A header title alone is enough, and so is a footer - WA Web's rule
+        /// A header title alone is enough, and so is a footer — WA Web's rule
         /// is a disjunction over body / title / footer / header image.
         #[test]
         fn carousel_envelope_variants_emit_mixed_biz() {
@@ -8037,7 +8127,7 @@ mod tests {
             assert!(infer_biz_node(&msg, FIXED_NOW).is_none());
         }
 
-        /// NativeFlow with empty button list yields None - no signal to classify.
+        /// NativeFlow with empty button list yields None — no signal to classify.
         #[test]
         fn native_flow_without_buttons_returns_none() {
             let msg = {
@@ -8220,14 +8310,14 @@ mod tests {
                 .expect("no caller node conflicts here")
         }
 
-        /// DM: `<bot biz_bot="1"/>` is prepended before the `<biz>`. The
-        /// order matters because it is part of the wire shape.
+        /// DM payment flow: `<bot biz_bot="1"/>` is prepended before the
+        /// `<biz>`. The order matters because it is part of the wire shape.
         #[test]
-        fn dm_emits_bot_before_biz() {
+        fn dm_payment_emits_bot_before_biz() {
             let nodes = assemble(
                 &jid("5511999999999@s.whatsapp.net"),
                 None,
-                Some(quick_reply_biz()),
+                Some(payment_biz()),
                 vec![],
             );
             assert_eq!(nodes.len(), 2, "expected [<bot>, <biz>]");
@@ -8243,6 +8333,21 @@ mod tests {
             assert_eq!(nodes[1].tag, "biz");
         }
 
+        /// DM buttons and lists: no `<bot>`. With it the phone drops the
+        /// whole message (#1881); groups never needed it.
+        #[test]
+        fn dm_buttons_omit_bot() {
+            for to in ["5511999999999@s.whatsapp.net", "100000000000001@lid"] {
+                for button in ["quick_reply", "single_select", "cta_url"] {
+                    let biz = infer_biz_node(&msg_with_native_flow_button(button), FIXED_NOW)
+                        .expect("native flow produces biz");
+                    let nodes = assemble(&jid(to), None, Some(biz), vec![]);
+                    assert_eq!(nodes.len(), 1, "{to} {button}");
+                    assert_eq!(nodes[0].tag, "biz", "{to} {button}");
+                }
+            }
+        }
+
         /// Group: `<bot>` is NOT emitted; only `<biz>`.
         #[test]
         fn group_omits_bot() {
@@ -8256,7 +8361,7 @@ mod tests {
             assert_eq!(nodes[0].tag, "biz");
         }
 
-        /// LID DM (non-group): `<bot>` is still emitted.
+        /// LID DM payment flow (non-group): `<bot>` is still emitted.
         #[test]
         fn lid_dm_emits_bot() {
             let nodes = assemble(
@@ -8287,7 +8392,7 @@ mod tests {
             let nodes = assemble(
                 &jid("X@s.whatsapp.net"),
                 Some(meta),
-                Some(quick_reply_biz()),
+                Some(payment_biz()),
                 vec![user_a, user_b],
             );
             assert_eq!(nodes.len(), 5);
@@ -8648,11 +8753,15 @@ mod tests {
                     .map(|i| Jid::from_str(&format!("10000001234567{i}:5@lid")).unwrap())
                     .collect();
                 let keys = client.build_session_lock_keys(&devices).await;
-                assert_eq!(keys.len(), count, "one key per device at count {count}");
+                assert_eq!(keys.len(), count * 2, "device and primary at count {count}");
                 let mutexes = client.session_mutexes_for(&keys).await;
 
                 let guards = client.session_guards_for(&keys).await;
-                assert_eq!(guards.len(), count, "one guard per key at count {count}");
+                assert_eq!(
+                    guards.len(),
+                    keys.len(),
+                    "one guard per key at count {count}"
+                );
                 for (i, mutex) in mutexes.iter().enumerate() {
                     assert!(
                         mutex.try_lock().is_none(),
@@ -8687,7 +8796,7 @@ mod tests {
                 .map(|s| Jid::from_str(s).unwrap())
                 .collect();
             let keys = client.build_session_lock_keys(&devices).await;
-            assert_eq!(keys.len(), 2);
+            assert_eq!(keys.len(), 4);
             let mutexes = client.session_mutexes_for(&keys).await;
 
             let blocker = mutexes[1].lock_arc().await;
@@ -8714,7 +8823,7 @@ mod tests {
             );
 
             drop(blocker);
-            assert_eq!(taker.await.expect("taker finishes"), 2);
+            assert_eq!(taker.await.expect("taker finishes"), 4);
         }
     }
 
@@ -8799,6 +8908,121 @@ mod tests {
         )
         .await
         .expect("peer session");
+    }
+
+    #[tokio::test]
+    async fn proven_peer_identity_is_rechecked_after_lock_wait_without_advancing_ratchet() {
+        use wacore::libsignal::protocol::{
+            IdentityKey, IdentityKeyStore as _, KeyPair, SessionStore as _,
+        };
+        let client = crate::test_utils::create_test_client_with_name("peer-proof-race").await;
+        let peer: Jid = "100000000000009:2@s.whatsapp.net".parse().unwrap();
+        seed_peer_send_state(&client, &peer).await;
+        let address = peer.to_protocol_address();
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let expected: [u8; 32] = client
+            .signal_cache
+            .get_identity(&address, snapshot.backend.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let mut adapter = client.signal_adapter();
+        let before = adapter
+            .session_store
+            .load_session(&address)
+            .await
+            .unwrap()
+            .unwrap()
+            .serialize()
+            .unwrap();
+        let session_lock = client.session_lock_for(address.as_str()).await;
+        let guard = session_lock.lock().await;
+        let message =
+            pdo_request_message(wa::message::PeerDataOperationRequestType::HistorySyncOnDemand);
+        let mut preparing =
+            Box::pin(client.send_peer_branch(peer.clone(), &message, "proof-race", Some(expected)));
+        assert!(futures::poll!(&mut preparing).is_pending());
+        // A different canonical session owner completes an identity replacement
+        // after the primary's preliminary proof check and before encryption.
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let replacement = KeyPair::generate(&mut rng);
+        adapter
+            .identity_store
+            .save_identity(&address, &IdentityKey::new(replacement.public_key))
+            .await
+            .unwrap();
+        drop(guard);
+        let error = match preparing.await {
+            Ok(_) => panic!("changed identity must reject before encryption"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("peer identity changed"));
+        assert_eq!(
+            before,
+            adapter
+                .session_store
+                .load_session(&address)
+                .await
+                .unwrap()
+                .unwrap()
+                .serialize()
+                .unwrap()
+        );
+
+        // Cache equality alone is insufficient: the active SessionRecord may
+        // still belong to a different remote identity after replacement.
+        let old_key =
+            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&expected).unwrap();
+        seed_peer_send_state(&client, &peer).await;
+        adapter
+            .identity_store
+            .save_identity(&address, &IdentityKey::new(old_key))
+            .await
+            .unwrap();
+        let before = adapter
+            .session_store
+            .load_session(&address)
+            .await
+            .unwrap()
+            .unwrap()
+            .serialize()
+            .unwrap();
+        let mut sent = Box::pin(client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "proof-session-mismatch"),
+        ));
+        assert!(futures::poll!(&mut sent).is_pending());
+        let error = client
+            .send_message_impl(
+                peer,
+                &message,
+                SendPipelineOptions {
+                    peer: true,
+                    expected_peer_identity: Some(expected),
+                    request_id: Some("proof-session-mismatch"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("session identity must be checked by the full peer pipeline");
+        assert!(error.to_string().contains("peer identity changed"));
+        assert!(
+            futures::poll!(&mut sent).is_pending(),
+            "no wire stanza may be captured"
+        );
+        assert_eq!(
+            before,
+            adapter
+                .session_store
+                .load_session(&address)
+                .await
+                .unwrap()
+                .unwrap()
+                .serialize()
+                .unwrap()
+        );
     }
 
     fn pdo_request_message(request_type: wa::message::PeerDataOperationRequestType) -> wa::Message {
@@ -9118,7 +9342,7 @@ mod tests {
     }
 
     /// Regression for #941: an account that is NOT 1:1-LID-migrated must keep
-    /// DM wire addressing on PN even with a cached LID mapping - the server
+    /// DM wire addressing on PN even with a cached LID mapping — the server
     /// 400-nacks LID-addressed DMs from unmigrated accounts. WA Web only
     /// addresses 1:1 chats by LID once `Lid1X1MigrationUtils.isLidMigrated()`.
     #[tokio::test]
@@ -9597,7 +9821,7 @@ mod tests {
 
     /// A send names its message once and every downstream stage reads that same
     /// name: the wire stanza, the phash ack-waiter, the outbound messageSecret
-    /// and the returned `SendResult`. A non-ASCII id is used on purpose - a
+    /// and the returned `SendResult`. A non-ASCII id is used on purpose — a
     /// truncating or byte-indexing copy anywhere in that chain would show up
     /// here and nowhere else.
     #[tokio::test]
@@ -10862,7 +11086,7 @@ mod tests {
 
     /// The waiter is installed before the stanza reaches the socket (a fast ack
     /// can land while `send_node` is still returning), so a send that fails on
-    /// the wire has to take it back out - under the id it registered. Removing
+    /// the wire has to take it back out — under the id it registered. Removing
     /// under anything else leaks an entry that a later ack could resolve.
     #[tokio::test]
     async fn a_failed_send_takes_its_phash_waiter_back_out() {

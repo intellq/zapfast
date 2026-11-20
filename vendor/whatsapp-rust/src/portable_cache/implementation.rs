@@ -286,7 +286,7 @@ pub struct PortableCache<K, V, S = RandomState> {
     /// builds ~20 of these caches and most of them are only ever `get`/`insert`ed,
     /// so an eager registry was 20 allocations of pure structure per client for a
     /// single-flight path they never take. [`Clone`] forces it, so clones of one
-    /// cache still share one registry - which is what makes the flight single.
+    /// cache still share one registry — which is what makes the flight single.
     init_locks: OnceLock<Arc<InitLocks>>,
     #[cfg(not(feature = "instance-clock"))]
     max_capacity: Option<u64>,
@@ -956,9 +956,9 @@ where
 
 /// Single-flight init-lock registry, keyed by key hash instead of the key
 /// itself so it is compiled once for every `<K, V>` cache in the binary. A
-/// hash collision only makes two distinct keys share one init lock - they
+/// hash collision only makes two distinct keys share one init lock — they
 /// serialize their initializers, and the double-checked `get` inside
-/// `get_with_slow` keeps the result correct - so the key never needs to be
+/// `get_with_slow` keeps the result correct — so the key never needs to be
 /// stored or cloned here.
 struct InitLocks {
     /// Shared across cache clones so a key hashes identically everywhere.
@@ -1089,8 +1089,8 @@ where
     /// Fix the slot table's hash seed instead of drawing a per-process one.
     ///
     /// Whether an evict-then-insert cycle spends or restores the table's
-    /// growth budget - and so whether a mid-run table growth fires inside a
-    /// measurement - follows the bucket layout, which follows this seed.
+    /// growth budget — and so whether a mid-run table growth fires inside a
+    /// measurement — follows the bucket layout, which follows this seed.
     /// Benchmarks pin it so every process measures the same layout.
     /// Everything else keeps the default: a process-wide fixed seed would
     /// re-open HashDoS.
@@ -1363,6 +1363,11 @@ impl<K, V, S> PortableCache<K, V, S> {
     }
 
     #[cfg(test)]
+    pub(crate) async fn hold_write_for_test(&self) -> impl Drop + '_ {
+        self.inner.write().await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_reclaim_after_init_for_test(&self, key: &K) -> impl Drop + '_
     where
         K: Hash,
@@ -1561,11 +1566,14 @@ where
         let mut guard = self.inner.write().await;
         match &mut *guard {
             Storage::Plain(inner) => {
-                let (next, result) = update(inner.get(key));
+                // The closure cannot yield while this write guard is held,
+                // so the entry stays valid through publication.
+                let current = inner.get_mut(key);
+                let (next, result) = update(current.as_deref());
                 let Some(next) = next else {
                     return result;
                 };
-                if let Some(slot) = inner.get_mut(key) {
+                if let Some(slot) = current {
                     *slot = next;
                 } else if self.capacity_limit() != Some(0) {
                     inner.insert_new(key.to_owned(), next);
@@ -1573,19 +1581,21 @@ where
                 result
             }
             Storage::Managed(inner) => {
-                if inner
-                    .get(key)
+                let mut current = inner.get_mut(key);
+                if current
+                    .as_ref()
                     .is_some_and(|entry| self.is_expired(entry, now))
                 {
+                    current = None;
                     inner.remove_key(key);
                 }
 
-                let (next, result) = update(inner.get(key).map(|entry| &entry.value));
+                let (next, result) = update(current.as_ref().map(|entry| &entry.value));
                 let Some(next) = next else {
                     return result;
                 };
 
-                if let Some(entry) = inner.get_mut(key) {
+                if let Some(entry) = current {
                     entry.value = next;
                     entry.inserted_at = now;
                     entry.last_accessed_at = now;
@@ -1687,7 +1697,12 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let mut guard = self.inner.write().await;
+        // Match insert: avoid an allocated listener when uncontended, but
+        // await the same exclusive lock before removing a contended entry.
+        let mut guard = match self.inner.try_write() {
+            Some(guard) => guard,
+            None => self.inner.write().await,
+        };
         match &mut *guard {
             Storage::Plain(inner) => {
                 inner.remove_key(key);
@@ -1771,8 +1786,8 @@ where
     }
 
     /// Reliable awaited fold over `(&K, &V)`. Unlike the snapshot walks this
-    /// clones nothing - memory reports must not themselves allocate in
-    /// proportion to the cache - and unlike [`iter`](Self::iter) it cannot
+    /// clones nothing — memory reports must not themselves allocate in
+    /// proportion to the cache — and unlike [`iter`](Self::iter) it cannot
     /// degrade to an empty walk under write contention.
     pub async fn fold_entries<A>(&self, init: A, mut f: impl FnMut(A, &K, &V) -> A) -> A {
         let guard = self.inner.read().await;
@@ -1823,7 +1838,7 @@ where
     /// expired-but-not-yet-evicted entries (consistent with `entry_count`).
     /// Best-effort (`try_read` spin); use [`snapshot_entries`](Self::snapshot_entries)
     /// when missing an entry would be a correctness bug. Caller must not `.await`
-    /// with the writer guard held from the same task - would deadlock on
+    /// with the writer guard held from the same task — would deadlock on
     /// single-threaded runtimes.
     #[cfg_attr(not(any(test, feature = "bench-harness")), allow(dead_code))]
     pub fn iter(&self) -> std::vec::IntoIter<(Arc<K>, V)> {
@@ -1862,7 +1877,7 @@ where
 
     /// Get or insert (single-flight). Takes key by value.
     ///
-    /// The initializer is boxed only on cache miss - a hit returns without
+    /// The initializer is boxed only on cache miss — a hit returns without
     /// allocating. The boxing keeps the slow path monomorphic per `<K, V>`
     /// instead of per call-site future type. A racer that loses the
     /// double-check inside `get_with_slow` pays one
@@ -1880,7 +1895,7 @@ where
         self.get_with_slow(key, Box::pin(init)).await
     }
 
-    /// Get or insert (single-flight). Takes key by reference - only allocates
+    /// Get or insert (single-flight). Takes key by reference — only allocates
     /// the owned key (and the boxed initializer) on cache miss.
     #[inline]
     pub async fn get_with_by_ref<Q, F>(&self, key: &Q, init: F) -> V
@@ -2035,6 +2050,90 @@ impl<K, V, S> Clone for PortableCache<K, V, S> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn invalidation_waits_for_readers_and_cancellation_keeps_the_entry() {
+        for capacity in [u64::MAX, 2] {
+            let cache = PortableCache::builder().max_capacity(capacity).build();
+            cache.insert(1, 10).await;
+            let reader = cache.inner.read().await;
+            {
+                let mut cancelled = std::pin::pin!(cache.invalidate(&1));
+                assert!(futures::poll!(&mut cancelled).is_pending());
+            }
+            drop(reader);
+            assert_eq!(cache.get(&1).await, Some(10));
+
+            let reader = cache.inner.read().await;
+            let mut waiting = std::pin::pin!(cache.invalidate(&1));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(reader);
+            waiting.await;
+            assert_eq!(cache.get(&1).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidation_cannot_bypass_a_writer_waiting_for_readers() {
+        for capacity in [u64::MAX, 2] {
+            for queued_before_release in [false, true] {
+                let cache = PortableCache::builder().max_capacity(capacity).build();
+                cache.insert(1, 0).await;
+                let reader = cache.inner.read().await;
+                let mut writer = std::pin::pin!(cache.insert(1, 10));
+                assert!(futures::poll!(&mut writer).is_pending());
+                let mut invalidation = std::pin::pin!(cache.invalidate(&1));
+                if queued_before_release {
+                    assert!(futures::poll!(&mut invalidation).is_pending());
+                }
+                drop(reader);
+                // Also exercise a fresh invalidator whose first poll lands
+                // after release, before the older writer is driven again.
+                assert!(futures::poll!(&mut invalidation).is_pending());
+                writer.await;
+                invalidation.await;
+                assert_eq!(cache.get(&1).await, None);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidation_on_another_worker_waits_for_the_queued_writer() {
+        for capacity in [u64::MAX, 2] {
+            let cache = Arc::new(PortableCache::builder().max_capacity(capacity).build());
+            cache.insert(1, 10).await;
+            let reader = cache.inner.read().await;
+            let mut writer = std::pin::pin!(cache.insert(1, 20));
+            assert!(futures::poll!(&mut writer).is_pending());
+            let release = Arc::new(tokio::sync::Barrier::new(2));
+            let (entered, arrived) = tokio::sync::oneshot::channel();
+            let invalidator = {
+                let cache = Arc::clone(&cache);
+                let release = Arc::clone(&release);
+                tokio::spawn(async move {
+                    release.wait().await;
+                    let mut waiting = std::pin::pin!(cache.invalidate(&1));
+                    assert!(futures::poll!(&mut waiting).is_pending());
+                    entered.send(()).unwrap();
+                    waiting.await;
+                })
+            };
+            // The other worker's first invalidation attempt races this reader
+            // release, while the earlier writer still owns queue admission.
+            release.wait().await;
+            drop(reader);
+            tokio::time::timeout(Duration::from_secs(5), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            writer.await;
+            tokio::time::timeout(Duration::from_secs(5), invalidator)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cache.get(&1).await, None);
+        }
+    }
 
     #[tokio::test]
     async fn insert_waits_for_readers_and_cancelled_wait_does_not_publish() {
@@ -2304,34 +2403,98 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_with_by_ref_serializes_read_modify_write() {
-        let cache = Arc::new(build_cache::<String, u32>());
-        let mut tasks = Vec::new();
-        for _ in 0..32 {
-            let cache = Arc::clone(&cache);
-            tasks.push(tokio::spawn(async move {
-                cache
-                    .upsert_with_by_ref("counter", |current| {
-                        let next = current.copied().unwrap_or_default() + 1;
-                        (Some(next), next)
-                    })
-                    .await
-            }));
+        let caches: [PortableCache<String, u32>; 2] =
+            [PortableCache::builder().build(), build_cache()];
+        for cache in caches {
+            let cache = Arc::new(cache);
+            let mut tasks = Vec::new();
+            for _ in 0..32 {
+                let cache = Arc::clone(&cache);
+                tasks.push(tokio::spawn(async move {
+                    cache
+                        .upsert_with_by_ref("counter", |current| {
+                            let next = current.copied().unwrap_or_default() + 1;
+                            (Some(next), next)
+                        })
+                        .await
+                }));
+            }
+
+            let mut results = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                results.push(task.await.unwrap());
+            }
+            results.sort_unstable();
+
+            assert_eq!(results, (1..=32).collect::<Vec<_>>());
+            assert_eq!(cache.get("counter").await, Some(32));
+
+            let unchanged = cache
+                .upsert_with_by_ref("counter", |current| (None, current.copied()))
+                .await;
+            assert_eq!(unchanged, Some(32));
+            assert_eq!(cache.get("counter").await, Some(32));
         }
+    }
 
-        let mut results = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            results.push(task.await.unwrap());
-        }
-        results.sort_unstable();
-
-        assert_eq!(results, (1..=32).collect::<Vec<_>>());
-        assert_eq!(cache.get("counter").await, Some(32));
-
-        let unchanged = cache
-            .upsert_with_by_ref("counter", |current| (None, current.copied()))
+    #[tokio::test]
+    async fn upsert_without_replacement_preserves_live_metadata() {
+        let cache = PortableCache::builder()
+            .max_capacity(2)
+            .time_to_live(Duration::from_secs(3600))
+            .time_to_idle(Duration::from_secs(3600))
+            .build();
+        cache.insert("key".to_owned(), 7).await;
+        let stamps = cache.debug_stamps("key").await;
+        let seq = cache.debug_seq("key").await;
+        let result = cache
+            .upsert_with_by_ref("key", |current| {
+                assert_eq!(current, Some(&7));
+                (None, 123)
+            })
             .await;
-        assert_eq!(unchanged, Some(32));
-        assert_eq!(cache.get("counter").await, Some(32));
+        assert_eq!(result, 123);
+        assert_eq!(cache.debug_stamps("key").await, stamps);
+        assert_eq!(cache.debug_seq("key").await, seq);
+        let guard = cache.inner.read().await;
+        let Storage::Managed(inner) = &*guard else {
+            panic!("time-bounded cache must be managed");
+        };
+        let entry = inner.get("key").unwrap();
+        assert_eq!(entry.value, 7);
+        assert!(!entry.referenced.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn upsert_without_replacement_removes_expired_entries() {
+        for idle in [false, true] {
+            let builder = PortableCache::builder().max_capacity(2);
+            let cache = if idle {
+                builder.time_to_idle(Duration::ZERO).build()
+            } else {
+                builder.time_to_live(Duration::ZERO).build()
+            };
+            cache.insert("expired".to_owned(), 7).await;
+            assert_eq!(cache.entry_count(), 1);
+            let result = cache
+                .upsert_with_by_ref("expired", |current| {
+                    assert_eq!(current, None);
+                    (None, 123)
+                })
+                .await;
+            assert_eq!(result, 123);
+            assert_eq!(cache.entry_count(), 0);
+            assert_eq!(cache.debug_order_len().await, 0);
+        }
+        let disabled: PortableCache<String, u32> = PortableCache::builder().max_capacity(0).build();
+        let result = disabled
+            .upsert_with_by_ref("absent", |current| {
+                assert_eq!(current, None);
+                (Some(7), 123)
+            })
+            .await;
+        assert_eq!(result, 123);
+        assert_eq!(disabled.entry_count(), 0);
     }
 
     #[tokio::test]
@@ -2419,7 +2582,7 @@ mod tests {
             .evict_guard(|m| Arc::strong_count(m) <= 1)
             .build();
 
-        // Insert an entry and keep an external clone - a live task holding the lock.
+        // Insert an entry and keep an external clone — a live task holding the lock.
         let held: Lock = Arc::new(AsyncMutex::new(()));
         guarded.insert("held".into(), held.clone()).await;
 
@@ -3625,7 +3788,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_with_reclaims_init_lock_eagerly() {
         // A completed single-flight `get_with` must not leave its per-key init
-        // lock behind - otherwise high-cardinality caches (session locks, chat
+        // lock behind — otherwise high-cardinality caches (session locks, chat
         // lanes, dedup) that never call run_pending_tasks leak one lock per key.
         let cache: PortableCache<String, u32> = PortableCache::builder().max_capacity(100).build();
 
@@ -3716,6 +3879,32 @@ mod tests {
     impl Hash for CollidingKey {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
             state.write_u64(0);
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_uses_equality_for_colliding_keys() {
+        for cache in [
+            PortableCache::builder().build(),
+            PortableCache::builder().max_capacity(16).build(),
+        ] {
+            let (a, b) = (CollidingKey("a"), CollidingKey("b"));
+            cache.insert(a.clone(), 7u32).await;
+            cache
+                .upsert_with_by_ref(&b, |current| {
+                    assert_eq!(current, None);
+                    (Some(9), ())
+                })
+                .await;
+            cache
+                .upsert_with_by_ref(&a, |current| {
+                    assert_eq!(current, Some(&7));
+                    (Some(11), ())
+                })
+                .await;
+            assert_eq!(cache.get(&a).await, Some(11));
+            assert_eq!(cache.get(&b).await, Some(9));
+            assert_eq!(cache.entry_count(), 2);
         }
     }
 

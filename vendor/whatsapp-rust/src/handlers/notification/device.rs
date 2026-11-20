@@ -30,7 +30,7 @@ pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeR
             // additionally gated on `isPqKeysUploadEnabled()`.
             //
             // Matching only `count` here dropped the whole notification
-            // whenever the server put `<pq_count>` first - including when the
+            // whenever the server put `<pq_count>` first — including when the
             // same stanza also carried `<count>`, so the one-time prekey pool
             // never refilled and peers eventually could not fetch a bundle to
             // start a session with this device.
@@ -63,8 +63,8 @@ pub(crate) async fn handle_account_sync_notification(client: &Arc<Client>, nr: &
     }
     // WA Web's account_sync parser reads a `<disappearing_mode>` child
     // alongside `<devices>`, and both arms end at the same place the standalone
-    // `type="disappearing_mode"` notification does -
-    // `updateDisappearingModeForContact({contactId: from, ...})` - so the
+    // `type="disappearing_mode"` notification does —
+    // `updateDisappearingModeForContact({contactId: from, ...})` — so the
     // difference is only whose setting it is: `from` on an account_sync is our
     // own account.
     //
@@ -76,8 +76,8 @@ pub(crate) async fn handle_account_sync_notification(client: &Arc<Client>, nr: &
     // With `action` present the stanza carries no duration/`t` at all, and WA
     // Web answers `action === "modify"` by re-querying the server
     // (`getDisappearingMode(from, DM_FORCE_REFRESH)`) and applying the answer.
-    // That needs a `disappearing_mode` *get* this client does not have - only
-    // `SetDefaultDisappearingModeSpec`, the set - so the action arm is logged
+    // That needs a `disappearing_mode` *get* this client does not have — only
+    // `SetDefaultDisappearingModeSpec`, the set — so the action arm is logged
     // rather than guessed at.
     //
     // Splitting the arms changes no outcome: the parser below already declines
@@ -158,7 +158,7 @@ pub(crate) async fn handle_prekey_low(client: &Arc<Client>) {
 /// `validate_digest_key` owns `prekey_upload_lock` acquisition internally, so
 /// any upload it triggers stays serialized with `upload_pre_keys_at_login`,
 /// `handle_prekey_low`, and `refresh_pre_keys` without this caller needing to
-/// (and indeed, holding it here would deadlock - `async_lock::Mutex` is not
+/// (and indeed, holding it here would deadlock — `async_lock::Mutex` is not
 /// reentrant).
 pub(crate) fn handle_digest_key(client: &Arc<Client>) {
     let client_clone = client.clone();
@@ -217,6 +217,38 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     use wacore::libsignal::store::sender_key_name::SenderKeyName;
     use wacore::types::jid::JidExt;
 
+    let stanza_lid = node.attrs().optional_jid("lid");
+    let resolved = client.resolve_encryption_jid(&from_jid).await;
+    let alias = client.device_list_identity_alias(&from_jid).await;
+    let reciprocal = if let Some(alias) = &alias {
+        client.device_list_identity_alias(alias).await.as_ref() == Some(&from_jid.with_device(0))
+    } else {
+        false
+    };
+    let counterpart_known = reciprocal
+        || (from_jid.server.is_pn_family()
+            && stanza_lid
+                .as_ref()
+                .is_some_and(|jid| jid.server.is_lid_family()));
+    // Retire authentication begun before this notification, even when the
+    // primary was absent. Keep the marker through local cleanup and its ACK,
+    // but release it before any fresh authentication triggered below.
+    let users = std::iter::once(from_jid.user.as_ref())
+        .chain(std::iter::once(resolved.user.as_ref()))
+        .chain(stanza_lid.as_ref().map(|jid| jid.user.as_ref()))
+        .chain(alias.as_ref().map(|jid| jid.user.as_ref()));
+    // Without the counterpart we cannot safely scope a pending authentication
+    // in its other namespace. Reject pre-reset epochs globally, without
+    // inventing an alias or accepting any response key as current trust.
+    let retirement = if counterpart_known {
+        client
+            .signal_cache
+            .identity_continuity
+            .changing_primary(users)
+    } else {
+        client.signal_cache.identity_continuity.changing_primary([])
+    };
+
     // Always run the device-list cleanup, matching WA Web's
     // clearDeviceRecordForIdentityChange (which runs BEFORE the had-prior-identity
     // gate): drop companion device sessions + force a fresh usync of the peer's
@@ -232,7 +264,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     // (WAWebHandleIdentityChange: `if (!isStringNullOrEmpty(t))`). Read the stored
     // identity non-destructively BEFORE deleting it. With no prior identity (e.g. a
     // group-only peer we never had a session with), skip the session delete/rebuild,
-    // status sender-key rotation, tcToken reissue and the change notification - that
+    // status sender-key rotation, tcToken reissue and the change notification — that
     // path would otherwise eagerly fetch prekeys + X3DH to build a session we may
     // never use.
     //
@@ -244,20 +276,28 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     //   - the LID carried by the stanza itself (the local cache may be cold/evicted
     //     so resolve falls back to PN, yet the state lives under the stanza LID).
     // Reading only the resolved address would false-negative and skip a real reset.
-    let resolved = client.resolve_encryption_jid(&from_jid).await;
-    let stanza_lid = node.attrs().optional_jid("lid");
     let backend = client.persistence_manager.backend();
 
     let mut reset_addrs = vec![resolved.to_protocol_address()];
-    for candidate in [Some(from_jid.clone()), stanza_lid.clone()]
-        .into_iter()
-        .flatten()
+    for candidate in [
+        Some(from_jid.clone()),
+        stanza_lid.clone(),
+        alias.clone().filter(|_| reciprocal),
+    ]
+    .into_iter()
+    .flatten()
     {
         let cand_addr = candidate.to_protocol_address();
         if !reset_addrs.contains(&cand_addr) {
             reset_addrs.push(cand_addr);
         }
     }
+
+    let status_addrs: Vec<_> = reset_addrs
+        .iter()
+        .filter_map(wacore::types::jid::status_session_address)
+        .collect();
+    reset_addrs.extend(status_addrs);
 
     // Treat a backend read error as had-prior (fail-safe): run the reset rather
     // than silently skip it, matching the old always-reset behavior. Collapsing
@@ -335,6 +375,8 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
             .flush_signal_cache_batch_safe_logged("identity change", None)
             .await;
     }
+
+    drop(retirement);
 
     // Re-issue an active trusted-contact token, matching WA Web
     // handleE2eIdentityChange -> sendTcTokenWhenDeviceIdentityChange. Spawned so
@@ -472,12 +514,12 @@ pub(crate) async fn handle_local_identity_change(
                     .user(sender)
                     .maybe_lid_user(None)
                     .implicit(true)
-                    .maybe_previous_identity_key(keys.and_then(|(previous, _)| {
-                        previous.public_key().public_key_bytes().try_into().ok()
-                    }))
-                    .maybe_current_identity_key(keys.and_then(|(_, current)| {
-                        current.public_key().public_key_bytes().try_into().ok()
-                    }))
+                    .maybe_previous_identity_key(
+                        keys.map(|(previous, _)| *previous.public_key().public_key_bytes()),
+                    )
+                    .maybe_current_identity_key(
+                        keys.map(|(_, current)| *current.public_key().public_key_bytes()),
+                    )
                     .build(),
             )
         });
@@ -528,12 +570,12 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
     feature = "tracing",
     tracing::instrument(name = "wa.notif.devices", level = "debug", skip_all)
 )]
-pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
+pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &NodeRef<'_>) -> bool {
     let notification = match DeviceNotification::try_parse(node) {
         Ok(n) => n,
         Err(e) => {
             warn!("Failed to parse device notification: {e}");
-            return;
+            return true;
         }
     };
 
@@ -547,7 +589,7 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
     }
 
     // Process the single operation (per WhatsApp Web: one operation per notification).
-    // Granularly patch caches instead of invalidating - matches WA Web's
+    // Granularly patch caches instead of invalidating — matches WA Web's
     // bulkCreateOrReplace pattern and avoids a usync IQ round-trip.
     let op = &notification.operation;
     debug!(
@@ -563,16 +605,22 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
     match op.operation_type {
         wacore::stanza::devices::DeviceNotificationType::Add => {
             for device in &op.devices {
-                client
+                if !client
                     .patch_device_add(notification.user(), device, op.key_index.as_ref())
-                    .await;
+                    .await
+                {
+                    return false;
+                }
             }
         }
         wacore::stanza::devices::DeviceNotificationType::Remove => {
             for device in &op.devices {
-                client
+                if !client
                     .patch_device_remove(notification.user(), device.device_id())
-                    .await;
+                    .await
+                {
+                    return false;
+                }
             }
         }
         wacore::stanza::devices::DeviceNotificationType::Update => {
@@ -620,6 +668,7 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
                     .build(),
             )
         });
+    true
 }
 
 /// Parsed device info from account_sync notification

@@ -497,7 +497,7 @@ impl DownloadRequestError {
         .into_error(context)
     }
 
-    /// For failures with no HTTP status at all - a socket that never connected,
+    /// For failures with no HTTP status at all — a socket that never connected,
     /// a body that would not decrypt. `http_status()` reports `None` for these,
     /// which is how a caller tells our bug from the CDN's.
     fn other(err: impl Into<anyhow::Error>) -> Self {
@@ -616,7 +616,17 @@ fn validate_download_status(status_code: u16) -> std::result::Result<(), Downloa
     Err(error)
 }
 
+#[cfg(test)]
 fn decrypt_or_validate_buffered_body(
+    body: &mut Vec<u8>,
+    decryption: &MediaDecryption,
+    hashes: &ExpectedMediaHashes,
+) -> std::result::Result<(), DownloadRequestError> {
+    decrypt_or_validate_buffered_body_with_provider(None, body, decryption, hashes)
+}
+
+fn decrypt_or_validate_buffered_body_with_provider(
+    provider: Option<&dyn wacore::libsignal::crypto::SymmetricCryptoProvider>,
     body: &mut Vec<u8>,
     decryption: &MediaDecryption,
     hashes: &ExpectedMediaHashes,
@@ -625,13 +635,24 @@ fn decrypt_or_validate_buffered_body(
         MediaDecryption::Encrypted {
             media_key,
             media_type,
-        } => DownloadUtils::verify_and_decrypt_in_place_with_hashes(
-            body,
-            media_key,
-            *media_type,
-            hashes.encrypted(),
-            hashes.plaintext(),
-        )
+        } => if let Some(provider) = provider {
+            DownloadUtils::verify_and_decrypt_in_place_with_hashes_and_provider(
+                provider,
+                body,
+                media_key,
+                *media_type,
+                hashes.encrypted(),
+                hashes.plaintext(),
+            )
+        } else {
+            DownloadUtils::verify_and_decrypt_in_place_with_hashes(
+                body,
+                media_key,
+                *media_type,
+                hashes.encrypted(),
+                hashes.plaintext(),
+            )
+        }
         .map_err(DownloadRequestError::other),
         MediaDecryption::Plaintext { file_sha256 } => {
             DownloadUtils::validate_plaintext_sha256(body, file_sha256)
@@ -939,6 +960,16 @@ impl MediaDownloader {
         Self::new(http_client, runtime, MediaRoute::default_hosts())
     }
 
+    /// Apply an explicit mobile profile for session-independent CDN downloads.
+    pub fn with_mobile_http_profile(
+        mut self,
+        profile: wacore::download::MobileMediaHttpProfile,
+    ) -> Self {
+        self.http_client =
+            crate::upload::profile_media_http_client(self.http_client, Some(profile));
+        self
+    }
+
     pub fn route(&self) -> &MediaRoute {
         &self.route
     }
@@ -1084,6 +1115,10 @@ impl Client {
         limits: DownloadLimits,
         runtime: &Arc<dyn Runtime>,
     ) -> std::result::Result<Vec<u8>, ClientDownloadError> {
+        let media_http = self
+            .media_http_client()
+            .map_err(ClientDownloadError::Preparation)?;
+        let media_http = &media_http;
         if limits.is_bounded() && !self.http_client.supports_streaming() {
             return Err(DownloadPolicyError::StreamingRequired.into());
         }
@@ -1103,7 +1138,7 @@ impl Client {
             || async { self.invalidate_media_conn().await },
             |request| async move {
                 execute_request_into_memory(
-                    &self.http_client,
+                    media_http,
                     runtime,
                     &request,
                     ExpectedMediaHashes {
@@ -1136,7 +1171,7 @@ impl Client {
         async {
             let url = wacore::sticker_pack::sticker_pack_data_url(pack_id, locale);
             let response = self
-                .http_client
+                .media_http_client()?
                 .execute(crate::http::HttpRequest::get(&url))
                 .await
                 .map_err(|e| e.context("sticker pack request failed"))?;
@@ -1291,6 +1326,19 @@ impl Client {
         T: MaybeSend + 'static,
         Finish: Fn(W) -> T + MaybeSend + Copy + 'static,
     {
+        let media_http = match self.media_http_client() {
+            Ok(http) => http,
+            Err(error) => {
+                return Err(discard_failed_write(
+                    &self.runtime,
+                    writer,
+                    DownloadRequestError::Prepare(error),
+                )
+                .await
+                .into());
+            }
+        };
+        let media_http = &media_http;
         let _cancel = CancelDownloadOnDrop(budget.clone());
         let budget = &budget;
 
@@ -1302,7 +1350,7 @@ impl Client {
             || async { self.invalidate_media_conn().await },
             |request, writer| async move {
                 streaming_download_and_decrypt_mapped(
-                    &self.http_client,
+                    media_http,
                     &self.runtime,
                     &request,
                     ExpectedMediaHashes {
@@ -1378,8 +1426,8 @@ fn finish_verified_write<W: DownloadWriter>(
 
 /// Empty a writer whose download is not coming back.
 ///
-/// Runs on the blocking pool because it can reach a filesystem - or a
-/// third-party [`DownloadWriter`] - and this is the async retry future, which
+/// Runs on the blocking pool because it can reach a filesystem — or a
+/// third-party [`DownloadWriter`] — and this is the async retry future, which
 /// shares its runtime with the read loop.
 ///
 /// Retain both failures if cleanup itself is rejected by the sink. The original
@@ -1590,6 +1638,7 @@ where
 
     // Keep authentication/decryption and writer I/O in one blocking task so
     // non-streaming writer downloads pay for a single executor round-trip.
+    let crypto_provider = runtime.crypto_provider();
     Ok(wacore::runtime::blocking(&**runtime, move || {
         let mut writer = writer;
         let result = (|| {
@@ -1600,7 +1649,12 @@ where
             budget
                 .check_cancelled()
                 .map_err(DownloadRequestError::ResourcePolicy)?;
-            decrypt_or_validate_buffered_body(&mut body, &decryption, &hashes)?;
+            decrypt_or_validate_buffered_body_with_provider(
+                crypto_provider.as_deref(),
+                &mut body,
+                &decryption,
+                &hashes,
+            )?;
             clear_writer(&mut writer).map_err(DownloadRequestError::writer_io)?;
             // Cancellation-only budgets allow buffered adapters. The retained
             // MemoryWriter allocation still enforces its shared app-state quota;
@@ -1662,13 +1716,19 @@ async fn buffered_download_to_vec(
 ) -> std::result::Result<Vec<u8>, DownloadRequestError> {
     let mut body = buffered_download_body(http_client, request).await?;
     let decryption = request.decryption.clone();
+    let crypto_provider = runtime.crypto_provider();
     wacore::runtime::blocking(&**runtime, move || {
         if let Some(budget) = &hashes.budget {
             budget
                 .check_cancelled()
                 .map_err(DownloadRequestError::ResourcePolicy)?;
         }
-        decrypt_or_validate_buffered_body(&mut body, &decryption, &hashes)?;
+        decrypt_or_validate_buffered_body_with_provider(
+            crypto_provider.as_deref(),
+            &mut body,
+            &decryption,
+            &hashes,
+        )?;
         if let Some(budget) = &hashes.budget {
             budget
                 .check_cancelled()
@@ -2161,7 +2221,7 @@ mod tests {
     }
 
     // Regression (#1185): `validate_download_status` was unit-tested while being
-    // unreachable - the HTTP client turned every non-2xx into a transport error,
+    // unreachable — the HTTP client turned every non-2xx into a transport error,
     // so a stale-auth 403 classified as `Other` and the whole host list was
     // retried with the same dead token instead of refreshing the media conn.
     // These two drive the real HTTP client against a real socket, so nothing
@@ -2287,7 +2347,7 @@ mod tests {
     }
 
     /// Regression (#1193): the retry loop classified the CDN status correctly
-    /// and then dropped the classification on the way out - `into_anyhow`
+    /// and then dropped the classification on the way out — `into_anyhow`
     /// unwrapped every variant to the same bare message, so a consumer of the
     /// public path could only recover the status by parsing `Display`.
     ///
@@ -2580,7 +2640,7 @@ mod tests {
     }
 
     // A generic (non-auth, non-404) error on one host must fall through to the
-    // next host within the SAME attempt - no media-conn refresh - and succeed.
+    // next host within the SAME attempt — no media-conn refresh — and succeed.
     #[tokio::test]
     async fn download_fails_over_to_next_host_without_refresh() {
         let body = b"failover me".to_vec();
@@ -2963,6 +3023,60 @@ mod tests {
         )
         .unwrap();
         (params, enc.data_to_upload)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn buffered_media_uses_its_runtime_provider_and_authenticates_before_decrypt() {
+        use crate::test_utils::crypto::CountingCrypto;
+        use std::sync::atomic::Ordering;
+        use wacore::runtime::CryptoRuntime;
+        let provider = Arc::new(CountingCrypto::default());
+        let other = Arc::new(CountingCrypto::default());
+        let runtime: Arc<dyn Runtime> = Arc::new(CryptoRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            provider.clone(),
+        ));
+        let _other_runtime = CryptoRuntime::new(Arc::new(crate::TokioRuntime), other.clone());
+        let original = vec![9; 32 * 1024 + 13];
+        let (params, mut encrypted) = encrypted_params(&original);
+        let downloader = |body| {
+            MediaDownloader::new(
+                RoutedHttpClient::new(Vec::new(), (200, body)),
+                runtime.clone(),
+                MediaRoute::new(vec![MediaHost::new("synthetic.example")]),
+            )
+        };
+        let plain = downloader(encrypted.clone())
+            .download(&params, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(plain, original);
+        assert_eq!(provider.decrypts.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.macs.load(Ordering::Relaxed), 1);
+        assert_eq!(other.decrypts.load(Ordering::Relaxed), 0);
+        provider.fail_mac.store(true, Ordering::Relaxed);
+        assert!(
+            downloader(encrypted.clone())
+                .download(&params, Default::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(provider.decrypts.load(Ordering::Relaxed), 1);
+        provider.fail_mac.store(false, Ordering::Relaxed);
+        *encrypted.last_mut().unwrap() ^= 1;
+        assert!(
+            downloader(encrypted)
+                .download(&params, Default::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            provider.decrypts.load(Ordering::Relaxed),
+            1,
+            "invalid MAC must not invoke CBC"
+        );
+        assert_eq!(provider.macs.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -4042,7 +4156,7 @@ mod tests {
     }
 
     /// A body encrypted under `media_key` that decrypts to `plaintext` and only
-    /// then fails its MAC - the shape a CDN error page takes on the wire once the
+    /// then fails its MAC — the shape a CDN error page takes on the wire once the
     /// reference's key is applied to it.
     fn forged_body(plaintext: &[u8], media_key: &[u8; 32]) -> Vec<u8> {
         let mut body =
@@ -4132,7 +4246,7 @@ mod tests {
     /// A file opened for appending writes at the end no matter where it was
     /// seeked, so rewinding alone would leave the media behind whatever the file
     /// already held. Emptying the sink is what puts an append-mode write at the
-    /// start, and a real `File` is the only way to prove it - `Cursor` honours
+    /// start, and a real `File` is the only way to prove it — `Cursor` honours
     /// seeks and cannot express the mode.
     #[tokio::test]
     async fn an_append_mode_file_still_ends_up_holding_only_the_media() {
@@ -4661,6 +4775,40 @@ mod tests {
                 "untouched"
             );
         }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn missing_mobile_media_profile_clears_the_supplied_writer() {
+        let client = crate::test_utils::primary_startup_client().await;
+        let params = encrypted_params(b"unrequested").0;
+        let sink = SharedWriter::new();
+        sink.with(|writer| writer.write_all(b"old contents").unwrap());
+        let error = client
+            .download_to_writer(&params, sink.clone(), Default::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientDownloadError::Preparation(_)));
+        assert!(sink.contents().is_empty());
+
+        sink.with(|writer| writer.write_all(b"retained contents").unwrap());
+        let error = client
+            .download_to_writer(
+                &params,
+                CleanupRefusingWriter {
+                    sink: sink.clone(),
+                    cleared: true,
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap_err();
+        let ClientDownloadError::WriterCleanup { failure, cleanup } = error else {
+            panic!("profile preparation must preserve cleanup failure: {error:?}");
+        };
+        assert!(matches!(*failure, ClientDownloadError::Preparation(_)));
+        assert_eq!(cleanup.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(sink.contents(), b"retained contents");
     }
 
     #[tokio::test]

@@ -59,6 +59,15 @@ if let Some(release) = updater.check()? {
 `env!("CARGO_PKG_VERSION")` must be expanded in the app. Inside this crate it
 would report fastframe's version, so the app passes its own.
 
+### Which release a person may have
+
+`check` answers "the newest release, when it is newer". An app whose licence
+decides which release someone may have uses `Updater::releases`: every
+published release on this build's channel, newest first, older ones too, each
+with `published_at` when the listing says it. `Updater::download_link` gives
+that release's download for this copy, for a person to open by hand, and
+`Prepared::published_at` says when a kept download's release came out.
+
 ### What the app keeps
 
 - When to check (`CHECK_INTERVAL` is one day), on which thread, and the
@@ -95,16 +104,30 @@ would report fastframe's version, so the app passes its own.
    (below).
 3. `download` reads the release by tag and requires the one asset named for
    this platform and installation, plus `checksums.txt` and, with a publisher
-   key, `checksums.txt.sig`. The signature is checked before anything is
-   parsed or written. The package is streamed into a new staging folder and
-   hashed; a portable executable is unpacked with `tar` and must answer
+   key, `checksums.txt.sig`. The checksum file and signature are fetched
+   concurrently. The signature is checked before anything is parsed or
+   written. Package writes are batched in a bounded 256 KiB buffer, flushed
+   and synced before validation. Unchanged packages retain the digest verified
+   during the stream; extracted portable executables are hashed separately.
+   Handoff and installation still rehash the staged payload to reject changes.
+   The package is streamed into a new staging
+   folder and hashed; a portable executable is unpacked with `tar` and must answer
    `--version` correctly; a macOS disk image is mounted and its bundle must
    have the same identifier, the release's version, the running app's
    signing team and Gatekeeper's approval.
+   Disk images mount read-only without repeating their internal image checksum:
+   the updater has already verified the signed SHA-256 before mounting, and
+   the helper rechecks the staged SHA-256 before mounting during installation.
 4. `handoff` copies the running app into the staging folder (the whole
    bundle on macOS, and on Windows the DLLs beside the executable too),
    writes `handoff.json` and starts the helper with `--apply-update`, working
    in the staging folder. It returns once the helper writes `ready`.
+   macOS bundle copies remove only FinderInfo and ResourceFork attributes,
+   which strict code-signature verification rejects. Quarantine, provenance,
+   other attributes, file bytes and signatures are preserved; no re-signing
+   takes place.
+   See [Apple QA1940](https://developer.apple.com/library/archive/qa/qa1940/_index.html)
+   for the signature failure these attributes cause.
 5. The helper waits for the app to exit, keeps a backup called `previous`,
    replaces the executable (portable), runs the installer silently
    (Windows installer, below) or swaps the bundle (macOS), and relaunches the app

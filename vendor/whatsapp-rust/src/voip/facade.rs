@@ -1423,8 +1423,8 @@ pub(super) fn drop_hosted_devices(mut devices: Vec<Jid>) -> Vec<Jid> {
 }
 
 /// Keep only the devices whose encrypt stays a plain `msg` (not pkmsg), given `would_pkmsg` flags
-/// parallel to `devices`. Used when we hold no ADV account and so can't attach the `<device-identity>`
-/// a pkmsg `<enc>` requires. Errors `MissingDeviceIdentity` when every device would be pkmsg (nothing
+/// parallel to `devices`. Used for a companion with no ADV account, whose pkmsg
+/// `<enc>` requires an attached `<device-identity>`. Explicit primary policies may omit it. Errors `MissingDeviceIdentity` when every device would be pkmsg (nothing
 /// left to offer), rather than letting an unvalidatable pkmsg out or failing the whole call silently.
 pub(super) fn keep_non_pkmsg_devices(
     devices: Vec<Jid>,
@@ -1490,7 +1490,7 @@ fn group_offer_epoch_update<'a>(
         return None;
     }
     // A transaction-zero roster is the ack's partial one: no roster transaction has been
-    // ordered, so there is no valid key transaction to fan out under - `build_group_enc_rekey`
+    // ordered, so there is no valid key transaction to fan out under — `build_group_enc_rekey`
     // refuses zero and an accepted ack would abort its own call setup. The request is parked
     // on the call at admission instead and taken from there by the first fresh ordered roster
     // on the update path (`take_group_rekey_request_if_current`), whether or not that update
@@ -1500,7 +1500,7 @@ fn group_offer_epoch_update<'a>(
     }
     // The retained-equal/newer suppression answers the ordering question against the
     // transaction that carries the request: the ack's own when it states one, and the overtaking
-    // roster's when the ack's transaction is zero - an ordered roster that arrived first makes
+    // roster's when the ack's transaction is zero — an ordered roster that arrived first makes
     // the ack stale, so nothing parks its request and this comparison is all that answers it;
     // comparing against zero would suppress every fan-out while a retained older epoch sits
     // beside the newer roster.
@@ -1589,6 +1589,9 @@ async fn send_answer_node(
     node: wacore_binary::Node,
 ) -> Result<(), CallError> {
     registration.ensure_current()?;
+    let accepted = node
+        .get_optional_child(wacore::types::call::CallActionTag::Accept.as_str())
+        .is_some();
     // A failed transport write is delivery-ambiguous. Arm before the await so both an error and
     // cancellation explicitly end this generation; a peer-ended generation fails the guarded claim.
     teardown.arm();
@@ -1597,6 +1600,18 @@ async fn send_answer_node(
         return Err(error);
     }
     registration.ensure_current()?;
+    if accepted
+        && !registration
+            .registry
+            .is_group_call_if_current(&registration.call_id, registration.generation)
+    {
+        // Signaling acceptance precedes media readiness, which advances the call to Active.
+        let _ = registration.registry.transition_if_current(
+            &registration.call_id,
+            registration.generation,
+            CallPhase::Connecting,
+        );
+    }
     Ok(())
 }
 
@@ -1677,6 +1692,10 @@ async fn fanout_group_epoch_for_generation(
     // preparation failure would make an identical redelivery stale, so own teardown from the first
     // fallible step instead of leaving the generation alive without its requested epoch.
     let teardown = GroupRekeyTeardown::new(client, update, generation, true);
+    let sender_role = client.sending_identity_role();
+    sender_role
+        .validate()
+        .map_err(|_| CallError::MissingDeviceIdentity)?;
     let own_lid = client.lid().ok_or(CallError::Media("no own LID"))?;
     let own_pn = client.pn();
     let mut seen = std::collections::HashSet::new();
@@ -1730,7 +1749,9 @@ async fn fanout_group_epoch_for_generation(
     let encrypted = {
         let lock_jids = client.build_session_lock_keys(&recipients).await;
         let session_guards = client.session_guards_for(&lock_jids).await;
-        if device.account.is_none() {
+        if device.account.is_none()
+            && wacore::send::needs_device_identity_for_role(true, None, sender_role).is_err()
+        {
             for recipient in &recipients {
                 if client
                     .would_emit_pkmsg(recipient)
@@ -1742,9 +1763,9 @@ async fn fanout_group_epoch_for_generation(
             }
         }
         let plan = wacore::send::SessionPlan::assume_ready(recipients.len());
-        let mut adapter = client.signal_adapter();
+        let mut adapter = client.signal_adapter().with_session_fence(session_guards);
         let mut stores = adapter.as_signal_stores();
-        let encrypted = wacore::send::encrypt_for_devices_with_sessions_raw(
+        wacore::send::encrypt_for_devices_with_sessions_raw(
             &*client.runtime,
             &mut stores,
             &recipients,
@@ -1752,9 +1773,7 @@ async fn fanout_group_epoch_for_generation(
             plan,
         )
         .await
-        .map_err(|error| CallError::Setup(error.to_string()));
-        drop(session_guards);
-        encrypted
+        .map_err(|error| CallError::Setup(error.to_string()))
     };
     let encrypted = encrypted?;
     // This path asserts sessions upstream instead of establishing them, so
@@ -1764,9 +1783,10 @@ async fn fanout_group_epoch_for_generation(
         .stats
         .record_unkeyable_devices(UnkeyableDevice::Encrypt, encrypted.unkeyed_at_encrypt);
     ensure_group_rekey_generation(client, &update.call_id, generation)?;
-    let device_identity = wacore::send::needs_device_identity(
+    let device_identity = wacore::send::needs_device_identity_for_role(
         encrypted.includes_prekey_message,
         device.account.as_deref(),
+        sender_role,
     )
     .map_err(|_| CallError::MissingDeviceIdentity)?;
     let encrypted =
@@ -1784,6 +1804,7 @@ async fn fanout_group_epoch_for_generation(
         &recipients,
         &encrypted,
         device_identity.as_deref(),
+        sender_role,
     )
     .await?;
     Ok(GroupEpochFanout {
@@ -1803,6 +1824,7 @@ async fn publish_group_epoch_ciphertexts(
     recipients: &[Jid],
     encrypted: &wacore::send::EncryptForDevicesRaw,
     device_identity: Option<&[u8]>,
+    sender_role: wacore::send::SenderIdentityRole,
 ) -> Result<(), CallError> {
     let complete = encrypted.devices.len() == recipients.len()
         && recipients.iter().all(|recipient| {
@@ -1821,7 +1843,7 @@ async fn publish_group_epoch_ciphertexts(
             continue;
         };
         nodes.push(
-            wacore::stanza::group_call::build_group_enc_rekey(
+            wacore::stanza::group_call::build_group_enc_rekey_for_role(
                 &wacore::stanza::group_call::GroupEncRekeyParams {
                     call_id: &update.call_id,
                     id: &client.generate_request_id(),
@@ -1835,6 +1857,7 @@ async fn publish_group_epoch_ciphertexts(
                     },
                     device_identity,
                 },
+                sender_role,
             )
             .map_err(|error| CallError::Response(error.to_string()))?,
         );
@@ -3516,7 +3539,7 @@ enum VideoUpgradeRole {
 }
 
 /// Per-call video plumbing shared between the [`CallHandle`], the registry (signaling handler),
-/// and the drive loop. Created for EVERY call at registration time - idle channels cost nothing,
+/// and the drive loop. Created for EVERY call at registration time — idle channels cost nothing,
 /// and a mid-call upgrade must not have to rebuild the media task.
 pub(crate) struct VideoShared {
     /// Mid-call video-plane control into the drive loop (Enable/Disable/SetOrientation).
@@ -3560,7 +3583,7 @@ impl VideoShared {
     }
 
     /// The drive-loop halves. After the one real take (the backend's open), fresh closed
-    /// channels are returned defensively - their arms disable themselves in the driver.
+    /// channels are returned defensively — their arms disable themselves in the driver.
     fn take_receivers(&self) -> VideoReceivers {
         self.receivers
             .lock()
@@ -4435,8 +4458,8 @@ impl CallHandle {
     /// running the change is announced at once, as a `<video state=1>` that
     /// re-states the current state: that is the shape the peer's own rotations
     /// arrive in, and a no-op there beyond the new orientation. A call still
-    /// ringing has nobody to tell - the peer has no call entry to apply it
-    /// against - so the value waits and is announced when they answer.
+    /// ringing has nobody to tell — the peer has no call entry to apply it
+    /// against — so the value waits and is announced when they answer.
     ///
     /// `Err` when the call is over, when the value is out of range, or when the
     /// stanza could not be sent. A value rejected for range is not stored.
@@ -4450,8 +4473,8 @@ impl CallHandle {
         }
 
         // Store and announce under the same lock the state transitions take. Two
-        // handles rotating at once would otherwise interleave - one storing `1`
-        // and pausing while the other stores and sends `2` - and the first would
+        // handles rotating at once would otherwise interleave — one storing `1`
+        // and pausing while the other stores and sends `2` — and the first would
         // then send its stale `1`, leaving the peer at a rotation the registry
         // does not record. The lock also keeps a rotation from putting a
         // `state=1` on the wire after `stop_video`'s `state=6`.
@@ -4474,7 +4497,7 @@ impl CallHandle {
         // nobody to announce it to until the call is answered: a video-from-start
         // offer sets `self_state` to Enabled while the peer is still ringing, and
         // it has no call entry to apply a `<video>` against, so one sent now is
-        // dropped. The value is kept either way - `announce_orientation_on_accept`
+        // dropped. The value is kept either way — `announce_orientation_on_accept`
         // sends it when the peer answers, and the stanza that enables video
         // carries it for every other path.
         let announceable = self
@@ -4553,8 +4576,9 @@ impl CallHandle {
     /// removing it.
     ///
     /// Fire-and-forget: the engine decides whether a request goes out, and the
-    /// outcome is not reported back. **Does nothing in a group call** -- see
-    /// [`wacore::voip::CallEngine::request_peer_keyframe`] for why.
+    /// outcome is not reported back. In a group call each participant whose
+    /// video authenticated in the current session is asked. See
+    /// [`wacore::voip::CallEngine::request_peer_keyframe`].
     pub fn request_peer_keyframe(&self, urgency: KeyframeUrgency) {
         self.video
             .send_control(VideoControl::RequestPeerKeyframe(urgency));
@@ -4849,7 +4873,7 @@ impl CallHandle {
         role: VideoUpgradeRole,
     ) -> Result<(), CallError> {
         // A stale handle (superseded by a same-call-id glare/retry) must not attach endpoints or
-        // send `<video>` for a call it no longer owns - that would mutate the replacement's state.
+        // send `<video>` for a call it no longer owns — that would mutate the replacement's state.
         self.ensure_current()?;
         if source.rtp_timestamp_stride() == 0 {
             return Err(CallError::Media(
@@ -6169,7 +6193,7 @@ mod tests {
     }
 
     /// An accepted ack may arrive with neither update-plane integer and still request a rekey.
-    /// Its roster holds transaction zero - no roster transaction has been ordered - and a key
+    /// Its roster holds transaction zero — no roster transaction has been ordered — and a key
     /// fan-out is built for one transaction id, so the request waits instead of aborting the
     /// offer on a stanza `build_group_enc_rekey` would refuse to build.
     #[test]
@@ -6210,7 +6234,7 @@ mod tests {
 
         // When an ordered roster arrives before the ack, the ack reports stale and parks
         // nothing: the suppression must then be judged against the roster that carries the
-        // request - against zero, every retained epoch would suppress a roster that has none.
+        // request — against zero, every retained epoch would suppress a roster that has none.
         let mut newer = partial(2);
         newer.rekey_requested = false;
         assert_eq!(
@@ -7213,6 +7237,10 @@ mod tests {
                     .is_err(),
                 "accept must not be emitted while the preaccept transport write is blocked"
             );
+            assert_eq!(
+                client.call_registry().phase(incoming.action.call_id()),
+                Some(CallPhase::Ringing),
+            );
 
             release_tx.send(()).await.expect("release first send");
             let accept = tokio::time::timeout(Duration::from_secs(2), accept_waiter)
@@ -7229,6 +7257,10 @@ mod tests {
 
         let (result, ()) = tokio::join!(send, observe);
         result.expect("answer signaling");
+        assert_eq!(
+            client.call_registry().phase(incoming.action.call_id()),
+            Some(CallPhase::Connecting),
+        );
         teardown.disarm();
     }
 
@@ -7498,7 +7530,7 @@ mod tests {
     ///
     /// Builds the neutral spec for the shared incoming CID-FACADE call over `sample_relay()`,
     /// installs `factory` as the client's relay provider, and
-    /// drives `open_registered_media` - the `reserve() + backend.open()` production uses. Migrated
+    /// drives `open_registered_media` — the `reserve() + backend.open()` production uses. Migrated
     /// tests keep their asserts; the media startup under them is the one that ships.
     #[cfg(feature = "voip-engine-wacore")]
     async fn spawn_call_via_backend(
@@ -7535,7 +7567,7 @@ mod tests {
     ///
     /// Mirrors `spawn_answered_call` exactly: on success both guards disarm, on failure the armed
     /// teardown terminates the peer. A timeout that drops this future still triggers
-    /// `AnswerTeardown::drop`, which sends the terminate - the same cancel semantics as the old
+    /// `AnswerTeardown::drop`, which sends the terminate — the same cancel semantics as the old
     /// harness, with media startup going through `open_registered_media`.
     #[cfg(feature = "voip-engine-wacore")]
     async fn spawn_answered_via_backend(
@@ -8026,7 +8058,7 @@ mod tests {
     ///
     /// `RELAY_PROVIDER_TIMEOUT` is the floor and not the answer here. `accept()` and the group
     /// starts are *awaited* by their callers, so a wait that watched only the ceiling would be
-    /// the caller's wait too - up to fifteen seconds holding the engine, the audio endpoints and
+    /// the caller's wait too — up to fifteen seconds holding the engine, the audio endpoints and
     /// the call key for a call the peer has already hung up. The production open races the
     /// provider await against the registration's `ended` flag, so the terminate ends it.
     ///
@@ -8994,7 +9026,9 @@ mod tests {
         // Media-plane keepalive: no public call-control method claims to send it today, and what
         // the official client emits for it is not established here. See the audit notes.
         // (`transport` and `relay_latency` are sent by the caller since #1098.)
-        const UNWIRED: &[&str] = &["heartbeat"];
+        // Typed peer-report serialization is a public API. Runtime sending remains unwired
+        // until outbound reporting/election policy is established; never echo peer endpoints.
+        const UNWIRED: &[&str] = &["heartbeat", "relay_latency_report"];
         const CALLERS: &[&str] = &[
             "src/voip/facade.rs",
             "src/client/voip.rs",
@@ -9889,6 +9923,173 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mobile-core")]
+    async fn mobile_call_client(policy: wacore::send::PrimaryDeviceIdentityPolicy) -> Arc<Client> {
+        let client = crate::test_utils::primary_startup_client_with_identity_policy(policy).await;
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                Jid::new("111111111111111", Server::Lid),
+            )))
+            .await;
+        client.persistence_manager().flush().await.unwrap();
+        let transport = crate::transport::mock::CapturingMockTransportFactory::new().transport();
+        install_noise_transport(&client, transport).await;
+        client.set_connected_for_test(true);
+        client.enter_live_mode_for_tests();
+        assert!(
+            client
+                .persistence_manager()
+                .get_device_snapshot()
+                .account
+                .is_none()
+        );
+        assert_eq!(
+            client.sending_identity_role(),
+            wacore::send::SenderIdentityRole::MobilePrimary(policy)
+        );
+        client
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn direct_key_preparation_accepts_primary_profiles_without_adv_and_refuses_companion() {
+        use wacore::send::PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit};
+        for policy in [Omit, AttachWhenAvailable] {
+            let client = mobile_call_client(policy).await;
+            let recipient = peer_lid();
+            seed_peer_session(&client, &recipient).await;
+            client
+                .update_device_list(wacore::store::traits::DeviceListRecord {
+                    user: recipient.user.as_str().into(),
+                    devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                })
+                .await
+                .unwrap();
+            let keys =
+                DirectCallHost::prepare_keys(client.as_ref(), &recipient.to_non_ad(), &[9; 32])
+                    .await
+                    .expect("validated primary permits a fresh pre-key call");
+            assert_eq!(keys.ring_devices, vec![recipient.clone()]);
+            assert_eq!(keys.device_keys.len(), 1);
+            assert_eq!(keys.device_keys[0].device_jid, recipient);
+            assert_eq!(keys.device_keys[0].enc_type, "pkmsg");
+            assert!(!keys.device_keys[0].ciphertext.is_empty());
+            assert!(keys.device_identity.is_none());
+        }
+        let client = make_no_account_client().await;
+        let recipient = peer_lid();
+        seed_peer_session(&client, &recipient).await;
+        client
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: recipient.user.as_str().into(),
+                devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            DirectCallHost::prepare_keys(client.as_ref(), &recipient.to_non_ad(), &[9; 32]).await,
+            Err(CallError::MissingDeviceIdentity)
+        ));
+        assert!(
+            client.would_emit_pkmsg(&recipient).await.unwrap(),
+            "companion preflight must preserve the fresh session"
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_group_epoch_without_adv_publishes_pkmsg_and_preserves_generation() {
+        use wacore::send::PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit};
+        for policy in [Omit, AttachWhenAvailable] {
+            let client = mobile_call_client(policy).await;
+            let recipient = peer_lid();
+            seed_peer_session(&client, &recipient).await;
+            let update = rekey_update(&client, std::slice::from_ref(&recipient));
+            let generation = register_group_update(&client, &update);
+            let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+            fanout_group_epoch_for_generation(&client, &update, Some(generation))
+                .await
+                .expect("primary rekey must permit missing ADV")
+                .commit(|epoch| {
+                    assert_eq!(epoch.len(), 32);
+                    Ok(())
+                })
+                .unwrap();
+            let node = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            let node = node.as_node_ref();
+            let rekey = node.get_optional_child("enc_rekey").unwrap();
+            let enc = rekey.get_optional_child("enc").unwrap();
+            assert_eq!(
+                enc.attrs().optional_string("type").as_deref(),
+                Some("pkmsg")
+            );
+            assert!(!enc.content_bytes().unwrap().is_empty());
+            assert!(rekey.get_optional_child("device-identity").is_none());
+            assert_eq!(
+                client.call_registry().generation_of(&update.call_id),
+                Some(generation)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_group_sender_role_terminates_the_committed_generation() {
+        let (client, _) = make_sending_client().await;
+        for command in [
+            crate::store::commands::DeviceCommand::SetId(Some(Jid::pn("15550000001"))),
+            crate::store::commands::DeviceCommand::SetLid(Some(Jid::new(
+                "111111111111111",
+                Server::Lid,
+            ))),
+        ] {
+            client
+                .persistence_manager()
+                .try_process_command(command)
+                .await
+                .expect("primary device-zero addresses");
+        }
+        let snapshot = client.persistence_manager().get_device_snapshot();
+        let binding = wacore::store::MobileSessionBinding::new(
+            [1; 32],
+            snapshot.mobile_identity_hash(),
+            wacore::store::StoredMobilePlatform::Android,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        client
+            .persistence_manager()
+            .try_process_command(
+                crate::store::commands::DeviceCommand::SetMobileSessionBinding(binding),
+            )
+            .await
+            .expect("valid persisted primary marker without a configured session");
+        assert_eq!(
+            client.sending_identity_role(),
+            wacore::send::SenderIdentityRole::Unknown
+        );
+        let update = rekey_update(&client, &[]);
+        register_group_update(&client, &update);
+        assert!(matches!(
+            fanout_group_epoch(&client, &update).await,
+            Err(CallError::MissingDeviceIdentity)
+        ));
+        assert!(
+            client.call_registry().snapshot(&update.call_id).is_none(),
+            "a failed role preflight must retire the already-committed rekey generation"
+        );
+    }
+
     #[tokio::test]
     async fn missing_group_identity_is_rejected_before_advancing_fresh_sessions() {
         let (client, _sent) = make_sending_client().await;
@@ -9953,6 +10154,7 @@ mod tests {
                 &recipients,
                 &encrypted,
                 None,
+                wacore::send::SenderIdentityRole::Companion,
             )
             .await,
             Err(CallError::Media(
@@ -12426,7 +12628,7 @@ mod tests {
     }
 
     /// A rotation while video is running is announced on its own, as a `state=1`
-    /// that re-states the direction - which is how the peer's own rotations
+    /// that re-states the direction — which is how the peer's own rotations
     /// arrive, and a no-op there beyond the new orientation.
     #[tokio::test]
     async fn rotating_mid_call_announces_the_new_orientation() {
@@ -12514,7 +12716,7 @@ mod tests {
     }
 
     /// A camera does not un-rotate because a negotiation restarted. Six paths
-    /// rebuild `VideoNegotiation` - a group downgrade among them - and a rotation
+    /// rebuild `VideoNegotiation` — a group downgrade among them — and a rotation
     /// stored before one of them has to still be there for the `<video>` that
     /// starts video again.
     #[tokio::test]
@@ -12554,7 +12756,7 @@ mod tests {
 
     /// A video-from-start offer leaves `self_state` Enabled while the peer is
     /// still ringing, so the direction check alone would send a `<video>` the
-    /// peer has no call entry to apply - dropped, and never resent, because such
+    /// peer has no call entry to apply — dropped, and never resent, because such
     /// a caller sends no further video stanza of its own. The value waits for
     /// the answer instead.
     #[tokio::test]
@@ -13644,7 +13846,7 @@ mod tests {
         assert_eq!(got, vec![1, 2, 3]);
 
         // Ending the call stops the feed even though the source channel stays open: a later AU
-        // must NOT be forwarded. (The channel itself stays open - VideoShared retains a sender -
+        // must NOT be forwarded. (The channel itself stays open — VideoShared retains a sender —
         // so absence of traffic, not closure, is the observable.)
         ended.notify();
         tokio::task::yield_now().await;
@@ -13886,7 +14088,7 @@ mod tests {
 mod invited_group_tests;
 
 /// The control-plane vertical slice: a real `Client` with an injected `FakeMediaBackend`, compiled
-/// **without** the resident engine. This is the architectural gate for the seam - if any production
+/// **without** the resident engine. This is the architectural gate for the seam — if any production
 /// path it exercises reached for `CallEngine` or the engine feature, this module would not build.
 #[cfg(all(test, feature = "voip-control", not(feature = "voip-engine-wacore")))]
 mod control_only_tests {
@@ -13906,7 +14108,7 @@ mod control_only_tests {
     }
 
     /// A sending client with the fake backend: the offer path needs our LID, an ADV account for
-    /// pkmsg devices, a NoiseSocket over an always-ok transport, and a seeded peer session -
+    /// pkmsg devices, a NoiseSocket over an always-ok transport, and a seeded peer session —
     /// the same recipe the engine-gated `make_sending_client` uses, minus the engine.
     async fn sending_client_with_fake_backend() -> (Arc<Client>, Arc<FakeMediaBackend>) {
         use wacore::handshake::NoiseCipher;
@@ -14023,7 +14225,7 @@ mod control_only_tests {
     }
 
     /// Injecting a backend through the builder means the registry reserves a fake session, the
-    /// control plane can drive it, publish events into its stream, read its stats, and close it -
+    /// control plane can drive it, publish events into its stream, read its stats, and close it —
     /// all with the engine feature off.
     #[tokio::test]
     async fn a_fake_backend_drives_the_control_plane_end_to_end() {
@@ -14185,7 +14387,7 @@ mod control_only_tests {
 
     /// A real outgoing call on the fake backend, engine off: `place_call` sends the offer,
     /// `attach_outgoing_relay` opens the fake through the production path, and the dormant
-    /// handle then steers video, reads signaling events and stats, and tears down - proving the
+    /// handle then steers video, reads signaling events and stats, and tears down — proving the
     /// whole control flow reaches the handle without ever naming the engine.
     #[tokio::test]
     async fn a_real_outgoing_call_runs_on_the_fake_backend_end_to_end() {
@@ -14225,7 +14427,7 @@ mod control_only_tests {
             .build();
         let media = backend.session(&key).expect("the fake reserved a session");
 
-        // Commands cross through the registry's production translation - the same
+        // Commands cross through the registry's production translation — the same
         // `send_video_ctl` the signaling handler calls once `voip-runtime` accepts the peer's
         // upgrade (that handler path is covered by the fixture suite, which runs with the
         // runtime on; here there is no runtime, only the seam).

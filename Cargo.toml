@@ -63,7 +63,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # sync events (#1538), boolean AB props (#1539), and favorite chats sync
 # (#1544). Device-store
 # compatibility retains the legacy created_at column.
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 # Queue between the call's audio streams and the engine.
 async-channel = "2.5"
@@ -126,7 +126,7 @@ mp4 = { git = "https://github.com/crmne/mp4-rust", rev = "35560e94f5e871a2b2d88b
 rodio = { git = "https://github.com/crmne/rodio", rev = "742090d57a4c83b23bd990ba0dcf939d09dbeb94", default-features = false, features = ["mp3", "mp4", "wav", "vorbis"] }
 # Device I/O is independent of egui. Keep the UI foundation pinned while
 # migrating audio, preserving the fork's custom call windows and Wayland DnD.
-fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.16.1" }
+fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
 # Lock-free captured audio and the reference for the local echo canceller.
 rtrb = "0.3"
 sonora = "0.2"
@@ -148,44 +148,44 @@ libwebp-sys2 = { version = "0.2", features = ["1_2"] }
 # These UI crates keep one revision; the device-only audio backend above
 # is independent and does not change egui or the fork's window behavior.
 # Bundled gettext catalogs: lookups and system language detection.
-fastframe-i18n = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-i18n = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # The icons! table, a loader that survives reduce_texture_memory, and the Lucide
 # icons shared with Spotifast.
-fastframe-icons = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-icons = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # The platform's interface font (Inter where there is none), and installed
 # fonts for other scripts.
-fastframe-fonts = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Follows the desktop's hinting and glyph coverage, live through the portal.
-fastframe-text = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8", features = ["watch"] }
+fastframe-text = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf", features = ["watch"] }
 # Palette files, the shared presets, and following Omarchy's theme live.
-fastframe-theme = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-theme = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Logs to stderr and a per-run file, and records panics without their payload.
-fastframe-log = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-log = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # The tray item: StatusNotifier on Linux, tray-icon on Windows and macOS.
-fastframe-tray = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Keeps ZapFast running without a window, remembers its geometry, recovers it
 # off screen, and brings it forward on niri.
-fastframe-shell = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Window chrome: centres the macOS traffic lights on ZapFast's own header and
 # lets its headers move the window.
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # One running copy per user: the lock, and the channel a second launch uses.
-fastframe-instance = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # The wheel step, and on Linux touchpad scale, glide and axis lock.
-fastframe-scroll = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-scroll = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # The desktop entry name (Flatpak-aware), the GNOME check, and GNOME's clock
 # format through the desktop portal.
-fastframe-desktop = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-desktop = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Starting at login: XDG autostart or the background portal,
 # SMAppService with the bundled agent, the Windows Run key.
-fastframe-autostart = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # One native notification API for delivery, permissions, clicks and withdrawal.
-fastframe-notifications = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Sleep and wake as the system reports them, so the link reconnects after a
 # wake (Linux and Windows).
-fastframe-power = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-power = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Saves that are never half written: settings and the chosen wallpaper.
-fastframe-file = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8" }
+fastframe-file = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf" }
 # Self-update from GitHub releases with signed checksums, a helper and rollback.
 # intellq fork: a copy that also updates a Linux copy in ~/.local/bin
 # without a marker file (vendor/fastframe-update/VENDORED.md).
@@ -216,16 +216,16 @@ whatsapp-rust = { path = "vendor/whatsapp-rust" }
 # no longer shrinks each time it reopens (#293, emilk/egui#8656).
 # Every egui crate comes from the same revision so they share one emath and
 # epaint. Drop this once egui releases all three.
-ecolor = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-eframe = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-egui = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-egui-wgpu = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-egui-winit = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-egui_extras = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-egui_glow = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-emath = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-epaint = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
-epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "1cc61c8a83625855b08cb8fed912900cf3b01b70" }
+ecolor = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+eframe = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui-wgpu = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui-winit = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui_extras = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui_glow = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+emath = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+epaint = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
 # crmne/winit apps-0.30, shared with the same apps: winit 0.30.13 plus Wayland
 # `Occluded` for the xdg-shell suspended state with commits on the app's behalf
 # while it isn't presenting (rust-windowing/winit#4709, #4710), macOS Quit
@@ -324,4 +324,4 @@ opt-level = 2
 [build-dependencies]
 # Compiles the PO catalogs to Rust, leaving out unfinished entries. Ordinary
 # builds do not need gettext tools.
-fastframe-i18n = { git = "https://github.com/crmne/fastframe", rev = "ebc7cecb7cfb229e3d6849abd17bff953506fdb8", features = ["build"] }
+fastframe-i18n = { git = "https://github.com/crmne/fastframe", rev = "d5ae46d52f055ec8942765f64be4207c8c7c75bf", features = ["build"] }

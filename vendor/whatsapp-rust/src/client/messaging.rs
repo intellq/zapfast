@@ -26,7 +26,7 @@ impl Client {
     /// `wacore_binary::util::pack`. Anything else the server answers by closing
     /// the connection, which is why the format byte is checked here.
     ///
-    /// This bypasses node logging and `sent_node_waiter` resolution - use
+    /// This bypasses node logging and `sent_node_waiter` resolution — use
     /// [`send_node`](Client::send_node) for normal stanza sending. It is still
     /// observed: `Event::SentFrame` is emitted from the noise sender, past every
     /// bypass here.
@@ -189,7 +189,7 @@ impl Client {
 
         // One pass over the tree, into a buffer reserved from the node's own
         // byte lengths. The exact two-pass sizing this replaced bought a
-        // perfectly sized buffer with a second full traversal - and the buffer
+        // perfectly sized buffer with a second full traversal — and the buffer
         // is transient (it goes straight into the frame), while the traversal
         // is paid on every send and grows with the fan-out width.
         wacore_binary::marshal::marshal_shallow(&node).map_err(|e| {

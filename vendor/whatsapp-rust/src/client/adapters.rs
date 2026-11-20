@@ -3,7 +3,138 @@
 use super::*;
 use anyhow::Context as _;
 
+/// Own the receive quiescence before acquiring session/mapping/registry locks.
+/// Pending rows are committed before this scope is exposed, so its flushes
+/// cannot persist a drain ratchet whose message is still only in memory.
+/// Holding every drain permit is what excludes other stanzas mid-decrypt —
+/// one permit proves nothing once the drain pool is wider than one.
+pub(crate) struct SignalMaintenance<'a> {
+    client: &'a Client,
+    _permits: Vec<async_lock::SemaphoreGuardArc>,
+    connection_generation: u64,
+    semaphore_generation: u64,
+}
+
+impl SignalMaintenance<'_> {
+    /// Retain admission's identity when a publisher releases its permit for
+    /// host code, then enters maintenance again.
+    pub(crate) fn generation(&self) -> (u64, u64) {
+        (self.connection_generation, self.semaphore_generation)
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.client.connection_generation.load(Ordering::Acquire) == self.connection_generation
+                && self
+                    .client
+                    .message_semaphore_generation
+                    .load(Ordering::SeqCst)
+                    == self.semaphore_generation,
+            "connection or processing permit changed during Signal maintenance"
+        );
+        Ok(())
+    }
+
+    // Keep the cache-flush polling body shared by recovery and notifications.
+    #[inline(never)]
+    pub(crate) fn flush(&self) -> wacore::runtime::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.ensure_current()?;
+            self.client.flush_signal_cache().await?;
+            self.ensure_current()
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn clear_device_record<'a>(
+        &'a self,
+        user: &'a str,
+        record: &'a wacore::store::traits::DeviceListRecord,
+    ) -> wacore::runtime::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.ensure_current()?;
+            let _change = self
+                .client
+                .signal_cache
+                .identity_continuity
+                .changing([user]);
+            self.client
+                .clear_device_record_unflushed(user, record)
+                .await;
+            self.flush().await
+        })
+    }
+}
+
 impl Client {
+    /// Pairwise identity writes must take the account anchor before the device.
+    pub(crate) async fn lock_companion_account(
+        &self,
+        jid: &Jid,
+    ) -> Option<async_lock::MutexGuardArc<()>> {
+        use wacore::types::jid::JidExt as _;
+        if jid.device == 0 {
+            return None;
+        }
+        let primary = wacore::types::jid::adv_account_jid(jid).to_protocol_address();
+        Some(
+            self.session_lock_for(primary.as_str())
+                .await
+                .lock_arc()
+                .await,
+        )
+    }
+
+    /// Drain buffered rows before taking any Signal or topology locks. Never
+    /// call batch-safe flushing inside the returned scope: it would reacquire
+    /// the same non-reentrant quiescence during offline delivery.
+    #[inline(never)]
+    pub(crate) fn begin_signal_maintenance(
+        self: &Arc<Self>,
+    ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>>> {
+        // Share this state machine across recovery, refresh and notification
+        // callers instead of duplicating the commit/permit polling branches.
+        Box::pin(async move {
+            self.ensure_signal_maintenance_context()?;
+            let connection_generation = self.connection_generation.load(Ordering::Acquire);
+            loop {
+                let (semaphore_generation, _) = self.read_message_semaphore();
+                let permits = self.acquire_message_quiescence().await;
+                anyhow::ensure!(
+                    self.connection_generation.load(Ordering::Acquire) == connection_generation,
+                    "connection changed while entering Signal maintenance"
+                );
+                if self.message_semaphore_generation.load(Ordering::SeqCst) != semaphore_generation
+                {
+                    drop(permits);
+                    continue;
+                }
+                anyhow::ensure!(
+                    self.commit_inbound_batch_quiesced(Some(connection_generation))
+                        .await,
+                    "pending inbound rows could not commit before Signal maintenance"
+                );
+                anyhow::ensure!(
+                    self.connection_generation.load(Ordering::Acquire) == connection_generation,
+                    "connection changed while committing Signal maintenance rows"
+                );
+                // Completing a deferred drain can widen the semaphore. Re-enter
+                // on the new instance before exposing a permit ownership proof.
+                if self.message_semaphore_generation.load(Ordering::SeqCst) != semaphore_generation
+                {
+                    drop(permits);
+                    continue;
+                }
+                return Ok(SignalMaintenance {
+                    client: self.as_ref(),
+                    _permits: permits,
+                    connection_generation,
+                    semaphore_generation,
+                });
+            }
+        })
+    }
+
     /// Build a [`SignalProtocolStoreAdapter`] from the current device state and signal cache.
     pub(crate) fn signal_adapter(
         &self,

@@ -1,6 +1,10 @@
 mod accessors;
 mod adapters;
+pub(crate) use adapters::SignalMaintenance;
 mod app_state;
+#[cfg(feature = "bench-harness")]
+#[doc(hidden)]
+pub mod bench_retry;
 #[cfg(feature = "bench-harness")]
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
@@ -28,6 +32,7 @@ mod lifecycle;
 pub(crate) mod member_index;
 mod messaging;
 mod node_io;
+pub(crate) use node_io::PermitSuspension;
 mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 pub(crate) mod offline_resume;
@@ -214,7 +219,7 @@ impl SentFrameTap {
     pub(crate) fn acquire(&self) {
         let incremented = self
             .forwarding
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .is_ok();
@@ -237,7 +242,7 @@ impl SentFrameTap {
     /// take the send pipeline down with it, and this runs on the noise sender
     /// task, whose death would end every send on the connection. Containment is
     /// per dispatch, not per handler, so a panicking observer costs this frame
-    /// for the observers behind it - the bus offers no per-handler isolation for
+    /// for the observers behind it — the bus offers no per-handler isolation for
     /// any kind, and plugins already wrap their own handlers. A handler that
     /// *blocks* still stalls sends, the contract every handler has on the read
     /// loop.
@@ -450,7 +455,7 @@ type GroupCache = TypedCache<Jid, Arc<GroupRoutingInfo>>;
 /// Memoized SKDM warm state per group: the `(devices, sender-key map)` Weak
 /// pair + map generation it was computed against, the exact sending identity
 /// the filter ran as (it excludes that device, and own-device classification
-/// depends on it - a mid-session identity change must miss), and the memoized
+/// depends on it — a mid-session identity change must miss), and the memoized
 /// `needs_skdm` targets (empty or own-devices-only). See `skdm_warm_memo`.
 pub(crate) type SkdmWarmMemoEntry = (
     std::sync::Weak<wacore::send::ResolvedGroupDevices>,
@@ -472,6 +477,79 @@ use crate::socket::{NoiseSocket, SocketError, error::EncryptSendError};
 use crate::sync_task::MajorSyncTask;
 use wacore::runtime::Runtime;
 
+/// Cap on the auto-detected drain permit count: enough to keep several cores
+/// busy on decrypt+commit without letting a many-core host fan the drain out
+/// unboundedly — each in-flight stanza holds decode buffers and a lane slot.
+pub(crate) const MAX_OFFLINE_DRAIN_PERMITS: usize = 8;
+
+/// Resolve `ClientOptions::offline_drain_permits`: `0` picks one worker per
+/// available core, capped.
+pub(crate) fn resolve_offline_drain_permits(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, MAX_OFFLINE_DRAIN_PERMITS)
+    } else {
+        requested.clamp(1, MAX_OFFLINE_DRAIN_PERMITS)
+    }
+}
+
+/// The message-processing semaphore plus the number of permits a full
+/// quiescence must hold. On the drain pool that is every permit — batch
+/// flushes and mode transitions need all stanzas out of decrypt; on the live
+/// semaphore it is one, because coalesced live flushes have no whole-cache
+/// invariant to guard.
+#[derive(Clone)]
+pub(crate) struct MessagePermitSemaphore(Arc<MessagePermitPool>);
+
+impl std::ops::Deref for MessagePermitSemaphore {
+    type Target = MessagePermitPool;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub(crate) struct MessagePermitPool {
+    pub(crate) semaphore: Arc<async_lock::Semaphore>,
+    pub(crate) quiesce_permits: usize,
+    /// Serialize partial acquisitions within this semaphore generation.
+    pub(crate) quiesce_lock: Mutex<()>,
+}
+
+impl MessagePermitSemaphore {
+    /// Semaphore for the offline drain: `permits` stanzas process concurrently
+    /// and a quiescence acquire takes all of them.
+    pub(crate) fn drain(permits: usize) -> Self {
+        Self(Arc::new(MessagePermitPool {
+            semaphore: Arc::new(async_lock::Semaphore::new(permits.max(1))),
+            quiesce_permits: permits.max(1),
+            quiesce_lock: Mutex::new(()),
+        }))
+    }
+
+    /// Live-mode semaphore: `permits` concurrent stanzas, but a quiescence
+    /// acquire takes just one — there is no whole-cache drain flush to guard.
+    pub(crate) fn live(permits: usize) -> Self {
+        Self(Arc::new(MessagePermitPool {
+            semaphore: Arc::new(async_lock::Semaphore::new(permits.max(1))),
+            quiesce_permits: 1,
+            quiesce_lock: Mutex::new(()),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_acquire(&self) -> Option<async_lock::SemaphoreGuard<'_>> {
+        self.semaphore.try_acquire()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_acquire_arc(&self) -> Option<async_lock::SemaphoreGuardArc> {
+        self.semaphore.try_acquire_arc()
+    }
+}
+
 /// Per-chat lane for sequential message processing. Combines the enqueue lock
 /// and queue sender into a single cached entry (one lookup instead of two).
 /// Keyed by `Jid` to avoid per-message `to_string()` allocation.
@@ -479,7 +557,7 @@ use wacore::runtime::Runtime;
 pub(crate) struct ChatLane {
     pub generation: u64,
     pub enqueue_lock: Arc<Mutex<()>>,
-    pub queue_tx: async_channel::Sender<QueuedChatMessage>,
+    pub queue_tx: async_channel::Sender<Box<QueuedChatMessage>>,
     pub byte_budget: Arc<crate::inbound_queue::ByteBudget>,
     pub global_budget: Arc<crate::inbound_queue::ByteBudget>,
     pub work: Arc<crate::flush_scope::FlushScope>,
@@ -562,17 +640,19 @@ impl ChatLane {
         };
         let original = queued.node;
         self.queue_tx
-            .try_send(QueuedChatMessage {
+            .try_send(Box::new(QueuedChatMessage {
                 node: Arc::new(retained),
                 work: Some(work),
                 ..queued
-            })
+            }))
             .map_err(|error| match error {
-                async_channel::TrySendError::Full(mut queued) => {
+                async_channel::TrySendError::Full(queued) => {
+                    let mut queued = *queued;
                     queued.node = original;
                     async_channel::TrySendError::Full(queued)
                 }
-                async_channel::TrySendError::Closed(mut queued) => {
+                async_channel::TrySendError::Closed(queued) => {
+                    let mut queued = *queued;
                     queued.node = original;
                     async_channel::TrySendError::Closed(queued)
                 }
@@ -606,9 +686,9 @@ pub use wacore::stats::{
 ///
 /// Counts are approximate (caches may have pending evictions); byte figures
 /// are honest estimates (encoded-size proxies for Signal records, payload
-/// sums elsewhere - see [`wacore::stats::HeapSize`]), suitable for
+/// sums elsewhere — see [`wacore::stats::HeapSize`]), suitable for
 /// per-session attribution and leak detection, not byte-exact accounting.
-/// Store-backed caches report `bytes: 0` - their entries live outside this
+/// Store-backed caches report `bytes: 0` — their entries live outside this
 /// process.
 ///
 /// Call [`Client::memory_report`] to obtain one. Nothing is computed unless
@@ -671,12 +751,12 @@ pub struct MemoryReport {
     /// Delivery receipts held back during an offline drain, to be flushed as
     /// aggregate `<receipt>` stanzas (WA Web `sendAggregateOfflineReceipts`).
     ///
-    /// Bounded by the same commit batch that fills it - the buffer is flushed
-    /// per batch snapshot, so it tops out at the batch's 400 messages - and
+    /// Bounded by the same commit batch that fills it — the buffer is flushed
+    /// per batch snapshot, so it tops out at the batch's 400 messages — and
     /// empty outside the drain. Reported because it is the largest transient
     /// the drain retains after that batch itself.
     pub offline_receipt_buffer: CollectionStats,
-    /// `messageSecret` captures buffered for write-behind persistence - from
+    /// `messageSecret` captures buffered for write-behind persistence — from
     /// live receives and sends as well as an offline drain, so a slow backend
     /// can saturate this with no drain in progress.
     ///
@@ -787,6 +867,13 @@ pub struct MemoryReport {
     pub signal_sessions: CollectionStats,
     pub signal_identities: CollectionStats,
     pub signal_sender_keys: CollectionStats,
+    /// Retained native-mobile configuration and known provider object allocations.
+    /// Provider-owned captures are opaque; concrete profile buffers are walked.
+    /// Shared configuration is attributed once to each client that retains it.
+    pub mobile_session: CollectionStats,
+    /// Persisted mobile role/context/checkpoint/state buffers in the device snapshot.
+    /// Only sizes are exposed; registration context may contain credentials.
+    pub mobile_session_binding: CollectionStats,
     /// What the optional subsystems attached to this build retain. Empty when
     /// none is attached. One field rather than a `cfg`'d field per subsystem,
     /// so the report has one shape whatever was compiled; see
@@ -817,7 +904,7 @@ pub struct MemoryReport {
     /// Interceptors currently registered.
     ///
     /// A handle that outlives its interest leaves one registered, and a leak
-    /// here costs a walk on every stanza - which the count is what makes
+    /// here costs a walk on every stanza — which the count is what makes
     /// visible.
     pub stanza_interceptors: usize,
     /// Registered core-event handler table slots. Closure captures and retired snapshots are not
@@ -864,7 +951,7 @@ pub struct SubsystemMemory {
 impl MemoryReport {
     /// Common byte-carrying collections used by both totals and `Display`.
     /// Feature-specific collections stay beside their gated report section.
-    fn collections(&self) -> [(&'static str, &CollectionStats); 20] {
+    fn collections(&self) -> [(&'static str, &CollectionStats); 22] {
         [
             ("group_cache:", &self.group_cache),
             ("device_registry_cache:", &self.device_registry_cache),
@@ -886,6 +973,8 @@ impl MemoryReport {
             ("core_event_handlers:", &self.core_event_handlers),
             ("status_privacy:", &self.status_privacy),
             ("inbound_chat_budgets:", &self.inbound_chat_budgets),
+            ("mobile_session:", &self.mobile_session),
+            ("mobile_session_binding:", &self.mobile_session_binding),
         ]
     }
 
@@ -916,7 +1005,7 @@ impl MemoryReport {
     }
 
     /// The collections whose only bound is a drain or a lifecycle, by name
-    /// and entry count - the set a long-running soak compares between
+    /// and entry count — the set a long-running soak compares between
     /// snapshots. Kept here, beside the fields, so a collection added to the
     /// report is added to the growth check in the same place, rather than to
     /// a hand-copied list in a test that nothing keeps in step.
@@ -1181,6 +1270,8 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  custom_enc_handlers:    {}", self.custom_enc_handlers)?;
         writeln!(f, "  stanza_interceptors:    {}", self.stanza_interceptors)?;
         line(f, "core_event_handlers:", &self.core_event_handlers)?;
+        line(f, "mobile_session:", &self.mobile_session)?;
+        line(f, "mobile_session_binding:", &self.mobile_session_binding)?;
         writeln!(
             f,
             "  total estimated:        {} B",
@@ -1192,7 +1283,7 @@ impl std::fmt::Display for MemoryReport {
 
 /// Unified per-session resource estimate: the client's own collections plus the
 /// components that live *outside* the `Client` and dominate real per-session
-/// RAM - the storage backend, transport, and HTTP client - and an optional
+/// RAM — the storage backend, transport, and HTTP client — and an optional
 /// allocation-churn snapshot.
 ///
 /// Obtain one from [`Client::resource_report`]. Each out-of-client component
@@ -1201,7 +1292,7 @@ impl std::fmt::Display for MemoryReport {
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ResourceReport {
-    /// The client's own in-process collections - identical to
+    /// The client's own in-process collections — identical to
     /// [`Client::memory_report`].
     pub client: MemoryReport,
     /// Storage-backend footprint (SQLite page cache, etc.). All-`None` for
@@ -1283,7 +1374,7 @@ impl std::fmt::Display for ResourceReport {
 /// Shared base error for transport/connection concerns.
 ///
 /// The DRY foundation every per-domain error builds on (each domain embeds it
-/// via `#[from]`): it carries the cases common to every network operation -
+/// via `#[from]`): it carries the cases common to every network operation —
 /// `NotConnected`, `NotLoggedIn`, IQ failures, socket / encrypt-send errors. It
 /// is NOT an umbrella over the whole API; the per-domain typed errors remain
 /// the public return types.
@@ -1354,6 +1445,11 @@ impl std::fmt::Display for ConnectStage {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConnectError {
+    #[cfg(feature = "mobile-core")]
+    #[error("{0}")]
+    PrimaryMobile(#[from] crate::mobile_primary::PrimaryManagementError),
+    #[error("persisted session role does not match the configured client")]
+    InvalidSessionRole,
     /// A connection is already up, or another attempt is already in flight.
     #[error("client is already connected")]
     AlreadyConnected,
@@ -1429,8 +1525,11 @@ impl ConnectError {
     pub fn is_timeout(&self) -> bool {
         match self {
             ConnectError::Timeout { .. } => true,
+            #[cfg(feature = "mobile-core")]
+            ConnectError::PrimaryMobile(_) => false,
             ConnectError::Handshake(handshake) => handshake.is_timeout(),
-            ConnectError::AlreadyConnected
+            ConnectError::InvalidSessionRole
+            | ConnectError::AlreadyConnected
             | ConnectError::NotActivated
             | ConnectError::Shutdown
             | ConnectError::Paused
@@ -1683,6 +1782,9 @@ impl SessionState {
     const PAUSE_EXIT: u16 = 1024;
     const PENALTY: u16 = 2048;
     const ORPHANED: u16 = 4096;
+    // SDK-local, generation-scoped outcome; all access is under lifecycle_state.
+    #[cfg(feature = "mobile-core")]
+    const PRIMARY_APP_STATE_FAILURE: u16 = 8192;
 
     fn new(enabled: bool) -> Self {
         use wacore::session_engine::lifecycle::{Lifecycle, ReconnectPolicy};
@@ -1753,7 +1855,10 @@ impl SessionState {
     fn publish(&self, state: &wacore::session_engine::lifecycle::Lifecycle, ordering: Ordering) {
         self.reconnect_errors
             .store(state.snapshot().backoff_attempt(), Ordering::Relaxed);
-        self.status.store(Self::status_bits(state), ordering);
+        let bits = Self::status_bits(state);
+        #[cfg(feature = "mobile-core")]
+        let bits = bits | (self.status.load(Ordering::Relaxed) & Self::PRIMARY_APP_STATE_FAILURE);
+        self.status.store(bits, ordering);
     }
 
     fn transition<R>(
@@ -1799,7 +1904,10 @@ impl SessionState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = state.set_reconnect(enabled);
-        self.status.swap(Self::status_bits(&state), ordering);
+        let bits = Self::status_bits(&state);
+        #[cfg(feature = "mobile-core")]
+        let bits = bits | (self.status.load(Ordering::Relaxed) & Self::PRIMARY_APP_STATE_FAILURE);
+        self.status.swap(bits, ordering);
         previous
     }
 
@@ -1819,6 +1927,41 @@ impl SessionState {
     fn is_terminal(&self) -> bool {
         self.status.load(Ordering::Acquire) & Self::TERMINAL != 0
     }
+}
+
+#[cfg(test)]
+mod session_state_status_tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_policy_swap_preserves_read_modify_write_orderings() {
+        let state = SessionState::new(true);
+        assert!(state.swap(false, Ordering::AcqRel));
+        assert!(!state.load(Ordering::Acquire));
+        assert!(!state.swap(true, Ordering::Acquire));
+        assert!(state.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[test]
+    fn reconnect_policy_toggle_preserves_pending_primary_failure() {
+        let state = SessionState::new(true);
+        state
+            .status
+            .fetch_or(SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
+        assert!(state.swap(false, Ordering::AcqRel));
+        assert!(!state.swap(true, Ordering::AcqRel));
+        assert_ne!(
+            state.status.load(Ordering::Acquire) & SessionState::PRIMARY_APP_STATE_FAILURE,
+            0
+        );
+    }
+}
+
+/// Device state belongs to PersistenceManager. Event dispatch does not need a
+/// second, stale copy of its keys, profile and persisted session metadata.
+pub(crate) struct ClientCore {
+    pub(crate) event_bus: wacore::types::events::CoreEventBus,
 }
 
 /// A single WhatsApp session: the connection, the Signal state, and every
@@ -1880,7 +2023,7 @@ impl SessionState {
 /// ```
 pub struct Client {
     pub(crate) runtime: Arc<dyn Runtime>,
-    pub(crate) core: wacore::client::CoreClient,
+    pub(crate) core: ClientCore,
 
     pub(crate) persistence_manager: Arc<PersistenceManager>,
     /// Write-behind buffer for inbound messageSecret captures; readers check
@@ -1925,6 +2068,11 @@ pub struct Client {
     /// including reconnects, reads this same value, so the policy cannot
     /// change under an in-flight handshake.
     pub(crate) noise_cert_policy: wacore::handshake::NoiseCertPolicy,
+    #[cfg(feature = "mobile-core")]
+    pub(crate) mobile_session: Option<Arc<crate::RegisteredMobileSession>>,
+    /// Reserved XX attempts per client; failed pre-dial attempts do not advance it.
+    #[cfg(feature = "mobile-core")]
+    pub(crate) mobile_handshake_attempts: AtomicU32,
     pub(crate) additional_static_media_hosts: Box<[wacore::download::MediaHost]>,
     /// Terminal shutdown (process-wide). Fired by shutdown, logout or synchronous drop cleanup.
     /// Long-lived subscribers that must outlive reconnect cycles (saver,
@@ -1956,7 +2104,7 @@ pub struct Client {
     pub(crate) transport_events:
         Mutex<Option<async_channel::Receiver<crate::transport::TransportEvent>>>,
     pub(crate) transport_factory: Arc<dyn crate::transport::TransportFactory>,
-    /// Replaced per connection, so not a `OnceLock` - but every critical section
+    /// Replaced per connection, so not a `OnceLock` — but every critical section
     /// is a clone or a store, so a sync lock makes holding it across an `.await`
     /// a compile error on the send path rather than a review question.
     pub(crate) noise_socket: Arc<std::sync::Mutex<Option<Arc<NoiseSocket>>>>,
@@ -1993,15 +2141,22 @@ pub struct Client {
 
     /// In-memory cache for Signal protocol state (sessions, identities, sender keys).
     /// Matches WhatsApp Web's SignalStoreCache pattern: crypto ops read/write this
-    /// cache, and DB writes are flushed out of it - synchronously on the send path
+    /// cache, and DB writes are flushed out of it — synchronously on the send path
     /// and coalesced on the receive path (see `signal_flush.rs`).
     pub(crate) signal_cache: Arc<crate::store::signal_cache::SignalStoreCache>,
 
-    /// Limits message processing concurrency (1 permit during offline sync, N after).
-    /// Wrapped in Mutex to allow replacing on reconnect.
-    pub(crate) message_processing_semaphore: std::sync::Mutex<Arc<async_lock::Semaphore>>,
+    /// Limits message processing concurrency (`offline_drain_permits` during
+    /// offline sync, `MESSAGE_LIVE_PERMITS` after). The drain pool carries its
+    /// own quiescence width: a batch flush or mode transition must hold every
+    /// drain permit, not just one, so no stanza is mid-decrypt while the whole
+    /// Signal cache is persisted. Wrapped in Mutex to allow replacing on
+    /// reconnect.
+    pub(crate) message_processing_semaphore: std::sync::Mutex<MessagePermitSemaphore>,
     /// Bumped on every semaphore swap so stale Arc clones are rejected.
     pub(crate) message_semaphore_generation: AtomicU64,
+    /// Resolved from `ClientOptions::offline_drain_permits`: how many stanzas
+    /// may be mid-flight while the offline backlog drains.
+    pub(crate) offline_drain_permits: usize,
 
     /// Per-device session locks for Signal protocol operations.
     /// Prevents race conditions when multiple messages from the same sender
@@ -2022,7 +2177,7 @@ pub struct Client {
     /// `WAWebManageE2ESessionsJob` (a module-level wid -> promise map, cleared
     /// in a `finally`).
     ///
-    /// Holds only what is in flight - normally empty - so it is a plain map
+    /// Holds only what is in flight — normally empty — so it is a plain map
     /// rather than a capacity-bounded cache.
     pub(crate) ensure_inflight: Arc<sessions::EnsureRegistry>,
 
@@ -2065,7 +2220,7 @@ pub struct Client {
     /// Groups with a participant-device resync in flight, so a divergence that
     /// spans several sends asks the server once instead of once per message.
     /// Separate from `pending_device_sync`, whose entries are users the offline
-    /// drain resolves with a usync - a group JID there would be queried as if it
+    /// drain resolves with a usync — a group JID there would be queried as if it
     /// were a contact.
     pub(crate) pending_group_device_resync: crate::send::group_repair::GroupRepair,
 
@@ -2107,7 +2262,7 @@ pub struct Client {
     /// Per-peer timestamp of the last forced session recreate via the
     /// "no keys + retry≥2 + >1h since last" path (whatsmeow parity).
     /// WA Web's updateLocalSignalSession only deletes on regId mismatch /
-    /// base-key collision - sessions that diverged without either trigger
+    /// base-key collision — sessions that diverged without either trigger
     /// stay stuck. This map throttles the fallback so a noisy peer can't
     /// loop us through prekey fetches.
     pub(crate) session_recreate_history: Cache<Jid, wacore::time::Instant>,
@@ -2141,16 +2296,20 @@ pub struct Client {
     /// so the run loop's reconnect backoff can watch it without the spurious
     /// wakes that would collapse the delay it exists to serve.
     pub(crate) pause_state_notifier: event_listener::Event,
+    /// Fired by [`Client::reconnect_immediately`], and by nothing else, so a
+    /// run loop already parked in its reconnect backoff honours the request
+    /// instead of serving the rest of a delay of up to the 900s cap.
+    pub(crate) immediate_reconnect_notifier: event_listener::Event,
     /// Bumped by every [`Client::pause`]. A connection attempt reads it once at
     /// the start and is refused if it has moved, so an attempt that spanned a
-    /// pause is never published - even when a [`Client::resume`] landed while it
+    /// pause is never published — even when a [`Client::resume`] landed while it
     /// was still handshaking and left the flag reading `false` throughout.
     pub(crate) pause_generation: AtomicU64,
     /// Held across the connect graph's final refusal-check-and-publish and
     /// across [`Client::pause`]'s capture of what it is tearing down, so a pause
     /// cannot read "no connection" from an attempt one statement short of
-    /// publishing one. Deliberately covers flag and slot writes only - never
-    /// network I/O - so it cannot become the kind of wait that parks a caller
+    /// publishing one. Deliberately covers flag and slot writes only — never
+    /// network I/O — so it cannot become the kind of wait that parks a caller
     /// behind an unresponsive socket.
     pub(crate) connection_publish: Mutex<()>,
     pub(crate) needs_initial_full_sync: Arc<app_state::BootstrapGate>,
@@ -2273,7 +2432,7 @@ pub struct Client {
     /// `connected_notifier` fires only after the critical sync, which app-state
     /// work must not sit through because it may *be* that sync. And nothing at
     /// all announces a client that stops without a replacement socket ever
-    /// arriving - the case that leaves a detached retry parked forever, holding
+    /// arriving — the case that leaves a detached retry parked forever, holding
     /// the `Arc<Client>` whose drop would have been the only other way out.
     ///
     /// Every terminal transition must fire this. See [`Client::is_terminal`].
@@ -2412,8 +2571,8 @@ pub struct Client {
     pub(crate) group_distribution_locks: Cache<Jid, Arc<Mutex<()>>>,
 
     /// Last `(devices, sender-key-device map)` Arc pair whose `needs_skdm`
-    /// was warm - empty, or only our own devices (which are never memoized
-    /// warm and re-receive their SKDM every send; WA Web `!isMeDevice`) -
+    /// was warm — empty, or only our own devices (which are never memoized
+    /// warm and re-receive their SKDM every send; WA Web `!isMeDevice`) —
     /// plus the map's generation and that needs set, so a warm repeat send
     /// skips `filter_skdm_targets` and reuses the memoized targets. `Weak`
     /// keeps the pointer comparison ABA-safe (matching `GroupDevicesMemo`);
@@ -2618,7 +2777,7 @@ fn ack_participant<'node, 'data>(
 ///   ack WA Web builds without one
 ///
 /// For receipt acks, WA Web uses `MAYBE_CUSTOM_STRING(ackString)` where
-/// `ackString = maybeAttrString("type")` - so `type` is only included when
+/// `ackString = maybeAttrString("type")` — so `type` is only included when
 /// explicitly present on the incoming receipt (delivery receipts normally
 /// have no type attribute, meaning the ack also has no type).
 ///
@@ -2744,9 +2903,18 @@ fn message_ack_source_node(
     } else {
         &info.source.sender
     };
-    let mut builder = NodeBuilder::new("message")
-        .attr("id", &info.id)
-        .attr("from", from);
+    let mut builder = NodeBuilder::new(if info.is_status_stanza {
+        "status"
+    } else {
+        "message"
+    })
+    .attr("id", &info.id)
+    .attr("from", from);
+    if info.is_status_stanza
+        && let Some(kind) = &info.r#type
+    {
+        builder = builder.attr("type", kind.as_str());
+    }
     if let Some(recipient) = recipient.or(info.source.recipient.as_ref()) {
         builder = builder.attr("recipient", recipient);
     }

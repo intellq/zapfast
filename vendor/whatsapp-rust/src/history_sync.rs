@@ -35,6 +35,12 @@ type HistoryBlockingJob = Box<dyn FnOnce() + Send + 'static>;
 type HistoryBlockingJob = Box<dyn FnOnce() + 'static>;
 
 impl wacore::runtime::Runtime for HistoryDownloadRuntime {
+    fn crypto_provider(
+        &self,
+    ) -> Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>> {
+        self.inner.crypto_provider()
+    }
+
     #[cfg(feature = "instance-clock")]
     fn clock(&self) -> Option<&Arc<dyn wacore::time::Clock>> {
         self.inner.clock()
@@ -921,7 +927,7 @@ impl Client {
 
                 // Learn the identity pairs BEFORE storing tc tokens. A token is
                 // keyed through `resolve_tc_token_key`, which answers with the
-                // LID once a mapping exists and the PN before that - so storing
+                // LID once a mapping exists and the PN before that — so storing
                 // first files a PN-addressed conversation's token under the PN,
                 // and the mapping learned a moment later sends every later
                 // lookup to the LID, stranding it.
@@ -1122,35 +1128,22 @@ impl Client {
             Err(_) => return,
         };
 
-        let resolved_lid = if jid.is_lid() {
-            None
-        } else {
-            self.lid_pn_cache.get_current_lid(&jid.user).await
-        };
-        let token_key: &str = resolved_lid.as_deref().unwrap_or(&jid.user);
-
-        let backend = self.persistence_manager.backend();
-
-        // Newer-wins lives in the store now (atomic, lock-free), so concurrent
-        // history-sync chunks and the privacy path converge without a
-        // get-then-store or a lock.
-        if let Err(e) = backend
-            .store_received_tc_token(
-                token_key,
-                &candidate.tc_token,
-                candidate.tc_token_timestamp as i64,
+        if let Err(e) = self
+            .persist_tc_token_owned(
+                jid.clone(),
+                Some((
+                    candidate.tc_token.into_vec(),
+                    candidate.tc_token_timestamp as i64,
+                )),
+                candidate
+                    .tc_token_sender_timestamp
+                    .map(|timestamp| timestamp as i64),
+                false,
             )
             .await
         {
             log::warn!(target: "Client/TcToken", "Failed to store history sync tctoken for {}: {e}", jid.observe());
             return;
-        }
-        if let Some(sender_ts) = candidate.tc_token_sender_timestamp
-            && let Err(e) = backend
-                .touch_tc_token_sender_timestamp(token_key, sender_ts as i64)
-                .await
-        {
-            log::warn!(target: "Client/TcToken", "Failed to record history sync sender_timestamp for {}: {e}", jid.observe());
         }
         log::debug!(target: "Client/TcToken", "Stored tctoken from history sync for {} (t={})", jid.observe(), candidate.tc_token_timestamp);
     }
@@ -2018,7 +2011,7 @@ mod tests {
         }
         let entries = collector.into_entries();
         assert_eq!(entries.len(), cases.len() * 2);
-        for (burst, (_, expected)) in entries.chunks_exact(2).zip(&cases) {
+        for (burst, (_, expected)) in entries.as_chunks::<2>().0.iter().zip(&cases) {
             for entry in burst {
                 assert_eq!(entry.chat.as_ref(), expected);
                 assert_eq!(entry.sender.as_ref(), expected);
@@ -3298,7 +3291,7 @@ mod tests {
 
     /// The seed collector reuses the previous message's resolved sender when
     /// the raw participant field repeats. A roster that alternates must still
-    /// file every secret under its own sender - a cache that outlived the
+    /// file every secret under its own sender — a cache that outlived the
     /// switch would file the next participant's messages under the previous
     /// one, and the add-on decrypt would look them up under a sender that
     /// never sent them.
@@ -3391,7 +3384,7 @@ mod tests {
         let client = crate::test_utils::create_test_client_with_name("history_tctoken_seed").await;
         let backend = client.persistence_manager.backend();
 
-        // No prior local state - the candidate's own sender timestamp seeds it.
+        // No prior local state — the candidate's own sender timestamp seeds it.
         client
             .store_tc_token_candidate(TcTokenCandidate {
                 id: "555000998@lid".into(),

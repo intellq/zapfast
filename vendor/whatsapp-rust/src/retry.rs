@@ -610,7 +610,7 @@ impl Client {
 
         // Refuse to handle retries that have exceeded the maximum attempts.
         // This prevents infinite retry loops and matches WhatsApp Web's behavior.
-        // Logged at debug: remote-driven, expected and fully handled - WA Web
+        // Logged at debug: remote-driven, expected and fully handled — WA Web
         // emits this refusal via WALogger.LOG (informational), not WARN.
         if retry_count >= MAX_RETRY_COUNT {
             debug!(
@@ -665,7 +665,7 @@ impl Client {
             );
             return Ok(());
         }
-        // processing_key isn't needed by name after this point - move it into
+        // processing_key isn't needed by name after this point — move it into
         // the scopeguard instead of cloning again.
         let pending = Arc::clone(&self.pending_retries);
         let _guard = scopeguard::guard((), move |()| {
@@ -684,7 +684,7 @@ impl Client {
             .await;
         if !device_known {
             // Parity with WA Web's MdRetryFromUnknownDevice WAM (id 2178), which
-            // commits here only - not from the shared inbound device sync, which
+            // commits here only — not from the shared inbound device sync, which
             // schedule_unknown_device_sync is also called from elsewhere.
             wacore::telemetry::retry_unknown_device(if sender_device_id == 0 {
                 "primary"
@@ -818,7 +818,7 @@ impl Client {
                 .await;
         }
 
-        // Fetch group info (cache-first, server on miss) - used for SKDM rotation + addressing_mode.
+        // Fetch group info (cache-first, server on miss) — used for SKDM rotation + addressing_mode.
         // Without this, a cold cache would silently default to PN semantics for LID groups.
         let cached_group_info = if info.chat.is_group() {
             match self.groups().routing_info(&info.chat).await {
@@ -848,14 +848,14 @@ impl Client {
 
             if !is_known_participant {
                 log::warn!(
-                    "Unknown device {} in group {} - forcing full sender key rotation \
+                    "Unknown device {} in group {} — forcing full sender key rotation \
                      (matches WA Web's rotateKey behavior)",
                     info.requester.observe(),
                     info.chat.observe()
                 );
                 let _distribution_guard = self.group_distribution_lock(&info.chat).await;
 
-                // WA Web: deleteGroupSenderKeyInfo(groupWid, ownWid) - delete our own
+                // WA Web: deleteGroupSenderKeyInfo(groupWid, ownWid) — delete our own
                 // sender key for forward secrecy. When addressing mode is known,
                 // delete only that namespace; otherwise both.
                 let addressing_mode = cached_group_info.as_ref().map(|g| g.addressing_mode);
@@ -885,7 +885,7 @@ impl Client {
                         .await;
                 }
 
-                // DB first, then cache invalidate - prevents a concurrent
+                // DB first, then cache invalidate — prevents a concurrent
                 // resolve_skdm_targets from reviving stale cache entries.
                 if let Err(e) = self.reset_sender_key_device_tracking(&group_jid).await {
                     log::warn!("Failed to clear sender key devices for rotation: {}", e);
@@ -1117,6 +1117,7 @@ impl Client {
         self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
             .await?;
         let signal_address = encryption_jid.to_protocol_address();
+        let account_guard = self.lock_companion_account(&encryption_jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
         let mut store_adapter = self.signal_adapter();
@@ -1149,7 +1150,7 @@ impl Client {
             RetransmissionRoute::Status => unreachable!("status handled above"),
         };
         let stanza = wacore::session_engine::publication::PreparedSignal::new(
-            wacore::send::prepare_pairwise_retry_stanza(
+            wacore::send::prepare_pairwise_retry_stanza_for_role(
                 &mut store_adapter.session_store,
                 &mut store_adapter.identity_store,
                 wacore::send::PairwiseRetryRequest {
@@ -1162,6 +1163,7 @@ impl Client {
                     edit,
                     pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
                 },
+                self.sending_identity_role(),
             )
             .await?,
         )
@@ -1170,6 +1172,7 @@ impl Client {
         // Persistence may need the processing permit, whose holder may in turn
         // need this session lock. Release it before the durability gate.
         drop(session_guard);
+        drop(account_guard);
         if history {
             let confirmation = self.confirm_signal_state_pre_wire().await?;
             let groups = self.groups();
@@ -1389,7 +1392,7 @@ impl Client {
         }
 
         log::warn!(
-            "Key bundle present but rejected for {}: {error} - aborting retry resend",
+            "Key bundle present but rejected for {}: {error} — aborting retry resend",
             resolved_jid.observe()
         );
         false
@@ -1400,7 +1403,7 @@ impl Client {
     /// is hoisted into `mark_requester_for_fresh_skdm`. The routine is split in
     /// two so only the non-destructive half can precede the message lookup:
     ///
-    ///   1. processKeyBundle if `<keys>` present - [`Self::install_retry_key_bundle`]
+    ///   1. processKeyBundle if `<keys>` present — [`Self::install_retry_key_bundle`]
     ///   2. If no bundle AND stored regId differs → delete session
     ///   3. retry == 2 → save current base key, return (no delete)
     ///   4. retry > 2 AND same base key → delete session (force re-establish)
@@ -1415,7 +1418,7 @@ impl Client {
     /// every route, and a retry naming a message we no longer hold changes nothing.
     ///
     /// Unlike the previous DM-only path, this does NOT unconditionally delete
-    /// the session on every retry - WA Web preserves it on retry==1 and on
+    /// the session on every retry — WA Web preserves it on retry==1 and on
     /// retry>2 when the base key already changed (session was regenerated
     /// legitimately).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.reconcile_session", level = "debug", skip_all, fields(peer = %resolved_jid.observe(), retry = retry_count)))]
@@ -1492,7 +1495,7 @@ impl Client {
         }
 
         // 3-4. Base-key collision logic (WA Web L66-80). Applied to ALL chat
-        //      types now - previously only ran in the DM branch.
+        //      types now — previously only ran in the DM branch.
         let session = self
             .signal_cache
             .peek_session(signal_address, &*device_snapshot.backend)
@@ -1510,7 +1513,7 @@ impl Client {
             // retry == 2: save base key, do NOT delete (WA Web L66-67).
             match device_snapshot
                 .backend
-                .save_base_key(addr_str, message_id, current_base_key)
+                .save_base_key(addr_str, message_id, &current_base_key)
                 .await
             {
                 Ok(()) => info!(
@@ -1530,7 +1533,7 @@ impl Client {
         if base_key_action(retry_count) == BaseKeyAction::Check {
             match device_snapshot
                 .backend
-                .has_same_base_key(addr_str, message_id, current_base_key)
+                .has_same_base_key(addr_str, message_id, &current_base_key)
                 .await
             {
                 Ok(true) => {
@@ -1551,7 +1554,7 @@ impl Client {
                         .delete_base_key(addr_str, message_id)
                         .await;
                     self.signal_cache.delete_session(signal_address).await;
-                    return Some("base key collision - forcing fresh session");
+                    return Some("base key collision — forcing fresh session");
                 }
                 Ok(false) => {
                     info!(
@@ -1614,7 +1617,7 @@ impl Client {
             Ok(present) => present,
             Err(e) => {
                 warn!(
-                    "should_recreate_session: has_session failed for {}: {} - skipping recreate",
+                    "should_recreate_session: has_session failed for {}: {} — skipping recreate",
                     signal_address.observe(),
                     e
                 );
@@ -1662,10 +1665,18 @@ impl Client {
             return Err(anyhow::anyhow!("Invalid registration ID in retry receipt"));
         }
 
-        // Use requester_jid directly - the caller already resolved the correct
+        // Use requester_jid directly — the caller already resolved the correct
         // namespace (including alternate PN/LID normalization). Re-resolving
         // here would undo that normalization.
         let signal_address = requester_jid.to_protocol_address();
+
+        // Observe freshness before the session read can park on backend I/O.
+        // Otherwise recovery during that wait makes an old receipt appear new.
+        let primary_identity_snapshot = if requester_jid.device == 0 {
+            Some(self.cached_adv_account_identity(requester_jid).await?)
+        } else {
+            None
+        };
 
         // Check if the registration ID changed (indicates device reinstall).
         // Read session through cache for consistent state.
@@ -1711,6 +1722,7 @@ impl Client {
 
         // A companion retry must carry a certificate anchored to the primary,
         // just like a fetched prekey bundle. Missing proof fails closed.
+        let mut authenticated_account = None;
         if requester_jid.device != 0
             && let Some(device_identity) = keys_node
                 .get_optional_child("device-identity")
@@ -1726,7 +1738,7 @@ impl Client {
                 account_identity.as_ref(),
                 requester_jid,
             ) {
-                wacore::adv::AdvValidation::Valid => {}
+                wacore::adv::AdvValidation::Valid => authenticated_account = account_identity,
                 wacore::adv::AdvValidation::Invalid => {
                     return Err(anyhow::anyhow!(
                         "device-identity ADV validation failed for companion {requester_jid}",
@@ -1764,7 +1776,7 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("Invalid signature length"))?;
 
         // Build and process the prekey bundle.
-        let bundle = PreKeyBundle::new(
+        let mut bundle = PreKeyBundle::new(
             registration_id,
             u32::from(requester_jid.device).into(),
             prekey_data,
@@ -1773,9 +1785,16 @@ impl Client {
             skey_signature,
             identity_key.into(),
         )?;
+        if let Some(account) = authenticated_account {
+            bundle = bundle
+                .with_account_identity(PublicKey::from_djb_public_key_bytes(&account)?.into());
+        }
 
         let mut adapter = self.signal_adapter();
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        if let Some(previous) = primary_identity_snapshot {
+            bundle.set_identity_snapshot(previous);
+        }
         self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
             .await?;
 
@@ -1867,14 +1886,14 @@ impl Client {
         );
 
         let keys_node = if include_keys {
-            // Validate the account BEFORE reserving/marking the prekey: a missing
-            // account bails here, and marking after would abandon a one-time
-            // prekey from the upload window without any receipt going out.
-            let device_identity_bytes = waproto::codec::adv_signed_device_identity_to_vec(
-                device_snapshot.account.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("Missing device account info for retry receipt")
-                })?,
-            );
+            // Resolve the validated role before reserving a one-time prekey.
+            // Primaries may omit ADV under their explicit policy; Companion and
+            // Unknown still fail before mutating the upload window.
+            let device_identity_bytes = wacore::send::needs_device_identity_for_role(
+                true,
+                device_snapshot.account.as_deref(),
+                self.sending_identity_role(),
+            )?;
 
             // markKeyAsUploaded: the retry prekey goes directly to the peer, so
             // it must not also be re-offered to the server pool (a third party
@@ -1887,15 +1906,17 @@ impl Client {
                 .await?;
             drop(prekey_guard);
 
-            Some(wacore::protocol::retry::build_retry_keys_node(
-                &device_snapshot.identity_key.public_key,
-                new_prekey_id,
-                &new_prekey_public,
-                device_snapshot.signed_pre_key_id,
-                &device_snapshot.signed_pre_key.public_key,
-                device_snapshot.signed_pre_key_signature.to_vec(),
-                device_identity_bytes,
-            ))
+            Some(
+                wacore::protocol::retry::build_retry_keys_node_with_device_identity(
+                    &device_snapshot.identity_key.public_key,
+                    new_prekey_id,
+                    &new_prekey_public,
+                    device_snapshot.signed_pre_key_id,
+                    &device_snapshot.signed_pre_key.public_key,
+                    device_snapshot.signed_pre_key_signature.to_vec(),
+                    device_identity_bytes,
+                ),
+            )
         } else {
             None
         };
@@ -1997,6 +2018,106 @@ mod tests {
     use wacore::types::jid::JidExt as _;
     use wacore_binary::{Jid, JidExt};
     use waproto::whatsapp as wa;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn keyed_primary_retry_without_adv_reaches_the_wire() {
+        use wacore::handshake::NoiseCipher;
+        use wacore::send::PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit};
+
+        for policy in [Omit, AttachWhenAvailable] {
+            let client =
+                crate::test_utils::primary_startup_client_with_identity_policy(policy).await;
+            let transport =
+                crate::transport::mock::CapturingMockTransportFactory::new().transport();
+            let socket = crate::socket::NoiseSocket::with_observers(
+                client.runtime.clone(),
+                transport.clone() as Arc<dyn crate::transport::Transport>,
+                NoiseCipher::new(&[0; 32]).unwrap(),
+                NoiseCipher::new(&[0; 32]).unwrap(),
+                crate::socket::noise_socket::SendObservers::with_stats(client.stats.clone()),
+            );
+            *client.noise_socket.lock().unwrap() = Some(Arc::new(socket));
+            client.set_connected_for_test(true);
+            client.set_driver_running_for_test(true, std::sync::atomic::Ordering::Release);
+            client.enter_live_mode_for_tests();
+            let peer = Jid::pn("15550000002");
+            let info = crate::types::message::MessageInfo {
+                id: "PRIMARYKEYRETRY".into(),
+                source: crate::types::message::MessageSource {
+                    chat: peer.clone(),
+                    sender: peer,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(matches!(
+                client
+                    .send_retry_receipt(
+                        &info,
+                        2,
+                        RetryReason::UnknownError,
+                        false,
+                        crate::types::events::DecryptFailMode::Show,
+                    )
+                    .await
+                    .unwrap(),
+                RetryReceiptSendOutcome::Sent {
+                    included_keys: true
+                }
+            ));
+            let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
+            assert_eq!(frames.len(), 1);
+            let unpacked = wacore_binary::util::unpack(&frames[0]).unwrap();
+            let node = OwnedNodeRef::new(unpacked.into_owned()).unwrap();
+            let keys = node.get().get_optional_child("keys").unwrap();
+            assert!(keys.get_optional_child("device-identity").is_none());
+            assert!(keys.get_optional_child("identity").is_some());
+            assert!(keys.get_optional_child("key").is_some());
+            assert!(keys.get_optional_child("skey").is_some());
+            client.notify_connection_shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_companion_retry_without_adv_does_not_reserve_a_prekey() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetAccount(None))
+            .await;
+        let before = client.persistence_manager.get_device_snapshot();
+        let peer = Jid::pn("15550000002");
+        let info = crate::types::message::MessageInfo {
+            id: "COMPANIONKEYRETRY".into(),
+            source: crate::types::message::MessageSource {
+                chat: peer.clone(),
+                sender: peer,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            client
+                .send_retry_receipt(
+                    &info,
+                    2,
+                    RetryReason::UnknownError,
+                    false,
+                    crate::types::events::DecryptFailMode::Show,
+                )
+                .await
+                .is_err()
+        );
+        let after = client.persistence_manager.get_device_snapshot();
+        assert_eq!(after.next_pre_key_id, before.next_pre_key_id);
+        assert_eq!(
+            after.first_unupload_pre_key_id,
+            before.first_unupload_pre_key_id
+        );
+        assert_eq!(transport.sent_count(), 0);
+        client.notify_connection_shutdown();
+    }
 
     #[tokio::test]
     async fn retry_logs_keep_context_without_dedup_keys_or_legacy_phones() {
@@ -3031,34 +3152,12 @@ mod tests {
     // Produces a parseable SessionRecord so peek_session succeeds and
     // alice_base_key/remote_registration_id return meaningful values.
     fn valid_serialized_session(remote_regid: u32, base_key: Vec<u8>) -> Vec<u8> {
-        use wacore::libsignal::protocol::{SessionRecord, SessionState};
-        use waproto::whatsapp::SessionStructure;
-
-        let state = SessionState::from_session_structure({
-            let mut proto = SessionStructure::default();
-            proto.session_version = Some(3);
-            proto.local_identity_public = None;
-            proto.remote_identity_public = None;
-            proto.root_key = None;
-            proto.previous_counter = Some(0);
-            proto.sender_chain = buffa::MessageField::default();
-            proto.receiver_chains = vec![];
-            proto.pending_pre_key = buffa::MessageField::default();
-            proto.remote_registration_id = Some(remote_regid);
-            proto.local_registration_id = Some(0);
-            proto.alice_base_key = Some(base_key);
-            proto.needs_refresh = None;
-            proto.pending_key_exchange = buffa::MessageField::default();
-            proto
-        });
-        SessionRecord::new(state)
-            .serialize()
-            .expect("serialize session record")
+        crate::test_utils::synthetic_serialized_session(remote_regid, Some(&base_key))
     }
 
     /// WA Web compliance: at retry #1 with no `<keys>`, `updateLocalSignalSession`
     /// does NOT delete the session. Previously the Rust DM path unconditionally
-    /// deleted on every retry - this regressed legitimate sessions and forced
+    /// deleted on every retry — this regressed legitimate sessions and forced
     /// unnecessary prekey bundle fetches.
     /// Ref: `WAWeb/Update/LocalSignalSession.js` (no delete on retry==1)
     #[tokio::test]
@@ -3072,7 +3171,7 @@ mod tests {
         let device_0 = Jid::lid_device(user.clone(), 0).to_protocol_address();
         let device_33 = Jid::lid_device(user, 33).to_protocol_address();
 
-        // Real serializable SessionRecords - peek_session must return Some(...)
+        // Real serializable SessionRecords — peek_session must return Some(...)
         // so the function reaches the base-key branch at retry==1 and exercises
         // the "no delete" rule. Invalid bytes would short-circuit via .ok().flatten().
         let session_bytes_33 = valid_serialized_session(4242, vec![0xAA; 32]);
@@ -4020,6 +4119,77 @@ mod tests {
         ]
     }
 
+    /// A retry already parked on its initial storage read must not treat an
+    /// identity published during that wait as the receipt's original anchor.
+    #[tokio::test]
+    async fn primary_retry_cannot_rollback_recovery_during_its_initial_session_read() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::libsignal::protocol::SignalProtocolError;
+        let (mut probe, _) = ProbeBackend::new();
+        let (release, gate) = async_channel::unbounded();
+        let (entered, arrived) = async_channel::unbounded();
+        probe.gate = Some(gate);
+        probe.entered = Some(entered);
+        probe.gate_method = "get_session";
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let user = Jid::pn("12025550196");
+        let children = retry_key_bundle_children();
+        let old: Vec<u8> = get_bytes_content_ref(
+            children[1]
+                .as_node_ref()
+                .get_optional_child("identity")
+                .unwrap(),
+        )
+        .unwrap()
+        .to_vec();
+        client
+            .signal_cache
+            .put_identity(&user.to_protocol_address(), &old)
+            .await;
+        let receipt = NodeBuilder::new("receipt").children(children).build();
+        let retry = {
+            let client = client.clone();
+            let user = user.clone();
+            tokio::spawn(async move {
+                client
+                    .process_retry_key_bundle(&receipt.as_node_ref(), &user, false, false)
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        client
+            .signal_cache
+            .put_identity(
+                &user.to_protocol_address(),
+                replacement.public_key.public_key_bytes(),
+            )
+            .await;
+        release.send(()).await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<SignalProtocolError>(),
+                Some(SignalProtocolError::InvalidArgument(reason))
+                    if reason.contains("before a newer identity was published")
+            ),
+            "{error:#}"
+        );
+        assert_eq!(
+            client.cached_adv_account_identity(&user).await.unwrap(),
+            Some(*replacement.public_key.public_key_bytes())
+        );
+        client.signal_shutdown_sync();
+    }
+
     async fn has_session(client: &Client, jid: &Jid) -> bool {
         let snapshot = client.persistence_manager.get_device_snapshot();
         client
@@ -4732,7 +4902,7 @@ mod tests {
 
     /// WA Web calls `ensureE2ESessions([g])` before resending for all chat types
     /// (RetryRequest.js:200). When the session already exists, this MUST be a
-    /// fast no-op - otherwise group/status retries would hit the network on
+    /// fast no-op — otherwise group/status retries would hit the network on
     /// every receipt, defeating the cache. Regression guard for the group-branch
     /// call added alongside this test.
     #[tokio::test]
@@ -4798,7 +4968,10 @@ mod tests {
                             .await;
                     client
                         .signal_cache
-                        .put_identity(&jid.with_device(0).to_protocol_address(), account_key)
+                        .put_identity(
+                            &wacore::types::jid::adv_account_jid(&jid).to_protocol_address(),
+                            account_key,
+                        )
                         .await;
                     for valid in [false, true] {
                         let dev_prefix: &[u8; 2] = if hosted_device == valid {
@@ -5354,7 +5527,7 @@ mod tests {
 
     /// `info.recipient` must come from the receipt's `recipient` attribute,
     /// not derived from `info.chat`. Pre-fix, the DM resend used
-    /// `info.chat.clone()` for the stanza's `recipient` - fine on the primary
+    /// `info.chat.clone()` for the stanza's `recipient` — fine on the primary
     /// namespace but wrong whenever `take_recent_message` hit `alt_chat` (the
     /// original was sent under PN while the receipt arrived under LID, or
     /// vice-versa). WA Web's `WAWebHandleRetryRequest` forwards the receipt
@@ -5511,7 +5684,7 @@ mod tests {
     fn resolve_retry_chat_info_status_broadcast_no_participant() {
         use wacore_binary::builder::NodeBuilder;
 
-        // Missing participant attr (edge case) - falls back to sender
+        // Missing participant attr (edge case) — falls back to sender
         let node = NodeBuilder::new("receipt")
             .attr("from", "status@broadcast")
             .attr("id", "MSG001")
@@ -5542,7 +5715,7 @@ mod tests {
         assert_eq!(
             status_key_a,
             build_retry_processing_key(&status_chat, msg_id, &status_participant_a),
-            "Same participant must produce the same key - any retry count for that \
+            "Same participant must produce the same key — any retry count for that \
              participant serializes through pending_retries"
         );
 
@@ -5759,7 +5932,7 @@ mod tests {
     }
 
     /// swap_pn_lid_namespace should swap between PN and LID while preserving
-    /// device/agent - this is the shared helper used for both alternate key
+    /// device/agent — this is the shared helper used for both alternate key
     /// computation and requester normalization after an alternate hit.
     #[tokio::test]
     async fn swap_pn_lid_namespace_preserves_device() {
@@ -6046,7 +6219,7 @@ mod tests {
     fn resolve_retry_chat_info_bot_without_recipient() {
         use wacore_binary::builder::NodeBuilder;
 
-        // Bot retry without recipient - falls through to normal DM path
+        // Bot retry without recipient — falls through to normal DM path
         let node = NodeBuilder::new("receipt").build();
         let receipt = make_test_receipt("131355500001@s.whatsapp.net");
 
@@ -6078,7 +6251,7 @@ mod tests {
     fn resolve_retry_chat_info_preserves_original_from() {
         use wacore_binary::builder::NodeBuilder;
 
-        // DM with device suffix - original_from preserves the raw receipt from
+        // DM with device suffix — original_from preserves the raw receipt from
         // (WA Web: variable m = e.from, used as-is for stanza to)
         let node = NodeBuilder::new("receipt").build();
         let receipt = make_test_receipt("5511999999999:33@s.whatsapp.net");

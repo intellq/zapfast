@@ -17,6 +17,8 @@ rust-version = "1.95"
 "js" = ["wacore/js", "whatsapp-rust-sqlite-storage?/js"]
 "legacy-session-interop" = ["wacore/legacy-session-interop"]
 "metrics" = ["wacore/metrics"]
+"mobile-core" = ["wacore/mobile", "instance-clock", "dep:subtle", "whatsapp-rust-sqlite-storage?/mobile"]
+"mobile-transport-native" = ["mobile-core", "tokio-transport", "whatsapp-rust-tokio-transport/tcp"]
 "passkey" = []
 "plugins" = ["client-lifecycle"]
 "signal" = ["tokio-runtime", "tokio/signal"]
@@ -69,16 +71,17 @@ rust-version = "1.95"
 "serde_json" = { version = "^1.0", default-features = false, features = ["std"] }
 "sha2" = { version = "^0.11.0", default-features = false }
 "smallvec" = { version = "^1.15", features = ["union"] }
+"subtle" = { version = "^2", default-features = false, optional = true }
 "thiserror" = { version = "^2.0.19" }
 "tokio" = { version = "^1.53.1", optional = true, default-features = false, features = ["macros", "rt", "sync", "time"] }
 "tracing" = { version = "^0.1", optional = true, default-features = false, features = ["attributes"] }
-"wacore" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", default-features = false }
-"wacore-binary" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", default-features = false }
-"wacore-noise" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", optional = true }
-"waproto" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8" }
-"whatsapp-rust-sqlite-storage" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", optional = true, default-features = false }
-"whatsapp-rust-tokio-transport" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", optional = true }
-"whatsapp-rust-ureq-http-client" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", optional = true }
+"wacore" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", default-features = false }
+"wacore-binary" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", default-features = false }
+"wacore-noise" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", optional = true }
+"waproto" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d" }
+"whatsapp-rust-sqlite-storage" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", optional = true, default-features = false }
+"whatsapp-rust-tokio-transport" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", optional = true }
+"whatsapp-rust-ureq-http-client" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", optional = true }
 "zeroize" = { version = "^1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
@@ -98,8 +101,8 @@ rust-version = "1.95"
 "tokio" = { version = "^1.53.1", default-features = false, features = ["full", "test-util"] }
 "tracing-subscriber" = { version = "^0.3", features = ["env-filter"] }
 "uuid" = { version = "^1", default-features = false, features = ["v4"] }
-"wacore" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", default-features = false, features = ["test-util"] }
-"wacore-noise" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", features = ["test-util"] }
+"wacore" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", default-features = false, features = ["test-util"] }
+"wacore-noise" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", features = ["test-util"] }
 
 [target."cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))".dependencies]
 "getrandom" = { version = "^0.4", default-features = false, features = ["wasm_js"] }

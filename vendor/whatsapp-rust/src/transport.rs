@@ -10,6 +10,9 @@ pub use whatsapp_rust_tokio_transport::{
     default_tls_connector, from_websocket,
 };
 
+#[cfg(feature = "mobile-transport-native")]
+pub use whatsapp_rust_tokio_transport::{TokioTcpTransportFactory, from_byte_stream};
+
 #[cfg(test)]
 pub mod mock {
     use super::*;
@@ -197,7 +200,7 @@ pub mod mock {
         async fn send(&self, data: bytes::Bytes) -> Result<(), anyhow::Error> {
             if self
                 .remaining_failures
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                     |remaining| remaining.checked_sub(1),

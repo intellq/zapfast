@@ -4,7 +4,7 @@ use super::*;
 use crate::client::interceptor::{InterceptorHandle, Registration, StanzaInterceptor};
 use crate::features::PresencePolicy;
 
-/// Identity for span/error tagging. Named fields, not a tuple - LID/PN transposition would
+/// Identity for span/error tagging. Named fields, not a tuple — LID/PN transposition would
 /// otherwise be a silent, unchecked bug at call sites.
 #[cfg(feature = "tracing")]
 #[derive(Debug, Clone, Default)]
@@ -90,7 +90,7 @@ impl Client {
     pub fn acquire_raw_node_forwarding(self: &Arc<Self>) -> RawNodeLease {
         let incremented = self
             .raw_node_forwarding
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .is_ok();
@@ -114,7 +114,7 @@ impl Client {
     pub fn acquire_decrypted_payload_forwarding(self: &Arc<Self>) -> DecryptedPayloadLease {
         let incremented = self
             .decrypted_payload_forwarding
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .is_ok();
@@ -139,7 +139,7 @@ impl Client {
     ///
     /// Separate from
     /// [`acquire_decrypted_payload_forwarding`](Self::acquire_decrypted_payload_forwarding)
-    /// on purpose - a consumer that wants both halves of a stanza's decryption
+    /// on purpose — a consumer that wants both halves of a stanza's decryption
     /// holds both leases, and one that wants only failures does not make the
     /// success path clone plaintext.
     ///
@@ -147,7 +147,7 @@ impl Client {
     pub fn acquire_enc_decrypt_failed_forwarding(self: &Arc<Self>) -> EncDecryptFailedLease {
         let incremented = self
             .enc_decrypt_failed_forwarding
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .is_ok();
@@ -234,7 +234,7 @@ impl Client {
 
     /// The current interceptors.
     ///
-    /// A refcount bump, not a copy - and the snapshot is released before any
+    /// A refcount bump, not a copy — and the snapshot is released before any
     /// interceptor runs, so one that registers another cannot deadlock.
     pub(crate) fn stanza_interceptors(&self) -> Arc<Vec<Registration>> {
         Arc::clone(
@@ -332,15 +332,11 @@ impl Client {
         self.resend_rate_limiter.set_rate(burst, refill_per_min);
     }
 
-    /// intellq fork: withhold receipts (off by default). On, a message from someone
-    /// else is only acknowledged to the server, so it is not redelivered, and
-    /// nothing reaches its sender: no delivery receipt (not even `inactive`,
-    /// which still shows two ticks) and no resend request for a message that
-    /// fails to decrypt, which then stays undecryptable. Receipts to the
-    /// account's own devices are unchanged.
+    /// Fork: when enabled, withhold delivery receipts and decrypt-failure resend
+    /// requests for other people's messages, sending only the transport ack.
     pub fn set_withhold_receipts(&self, on: bool) {
         self.withhold_receipts
-            .store(on, Ordering::Release);
+            .store(on, std::sync::atomic::Ordering::Release);
     }
 
     /// Cumulative wire I/O and activity counters for this client session.
@@ -537,6 +533,31 @@ impl Client {
                         .unwrap_or(u64::MAX),
                     )
                 });
+        let mobile_session_binding =
+            device
+                .mobile_session
+                .as_ref()
+                .map_or_else(CollectionStats::default, |binding| {
+                    let bytes = 2 * size_of::<usize>()
+                        + size_of::<wacore::store::MobileSessionBinding>()
+                        + binding.registration_context.capacity()
+                        + binding
+                            .registration_checkpoint
+                            .as_ref()
+                            .map_or(0, Vec::capacity)
+                        + binding.primary_state.as_ref().map_or(0, Vec::capacity);
+                    CollectionStats::new(1, u64::try_from(bytes).unwrap_or(u64::MAX))
+                });
+        #[cfg(feature = "mobile-core")]
+        let mobile_session =
+            self.mobile_session
+                .as_ref()
+                .map_or_else(CollectionStats::default, |session| {
+                    let bytes = 2 * size_of::<usize>() + session.heap_bytes();
+                    CollectionStats::new(1, u64::try_from(bytes).unwrap_or(u64::MAX))
+                });
+        #[cfg(not(feature = "mobile-core"))]
+        let mobile_session = CollectionStats::default();
         let subsystems = subsystem::memory(&self.subsystems, || self.runtime.monotonic_time());
         #[cfg(feature = "plugins")]
         let plugin_stats = self.plugin_stats();
@@ -631,7 +652,7 @@ impl Client {
             transport_ack_queue: self
                 .inbound_queues
                 .get()
-                .and_then(|q| q.ack_queue.get())
+                .and_then(|q| q.ack_sender())
                 .map_or(0, |tx| tx.len()),
             delivery_receipt_queue: self.delivery_receipt_queue.get().map_or(0, |tx| tx.len()),
             response_waiters,
@@ -652,6 +673,8 @@ impl Client {
             signal_sessions,
             signal_identities,
             signal_sender_keys,
+            mobile_session,
+            mobile_session_binding,
             subsystems,
             #[cfg(feature = "plugins")]
             plugins,
@@ -683,15 +706,15 @@ impl Client {
 
     /// Unified per-session resource estimate: the client's own collections
     /// ([`Client::memory_report`]) **plus** the components that live outside the
-    /// `Client` and dominate real per-session RAM - the storage backend's page
+    /// `Client` and dominate real per-session RAM — the storage backend's page
     /// cache, the transport's buffers + TLS/noise state, the HTTP client's pool
-    /// - and, when a [`AllocMeter`](wacore::stats::AllocMeter) is installed
+    /// — and, when a [`AllocMeter`](wacore::stats::AllocMeter) is installed
     /// (`with_alloc_meter`), an allocation-churn snapshot.
     ///
     /// On-demand only, no hot-path cost. Each out-of-client figure is best
     /// effort: a component reports only what it can introspect, so
     /// [`ResourceReport::total_estimated_bytes`] is a **lower bound** (see its
-    /// docs for which parts are exact vs. estimated). No PII - sizes and counts
+    /// docs for which parts are exact vs. estimated). No PII — sizes and counts
     /// only. `Send`, so multi-session consumers can await it off a worker.
     pub async fn resource_report(&self) -> ResourceReport {
         let client = self.memory_report().await;
@@ -765,7 +788,7 @@ impl Client {
     }
 
     /// Snapshot-consistent identity for span/error tagging (redacted PN, raw LID). Named
-    /// fields, not a tuple - LID/PN transposition would otherwise be a silent, unchecked bug.
+    /// fields, not a tuple — LID/PN transposition would otherwise be a silent, unchecked bug.
     #[cfg(feature = "tracing")]
     pub fn identity_tags(&self) -> IdentityTags {
         let snapshot = self.persistence_manager.get_device_snapshot();
@@ -812,7 +835,7 @@ impl Client {
         }
     }
 
-    /// Shared so every identity-tagged span leaves a field absent (not `""`) when unknown -
+    /// Shared so every identity-tagged span leaves a field absent (not `""`) when unknown —
     /// duplicating this per call site would drift out of sync. Skips the snapshot read when
     /// the span is disabled.
     ///
@@ -1068,7 +1091,7 @@ mod send_checks {
         assert_send(&c.memory_report());
     }
 
-    /// Same guard for `resource_report()` - it awaits the backend's async report
+    /// Same guard for `resource_report()` — it awaits the backend's async report
     /// and locks the transport, so a `!Send` future here would break the same
     /// multi-threaded consumers (per #964).
     #[allow(dead_code)]

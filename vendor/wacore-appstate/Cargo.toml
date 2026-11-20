@@ -22,9 +22,9 @@ crate-type = ["rlib"]
 "sha2" = { version = "^0.11.0", default-features = false }
 "subtle" = { version = "^2.6", default-features = false }
 "thiserror" = { version = "^2.0.19" }
-"wacore-binary" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8", default-features = false }
-"wacore-libsignal" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8" }
-"waproto" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "e634d245f71d66e2ae55f79ef714c4ca01615ed8" }
+"wacore-binary" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", default-features = false }
+"wacore-libsignal" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d" }
+"waproto" = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d" }
 
 [dev-dependencies]
 "divan" = { package = "codspeed-divan-compat", version = "=5.0.2" }

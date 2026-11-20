@@ -3,6 +3,93 @@ use std::sync::Arc;
 use crate::Client;
 use wacore_binary::{Jid, Node, OwnedNodeRef};
 
+pub(crate) mod crypto {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wacore::libsignal::crypto::{
+        CryptoProviderError, RustCryptoProvider, SymmetricCryptoProvider,
+    };
+
+    #[derive(Default)]
+    pub(crate) struct CountingCrypto {
+        pub encrypts: AtomicUsize,
+        pub decrypts: AtomicUsize,
+        pub macs: AtomicUsize,
+        pub fail_encrypt: AtomicBool,
+        pub fail_decrypt: AtomicBool,
+        pub fail_mac: AtomicBool,
+    }
+    impl SymmetricCryptoProvider for CountingCrypto {
+        fn aes_256_cbc_encrypt(
+            &self,
+            key: &[u8; 32],
+            iv: &[u8; 16],
+            plaintext: &[u8],
+            out: &mut Vec<u8>,
+        ) -> Result<(), CryptoProviderError> {
+            self.encrypts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_encrypt.load(Ordering::Relaxed) {
+                return Err(CryptoProviderError::BackendFailed);
+            }
+            RustCryptoProvider.aes_256_cbc_encrypt(key, iv, plaintext, out)
+        }
+        fn aes_256_cbc_decrypt(
+            &self,
+            key: &[u8; 32],
+            iv: &[u8; 16],
+            ciphertext: &[u8],
+            out: &mut Vec<u8>,
+        ) -> Result<(), CryptoProviderError> {
+            self.decrypts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_decrypt.load(Ordering::Relaxed) {
+                return Err(CryptoProviderError::BackendFailed);
+            }
+            RustCryptoProvider.aes_256_cbc_decrypt(key, iv, ciphertext, out)
+        }
+        fn aes_256_cbc_decrypt_in_place(
+            &self,
+            key: &[u8; 32],
+            iv: &[u8; 16],
+            buffer: &mut Vec<u8>,
+        ) -> Result<(), CryptoProviderError> {
+            self.decrypts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_decrypt.load(Ordering::Relaxed) {
+                return Err(CryptoProviderError::BackendFailed);
+            }
+            RustCryptoProvider.aes_256_cbc_decrypt_in_place(key, iv, buffer)
+        }
+        fn hmac_sha256(
+            &self,
+            key: &[u8],
+            parts: &[&[u8]],
+        ) -> Result<[u8; 32], CryptoProviderError> {
+            self.macs.fetch_add(1, Ordering::Relaxed);
+            if self.fail_mac.load(Ordering::Relaxed) {
+                return Err(CryptoProviderError::BackendFailed);
+            }
+            RustCryptoProvider.hmac_sha256(key, parts)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn default_backend_authenticates_borrowed_chunks_without_payload_copies() {
+        struct AesBackend;
+        impl SymmetricCryptoProvider for AesBackend {}
+        let first = vec![3; 8192];
+        let second = vec![4; 65536];
+        let expected = wacore::libsignal::crypto::hmac_sha256_two_part(b"key", &first, &second);
+        let provider: &dyn SymmetricCryptoProvider = &AesBackend;
+        let (heap, actual) = crate::test_alloc::heap_sample(|| {
+            provider.hmac_sha256(b"key", &[&first, &[], &second])
+        });
+        assert_eq!(actual.unwrap(), expected);
+        assert_eq!(
+            heap.allocations, 0,
+            "multipart authentication must not concatenate the payload"
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn adv_test_account() -> &'static wacore::libsignal::protocol::KeyPair {
     static KEY: std::sync::OnceLock<wacore::libsignal::protocol::KeyPair> =
@@ -12,13 +99,14 @@ pub(crate) fn adv_test_account() -> &'static wacore::libsignal::protocol::KeyPai
     })
 }
 
+/// Seed the shared test account key at the canonical ADV anchor, including for hosted device JIDs.
 #[cfg(test)]
 pub(crate) async fn seed_adv_primary(client: &Client, user: &Jid) {
     use wacore::types::jid::JidExt;
     client
         .signal_cache
         .put_identity(
-            &user.with_device(0).to_protocol_address(),
+            &wacore::types::jid::adv_account_jid(user).to_protocol_address(),
             adv_test_account().public_key.public_key_bytes(),
         )
         .await;
@@ -241,7 +329,7 @@ pub async fn poll_until(what: &str, mut cond: impl FnMut() -> bool) {
 ///
 /// Retry receipts, PDO fallbacks and transport acks are all spawned there, and
 /// the guard is taken synchronously by the spawn, so a drained scope proves the
-/// spawned side effect completed - including the cases where it must
+/// spawned side effect completed — including the cases where it must
 /// deliberately do nothing.
 pub async fn wait_for_outbound_tasks(client: &Arc<Client>) {
     poll_until("the outbound flush scope to drain", || {
@@ -254,7 +342,7 @@ pub async fn wait_for_outbound_tasks(client: &Arc<Client>) {
 ///
 /// Every waiter in this codebase registers its listener before re-checking the
 /// condition it waits on, so a registered listener is proof the task reached its
-/// await point - the observable a "still waiting" assertion needs instead of a
+/// await point — the observable a "still waiting" assertion needs instead of a
 /// sleep long enough to hope the scheduler got there.
 pub async fn wait_for_notifier_listeners(notifier: &event_listener::Event, count: usize) {
     poll_until(&format!("{count} task(s) parked on the notifier"), || {
@@ -487,7 +575,7 @@ async fn create_test_client_from_backend(
 }
 
 /// Build an isolated in-memory test client over a caller-supplied transport
-/// factory, for tests that need to decide when - or whether - a connection
+/// factory, for tests that need to decide when — or whether — a connection
 /// attempt gets as far as a socket.
 #[cfg(test)]
 pub(crate) async fn create_test_client_with_transport_factory(
@@ -574,7 +662,21 @@ pub(crate) async fn create_iq_test_client() -> (
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
-    create_iq_test_client_with_backend(create_test_backend().await).await
+    let fixture = create_iq_test_client_with_backend(create_test_backend().await).await;
+    // Default fixtures model a settled client. A delayed SQLite warmup can
+    // otherwise publish a topology change after a test captures its generation.
+    // Custom backend/runtime fixtures remain available for startup races/gates.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !fixture.0.lid_pn_cache.startup_finished_for_tests() {
+            tokio::task::yield_now().await;
+        }
+        // Provenance freezes under mutation before publishing loaded rows.
+        // Join that scope as well, rather than mistaking its flag for an ACK.
+        drop(fixture.0.lid_pn_cache.lock_mutation().await);
+    })
+    .await
+    .expect("default fixture mapping warmup must finish");
+    fixture
 }
 
 /// The same connected, Noise-framed fixture with a caller-owned backend for
@@ -597,6 +699,23 @@ pub(crate) async fn create_iq_test_client_with_runtime(
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
+    create_iq_test_client_with_runtime_and_config(
+        backend,
+        runtime,
+        crate::cache_config::CacheConfig::default(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn create_iq_test_client_with_runtime_and_config(
+    backend: Arc<dyn Backend>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
+    config: crate::cache_config::CacheConfig,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
     use crate::transport::mock::CapturingMockTransportFactory;
     use wacore::handshake::NoiseCipher;
 
@@ -609,6 +728,7 @@ pub(crate) async fn create_iq_test_client_with_runtime(
     let transport = factory.transport();
     let (client, _sync_rx) = Client::builder()
         .with_runtime_arc(runtime)
+        .with_cache_config(config)
         .with_persistence_manager(pm)
         .with_transport_factory_arc(Arc::new(factory))
         .with_http_client_arc(Arc::new(MockHttpClient))
@@ -647,7 +767,7 @@ pub mod log_capture {
     use std::sync::{LazyLock, Mutex, OnceLock};
 
     /// The targets tests assert on. A target absent from here is not buffered,
-    /// so [`Session::records_for`] would report it as silent - add it before
+    /// so [`Session::records_for`] would report it as silent — add it before
     /// asserting on it.
     const CAPTURED_TARGETS: &[&str] = &[
         "MessageQueue",
@@ -717,16 +837,16 @@ pub mod log_capture {
     /// Whether this process is running exactly one test, which is what makes an
     /// assertion about the buffer an assertion about the test that filled it.
     ///
-    /// The sink is process-wide and its targets are generic - half the suite
-    /// builds a client and disconnects it - so a sibling test running
+    /// The sink is process-wide and its targets are generic — half the suite
+    /// builds a client and disconnects it — so a sibling test running
     /// concurrently contributes records indistinguishable from the caller's.
     /// Serialising the *asserting* tests is not enough, because the siblings
     /// that pollute never ask for the lock. Isolation is the only guarantee
     /// that holds, so it is required rather than hoped for.
     ///
     /// `cargo nextest`, which is what CI runs, gives every test its own process
-    /// and says so in the environment. Everything else - a threaded
-    /// `cargo test --lib` above all - earns isolation by re-running in a child.
+    /// and says so in the environment. Everything else — a threaded
+    /// `cargo test --lib` above all — earns isolation by re-running in a child.
     fn runs_this_test_alone() -> bool {
         std::env::var_os(CHILD_MARKER).is_some() || std::env::var_os("NEXTEST").is_some()
     }
@@ -779,8 +899,8 @@ pub mod log_capture {
     /// What makes "nothing announced a reconnect" a statement about the test's
     /// own client is [`delegated_to_child`]: the assertions only ever run in a
     /// process running this one test, so nothing else can be logging. The lock
-    /// here covers the remaining case within such a process - a test that
-    /// itself asserts twice - and the empty buffer keeps a record from before
+    /// here covers the remaining case within such a process — a test that
+    /// itself asserts twice — and the empty buffer keeps a record from before
     /// the client existed out of the answer. Records are readable only through
     /// this, so there is no way to assert without both.
     pub struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
@@ -867,6 +987,8 @@ pub(crate) async fn answer_iq(
     request_id: &str,
     response: &Node,
 ) -> Arc<OwnedNodeRef> {
+    use crate::client::{ResponseWaiter, StreamedResponse};
+
     let sender = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(sender) = client.response_waiters_guard().remove(request_id) {
@@ -881,9 +1003,232 @@ pub(crate) async fn answer_iq(
     #[cfg(feature = "voip-control")]
     client.bind_pending_call_link_join_ack(&response.as_node_ref());
     let delivered = node_to_owned_ref(response);
-    // Test helper: the map only ever holds Iq waiters in these fixtures.
-    if let crate::client::ResponseWaiter::Iq(sender) = sender {
-        let _ = sender.send(delivered.clone());
+    match sender {
+        ResponseWaiter::Iq(sender) => {
+            let _ = sender.send(delivered.clone());
+        }
+        // This fixture already holds a tree, so use the same replay delivery
+        // as the receive path does for streaming IQs with a raw observer.
+        ResponseWaiter::Stream(sink) => sink(StreamedResponse::Node(&delivered)),
+        ResponseWaiter::Phash(_) | ResponseWaiter::GroupPhash(_, _) => {
+            panic!("answer_iq received a message acknowledgement waiter for {request_id}");
+        }
     }
     delivered
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+async fn primary_client_with_factory(
+    backend: Arc<dyn Backend>,
+    factory: Arc<dyn crate::transport::TransportFactory>,
+) -> Arc<Client> {
+    primary_client_with_factory_and_app_state_policy(backend, factory, None).await
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+async fn primary_client_with_factory_and_app_state_policy(
+    backend: Arc<dyn Backend>,
+    factory: Arc<dyn crate::transport::TransportFactory>,
+    app_state_policy: Option<crate::MobileAppStatePolicy>,
+) -> Arc<Client> {
+    primary_client_with_factory_and_identity_policy(
+        backend,
+        factory,
+        app_state_policy,
+        wacore::send::PrimaryDeviceIdentityPolicy::Omit,
+    )
+    .await
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+async fn primary_client_with_factory_and_identity_policy(
+    backend: Arc<dyn Backend>,
+    factory: Arc<dyn crate::transport::TransportFactory>,
+    app_state_policy: Option<crate::MobileAppStatePolicy>,
+    identity_policy: wacore::send::PrimaryDeviceIdentityPolicy,
+) -> Arc<Client> {
+    use crate::{ClockedRuntime, RegisteredMobileSession};
+    use wacore::mobile::{
+        MobileAppVersion, MobileDevice, MobileEnvironment, MobileLoginOptions, MobileLoginProfile,
+        MobileNoisePrologue, MobilePlatform, MobileSessionError, MobileTrust, RegistrationEndpoint,
+        RegistrationIdentity, TcpEndpoint,
+    };
+    use wacore::store::{DeviceCommand, MobileSessionBinding, StoredMobilePlatform};
+
+    struct NoHandshakeKeys;
+    impl crate::MobileEphemeralKeyProvider for NoHandshakeKeys {
+        fn generate(&self) -> Result<wacore::libsignal::protocol::KeyPair, MobileSessionError> {
+            panic!("startup fixture must never run a real handshake")
+        }
+    }
+    let clock = backend
+        .clock()
+        .cloned()
+        .expect("primary fixtures require an explicit backend clock");
+    let runtime: Arc<dyn wacore::runtime::Runtime> =
+        Arc::new(ClockedRuntime::new(Arc::new(TokioRuntime), clock));
+    let persistence = Arc::new(PersistenceManager::new(backend).await.unwrap());
+    let environment = MobileEnvironment::new(
+        "synthetic-startup",
+        RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
+        TcpEndpoint::new("mock.invalid", 5222).unwrap(),
+        MobileTrust::new([1; 32], [2; 32]).unwrap(),
+    )
+    .unwrap();
+    let device = persistence.get_device_snapshot();
+    let binding = MobileSessionBinding::new(
+        *environment.binding().as_bytes(),
+        device.mobile_identity_hash(),
+        StoredMobilePlatform::Android,
+        vec![],
+        None,
+    )
+    .unwrap();
+    let identity = RegistrationIdentity::from_public_keys(
+        device.identity_key.public_key.public_key_bytes(),
+        device.noise_key.public_key.public_key_bytes(),
+    );
+    if device.mobile_session.is_none() {
+        persistence
+            .process_command(DeviceCommand::SetMobileSessionBinding(binding))
+            .await;
+    }
+    persistence
+        .process_command(DeviceCommand::SetId(Some(
+            "15550000001@s.whatsapp.net".parse().unwrap(),
+        )))
+        .await;
+    let profile = MobileLoginProfile::new(
+        MobilePlatform::Android,
+        MobileAppVersion::parse("2.26.1").unwrap(),
+        MobileDevice::builder()
+            .manufacturer("Acme".into())
+            .device("Model".into())
+            .os_version("1".into())
+            .os_build_number("B1".into())
+            .phone_id("synthetic".into())
+            .locale_language("en".into())
+            .locale_country("GB".into())
+            .build(),
+    )
+    .unwrap();
+    let session = RegisteredMobileSession::new(
+        environment,
+        profile,
+        MobileLoginOptions::default(),
+        15550000001,
+        identity,
+        MobileNoisePrologue::new(3),
+        Arc::new(NoHandshakeKeys),
+    )
+    .unwrap()
+    .with_primary_identity_policy(identity_policy);
+    let session = match app_state_policy {
+        Some(policy) => session.with_app_state_policy(policy),
+        None => session,
+    };
+    persistence.flush().await.unwrap();
+    Client::builder()
+        .with_runtime_arc(runtime)
+        .with_persistence_manager(persistence)
+        .with_transport_factory_arc(factory)
+        .with_http_client(MockHttpClient)
+        .with_mobile_session(Arc::new(session))
+        .build()
+        .await
+        .unwrap()
+        .into_client()
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) fn primary_test_backend() -> Arc<wacore::store::InMemoryBackend> {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock))
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) async fn primary_startup_client_with_identity_policy(
+    policy: wacore::send::PrimaryDeviceIdentityPolicy,
+) -> Arc<Client> {
+    primary_client_with_factory_and_identity_policy(
+        primary_test_backend(),
+        Arc::new(MockTransportFactory::new()),
+        None,
+        policy,
+    )
+    .await
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) async fn primary_startup_client() -> Arc<Client> {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    primary_client_with_factory(
+        Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock)),
+        Arc::new(MockTransportFactory::new()),
+    )
+    .await
+}
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) async fn create_primary_iq_test_client_with_backend(
+    backend: Arc<dyn Backend>,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    create_primary_iq_test_client_with_app_state_policy(backend, None).await
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) async fn create_primary_iq_test_client_with_app_state_policy(
+    backend: Arc<dyn Backend>,
+    policy: Option<crate::MobileAppStatePolicy>,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    use crate::transport::mock::CapturingMockTransportFactory;
+    use wacore::handshake::NoiseCipher;
+    let factory = CapturingMockTransportFactory::new();
+    let transport = factory.transport();
+    let client =
+        primary_client_with_factory_and_app_state_policy(backend, Arc::new(factory), policy).await;
+    let socket = crate::socket::NoiseSocket::with_observers(
+        client.runtime.clone(),
+        transport.clone() as Arc<dyn crate::transport::Transport>,
+        NoiseCipher::new(&[0; 32]).unwrap(),
+        NoiseCipher::new(&[0; 32]).unwrap(),
+        crate::socket::noise_socket::SendObservers::with_stats(client.stats.clone())
+            .with_sent_frames(client.sent_frame_tap.clone()),
+    );
+    *client.noise_socket.lock().unwrap() = Some(Arc::new(socket));
+    client.set_connected_for_test(true);
+    client.set_driver_running_for_test(true, std::sync::atomic::Ordering::Release);
+    client.enter_live_mode_for_tests();
+    (client, transport)
+}
+
+/// A structurally valid session for tests of registration and address metadata.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn synthetic_serialized_session(
+    remote_registration: u32,
+    base: Option<&[u8]>,
+) -> Vec<u8> {
+    use buffa::Message as _;
+    let mut session = waproto::whatsapp::SessionStructure::default();
+    session.session_version = Some(3);
+    let mut local = vec![5];
+    local.extend_from_slice(&[0x11; 32]);
+    let mut remote = vec![5];
+    remote.extend_from_slice(&[0x22; 32]);
+    session.local_identity_public = Some(local);
+    session.remote_identity_public = Some(remote);
+    session.root_key = Some(vec![0x33; 32]);
+    session.previous_counter = Some(0);
+    session.local_registration_id = Some(0);
+    session.remote_registration_id = Some(remote_registration);
+    session.alice_base_key = base.map(<[u8]>::to_vec);
+    let mut record = waproto::whatsapp::RecordStructure::default();
+    record.current_session = buffa::MessageField::some(session);
+    record.encode_to_vec()
 }

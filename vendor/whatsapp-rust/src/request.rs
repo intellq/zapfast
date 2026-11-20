@@ -36,8 +36,8 @@ type IqSendFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Result<(), ClientE
 
 /// Runs once the request is on the wire and before the response is awaited.
 ///
-/// A caller that must hold a lock across the send - the waiter has to be in the
-/// map before the stanza leaves, or a fast response is dropped as unmatched -
+/// A caller that must hold a lock across the send — the waiter has to be in the
+/// map before the stanza leaves, or a fast response is dropped as unmatched —
 /// releases it here instead of holding it through the whole round trip. Boxed
 /// rather than generic for the same reason [`IqSendFuture`] is, and `None` on
 /// every other path costs nothing.
@@ -48,7 +48,7 @@ type IqOnSent<'a> = Box<dyn FnOnce() + 'a>;
 
 /// Removes a pending `response_waiters` entry when dropped.
 ///
-/// `send_and_wait_iq` can be cancelled mid-await - e.g. the losing side of a
+/// `send_and_wait_iq` can be cancelled mid-await — e.g. the losing side of a
 /// `futures::try_join!` is dropped the instant its sibling errors. Without this
 /// guard the registered waiter would linger in the map: the explicit cleanups
 /// only fired on the send-fail / timeout / shutdown paths, never on
@@ -91,7 +91,7 @@ enum PreparedIq {
     Encoded(Vec<u8>),
     /// Fallback: an `InfoQuery` from `build_iq`, still to be marshalled.
     /// Boxed to keep the enum small (`InfoQuery` is ~200 bytes vs the
-    /// fast-path `Vec`'s 24) - one alloc per fallback IQ, control-plane only.
+    /// fast-path `Vec`'s 24) — one alloc per fallback IQ, control-plane only.
     Query(Box<InfoQuery<'static>>),
 }
 
@@ -711,7 +711,7 @@ impl Client {
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             // Direct-encode fast path: skip the Node tree for hot IQ specs
-            // (e.g. PreKeyUploadSpec). Fixed 75s timeout - specs needing a
+            // (e.g. PreKeyUploadSpec). Fixed 75s timeout — specs needing a
             // custom timeout don't opt into this path.
             PreparedIq::Encoded(buf) => {
                 self.send_and_wait_iq(
@@ -740,8 +740,8 @@ impl Client {
     /// `send_fn` is type-erased (boxed) rather than a generic `F`: it's only
     /// awaited once, inline, and `execute<S>` would otherwise stamp out a
     /// fresh copy of this whole waiter/timeout body per IqSpec (the send
-    /// closure's type is distinct per `S`). One box allocation per IQ - all
-    /// control-plane, never the message hot path - collapses ~15 monomorphized
+    /// closure's type is distinct per `S`). One box allocation per IQ — all
+    /// control-plane, never the message hot path — collapses ~15 monomorphized
     /// copies into one.
     async fn send_and_wait_iq(
         &self,
@@ -858,7 +858,7 @@ impl Client {
             };
             cleanup_generation
         };
-        // RAII cleanup covers every exit below - including the waiting future
+        // RAII cleanup covers every exit below — including the waiting future
         // being dropped mid-await (cancellation), which the explicit paths
         // can't catch. So the send-fail / timeout / shutdown arms never remove
         // the waiter by hand; the guard does it on drop.
@@ -926,6 +926,46 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use wacore_binary::builder::NodeBuilder;
+
+    #[tokio::test]
+    async fn streaming_rejects_contextual_or_error_handling_specs_before_sending() {
+        struct GuardedSpec {
+            contextual: bool,
+            errors: bool,
+        }
+        impl wacore::iq::spec::IqSpec for GuardedSpec {
+            type Response = ();
+            fn build_iq(&self) -> super::InfoQuery<'static> {
+                unreachable!("a contextual contract must not build a streaming request")
+            }
+            fn parse_response(&self, _: &wacore_binary::NodeRef<'_>) -> anyhow::Result<()> {
+                unreachable!("a contextual contract must not reach the legacy parser")
+            }
+            fn uses_contextual_response(&self) -> bool {
+                self.contextual
+            }
+            fn handles_iq_errors(&self) -> bool {
+                self.errors
+            }
+        }
+        impl wacore::iq::spec::IqStreamSpec for GuardedSpec {
+            fn consume_response(
+                &self,
+                _: &mut wacore_binary::NodeStream<'_>,
+            ) -> anyhow::Result<()> {
+                unreachable!("a contextual contract must not reach the stream parser")
+            }
+        }
+        let client = crate::test_utils::create_test_client().await;
+        for (contextual, errors) in [(true, false), (false, true), (true, true)] {
+            let result = client
+                .execute_streaming(GuardedSpec { contextual, errors })
+                .await;
+            assert!(matches!(result, Err(IqError::EncodeError(_))));
+            assert!(client.response_waiters_guard().is_empty());
+            assert_eq!(client.stream_waiter_count.load(Ordering::Acquire), 0);
+        }
+    }
 
     #[tokio::test]
     async fn generated_message_id_retains_the_wire_format() {

@@ -6,7 +6,22 @@ use crate::client::{PhashWaiter, ResponseWaiter, StreamedResponse};
 use wacore::net::DisconnectReason;
 use wacore::stanza::wire_tags::StanzaTag;
 
-/// Non-error exits of [`Client::read_messages_loop`] - `ServerRecycle` keeps the
+/// Stanza-processing permits granted once the client is live (after the
+/// offline drain completes). Live traffic is latency-bound rather than
+/// backlog-bound, so this is generous.
+pub(crate) const MESSAGE_LIVE_PERMITS: usize = 64;
+
+/// What `with_stanza_permit_suspended` reports back to the suspended stanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermitSuspension {
+    /// Same connection: the stanza may keep processing its remaining payloads.
+    Resumed,
+    /// The connection was replaced while suspended: remaining payloads must be
+    /// abandoned unacked so the server redelivers them on the new connection.
+    Reconnected,
+}
+
+/// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
 /// routine reconnect path out of `Err`, so severity consumers (logs, error
 /// trackers) only fire for genuine failures.
 pub(crate) enum ReadLoopExit {
@@ -16,7 +31,7 @@ pub(crate) enum ReadLoopExit {
     ServerRecycle(DisconnectReason),
 }
 
-/// Genuine failures of [`Client::read_messages_loop`] - everything here is worth
+/// Genuine failures of [`Client::read_messages_loop`] — everything here is worth
 /// reporting loudly, unlike [`ReadLoopExit`].
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum ReadLoopError {
@@ -65,13 +80,11 @@ fn from_jid_matches(
     }
 }
 
-/// The wire shape the server uses for E2EE status updates, carrying the same
-/// payload as `<message from="status@broadcast">`.
 /// Stanzas that carry connection state, which an interceptor may not claim.
 ///
 /// `success` and `failure` settle authentication, `stream:error` drives
 /// shutdown and reconnection, and `ack` resolves the waiters a send is blocked
-/// on. Letting a consumer take one would not extend the client - it would leave
+/// on. Letting a consumer take one would not extend the client — it would leave
 /// it authenticated-but-unaware, or never reconnecting, or waiting forever on a
 /// send that already completed.
 ///
@@ -87,7 +100,7 @@ fn is_connection_critical(node: &wacore_binary::NodeRef<'_>) -> bool {
 /// A server-initiated ping, which this client owes a pong.
 ///
 /// Type-agnostic on an absent type, like WA Web's `handleIq`, but never a
-/// `type="result"`/`"error"` ping - that is a response to our own ping, and
+/// `type="result"`/`"error"` ping — that is a response to our own ping, and
 /// ponging it back is wrong.
 fn is_ping_request(node: &wacore_binary::NodeRef<'_>) -> bool {
     node.get_attr("type").is_none_or(|s| s.as_str() == "get")
@@ -97,8 +110,8 @@ fn is_ping_request(node: &wacore_binary::NodeRef<'_>) -> bool {
                 .is_some_and(|s| s.as_str() == "urn:xmpp:ping"))
 }
 
-fn is_status_broadcast_stanza(node: &wacore_binary::NodeRef<'_>) -> bool {
-    from_jid_matches(node, |jid| jid.is_status_broadcast())
+fn is_non_newsletter_status_stanza(node: &wacore_binary::NodeRef<'_>) -> bool {
+    !from_jid_matches(node, |jid| jid.is_newsletter())
 }
 
 /// Whether dispatch hands this stanza to the message handler, which queues it
@@ -107,7 +120,7 @@ fn is_status_broadcast_stanza(node: &wacore_binary::NodeRef<'_>) -> bool {
 /// when their lane lets go of them.
 fn reaches_message_handler(tag: Option<StanzaTag>, node: &wacore_binary::NodeRef<'_>) -> bool {
     tag == Some(StanzaTag::Message)
-        || (tag == Some(StanzaTag::Status) && is_status_broadcast_stanza(node))
+        || (tag == Some(StanzaTag::Status) && is_non_newsletter_status_stanza(node))
 }
 
 fn group_repair_time_left(
@@ -149,8 +162,8 @@ impl Client {
         bytes
     }
 
-    /// Read the current semaphore generation and Arc atomically under the mutex.
-    pub(crate) fn read_message_semaphore(&self) -> (u64, Arc<async_lock::Semaphore>) {
+    /// Read the current semaphore generation and pool atomically under the mutex.
+    pub(crate) fn read_message_semaphore(&self) -> (u64, MessagePermitSemaphore) {
         let guard = match self.message_processing_semaphore.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -164,16 +177,67 @@ impl Client {
     /// Replace the message processing semaphore and bump the generation counter.
     ///
     /// Both operations happen under the same mutex hold so readers always see
-    /// a consistent (generation, Arc) pair. Must be called from a non-async
+    /// a consistent (generation, pool) pair. Must be called from a non-async
     /// context or inside a scoped block (MutexGuard is !Send).
-    pub(crate) fn swap_message_semaphore(&self, permits: usize) {
+    fn install_message_semaphore(&self, pool: MessagePermitSemaphore) {
         let mut guard = match self.message_processing_semaphore.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = Arc::new(async_lock::Semaphore::new(permits));
+        *guard = pool;
         self.message_semaphore_generation
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Install the offline-drain semaphore: `offline_drain_permits` concurrent
+    /// stanzas, and a quiescence that takes all of them.
+    pub(crate) fn swap_to_drain_semaphore(&self) {
+        self.install_message_semaphore(MessagePermitSemaphore::drain(self.offline_drain_permits));
+    }
+
+    /// Install the live semaphore: `MESSAGE_LIVE_PERMITS` stanzas, single-permit
+    /// quiescence.
+    pub(crate) fn swap_to_live_semaphore(&self) {
+        self.install_message_semaphore(MessagePermitSemaphore::live(MESSAGE_LIVE_PERMITS));
+    }
+
+    /// Test-only generic swap: `permits` stanzas with single-permit quiescence.
+    /// `1` therefore still yields a fully serialized drain, matching the old
+    /// fixture semantics.
+    #[cfg(test)]
+    pub(crate) fn swap_message_semaphore(&self, permits: usize) {
+        self.install_message_semaphore(MessagePermitSemaphore::live(permits));
+    }
+
+    /// One permit acquire on `semaphore`, warning after 10s of waiting — a
+    /// stalled holder freezes every lane and sender with no other signal, so
+    /// surface long waits instead of hanging silently. The slow path keeps ONE
+    /// acquire future alive across warn ticks so the waiter never loses its
+    /// queue position.
+    async fn acquire_arc_with_warn(
+        &self,
+        semaphore: &Arc<async_lock::Semaphore>,
+    ) -> async_lock::SemaphoreGuardArc {
+        const PERMIT_WAIT_WARN: Duration = Duration::from_secs(10);
+        match semaphore.try_acquire_arc() {
+            Some(permit) => permit,
+            None => {
+                let acquire = semaphore.acquire_arc();
+                futures::pin_mut!(acquire);
+                let sleep = self.runtime.sleep(PERMIT_WAIT_WARN);
+                futures::pin_mut!(sleep);
+                match futures::future::select(&mut acquire, sleep).await {
+                    futures::future::Either::Left((permit, _)) => permit,
+                    futures::future::Either::Right(((), _)) => {
+                        warn!(
+                            "Message-processing permit not acquired after {PERMIT_WAIT_WARN:?} (drain_active={}); a stanza worker or drain flush may be stalled",
+                            self.inbound_commit_batch.is_active()
+                        );
+                        acquire.await
+                    }
+                }
+            }
+        }
     }
 
     /// Acquire one permit from the CURRENT message-processing semaphore.
@@ -184,32 +248,9 @@ impl Client {
     /// processing and the commit batcher: both must serialize on the same
     /// instance for the drain-flush safety argument to hold.
     pub(crate) async fn acquire_message_processing_permit(&self) -> async_lock::SemaphoreGuardArc {
-        // A holder stalling while the drain semaphore is at 1 permit freezes
-        // every lane and sender with no other signal - surface long waits
-        // instead of hanging silently. The slow path keeps ONE acquire future
-        // alive across warn ticks so the waiter never loses its queue position.
-        const PERMIT_WAIT_WARN: Duration = Duration::from_secs(10);
         loop {
-            let (generation, semaphore) = self.read_message_semaphore();
-            let permit = match semaphore.try_acquire_arc() {
-                Some(permit) => permit,
-                None => {
-                    let acquire = semaphore.acquire_arc();
-                    futures::pin_mut!(acquire);
-                    let sleep = self.runtime.sleep(PERMIT_WAIT_WARN);
-                    futures::pin_mut!(sleep);
-                    match futures::future::select(&mut acquire, sleep).await {
-                        futures::future::Either::Left((permit, _)) => permit,
-                        futures::future::Either::Right(((), _)) => {
-                            warn!(
-                                "Message-processing permit not acquired after {PERMIT_WAIT_WARN:?} (drain_active={}); a stanza worker or drain flush may be stalled",
-                                self.inbound_commit_batch.is_active()
-                            );
-                            acquire.await
-                        }
-                    }
-                }
-            };
+            let (generation, pool) = self.read_message_semaphore();
+            let permit = self.acquire_arc_with_warn(&pool.semaphore).await;
             if generation == self.message_semaphore_generation.load(Ordering::SeqCst) {
                 return permit;
             }
@@ -219,11 +260,72 @@ impl Client {
         }
     }
 
+    /// Acquire every permit the current pool's quiescence requires — all of
+    /// them on the drain pool (so no stanza is mid-decrypt while a batch flush
+    /// or mode transition persists the whole Signal cache), one on the live
+    /// pool. A pool-local mutex serializes collectors so they cannot retain
+    /// disjoint subsets forever. A generation swap mid-acquire drops the
+    /// partial hold and retries on the new pool.
+    pub(crate) async fn acquire_message_quiescence(&self) -> Vec<async_lock::SemaphoreGuardArc> {
+        loop {
+            let (generation, pool) = self.read_message_semaphore();
+            // Fairness of individual acquires cannot prevent two collectors
+            // from each retaining half the pool. Only one may collect at a time.
+            let _collector = pool.quiesce_lock.lock().await;
+            let mut permits = Vec::with_capacity(pool.quiesce_permits);
+            for _ in 0..pool.quiesce_permits {
+                permits.push(self.acquire_arc_with_warn(&pool.semaphore).await);
+            }
+            if generation == self.message_semaphore_generation.load(Ordering::SeqCst) {
+                return permits;
+            }
+            // Generation changed mid-acquire: drop the stale guards and retry
+            // with the new pool.
+            drop(permits);
+        }
+    }
+
+    /// Run `work` under the full drain quiescence from inside a stanza worker.
+    /// The worker's own permit is released first — holding it while waiting
+    /// for the rest would deadlock against every other stanza doing the same —
+    /// then all permits are taken, `work` runs, and one permit is reacquired
+    /// for the caller. The stanza's already-enqueued batch entries are safe to
+    /// expose this way: they ride the batch being flushed, so the release
+    /// cannot surface an uncommitted ratchet advance.
+    ///
+    /// Returns [`PermitSuspension::Reconnected`] when the connection was
+    /// replaced while suspended: the caller must abandon its remaining
+    /// payloads unacked so the server redelivers them.
+    pub(crate) async fn with_stanza_permit_suspended(
+        &self,
+        slot: &mut Option<async_lock::SemaphoreGuardArc>,
+        lane_generation: u64,
+        work: impl Future<Output = bool>,
+    ) -> (PermitSuspension, bool) {
+        drop(slot.take());
+        let quiescence = self.acquire_message_quiescence().await;
+        if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+            return (PermitSuspension::Reconnected, false);
+        }
+        let result = work.await;
+        drop(quiescence);
+        if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+            return (PermitSuspension::Reconnected, result);
+        }
+        *slot = Some(self.acquire_message_processing_permit().await);
+        let suspension = if self.connection_generation.load(Ordering::Acquire) == lane_generation {
+            PermitSuspension::Resumed
+        } else {
+            PermitSuspension::Reconnected
+        };
+        (suspension, result)
+    }
+
     /// Read until the connection ends, reporting how it ended.
     ///
     /// Deliberately NOT instrumented, on the same grounds as `keepalive_loop`
-    /// and `run`: a span opened here lives for the whole connection - days on a
-    /// long-lived session - so nothing exports until the disconnect, every
+    /// and `run`: a span opened here lives for the whole connection — days on a
+    /// long-lived session — so nothing exports until the disconnect, every
     /// per-frame span hangs off a parent that never closes, and any duration
     /// histogram over it measures uptime rather than work. The loop's entry and
     /// exit are events instead, and the per-frame spans (`wa.conn.node`,
@@ -235,7 +337,7 @@ impl Client {
         let outcome = self.read_messages_loop_inner().await;
         // The exit reason at the same level as the entry: with the span gone,
         // this is what pairs a loop that started with the connection that ended
-        // it. Severity stays with the callers - `drive_connection` decides
+        // it. Severity stays with the callers — `drive_connection` decides
         // which of these is worth an event and which is routine.
         match &outcome {
             Ok(ReadLoopExit::Expected) => {
@@ -257,7 +359,7 @@ impl Client {
         drop(rx_guard);
 
         // The noise socket is installed before this loop starts (connect_internal)
-        // and replaced only across reconnects, which tear this loop down first -
+        // and replaced only across reconnects, which tear this loop down first —
         // so resolve it once instead of locking the mutex per frame.
         let noise_socket = self
             .get_noise_socket()
@@ -312,14 +414,14 @@ impl Client {
                                     // Check if we should exit after processing (e.g., after 515 stream error)
                                     if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
                                         debug!("Expected disconnect signaled during frame processing. Exiting message loop.");
-                                        // The batch (this frame included - its counter
+                                        // The batch (this frame included — its counter
                                         // increment is below) must not vanish from the
                                         // wire counters on this exit path.
                                         self.stats.record_recv_batch_with(wire_bytes, frames_in_batch + 1, || self.runtime.monotonic_time());
                                         return Ok(ReadLoopExit::Expected);
                                     }
 
-                                    // Cooperative yield - frequency and behavior are runtime-defined.
+                                    // Cooperative yield — frequency and behavior are runtime-defined.
                                     frames_in_batch += 1;
                                     if frames_in_batch.is_multiple_of(self.runtime.yield_frequency())
                                         && let Some(yield_fut) = self.runtime.yield_now()
@@ -338,7 +440,7 @@ impl Client {
                             Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
                                 if !self.expected_session_disconnect(Ordering::Relaxed) {
                                     // A routine server recycle (clean EOF / normal close) is not
-                                    // an error - quiet log, Ok exit. A real transport error stays
+                                    // an error — quiet log, Ok exit. A real transport error stays
                                     // WARN + Err so it's never hidden behind reconnect noise.
                                     if reason.is_clean_shutdown() {
                                         info!("Connection closed by server ({reason}); reconnecting.");
@@ -351,7 +453,7 @@ impl Client {
                                     return Ok(ReadLoopExit::Expected);
                                 }
                             }
-                            // Event channel closed (no DisconnectReason available) - the
+                            // Event channel closed (no DisconnectReason available) — the
                             // transport task ended without reporting why. No reason means we
                             // can't prove it was a clean recycle, so it stays loud (WARN),
                             // matching the conservative `Unknown` rule in is_clean_shutdown.
@@ -776,8 +878,8 @@ impl Client {
         // Arc in this dispatcher while decryption starts. Besides removing an
         // atomic refcount pair, this lets a large uniquely-owned pkmsg donate
         // its receive buffer to authenticated in-place decryption. Newsletter
-        // and status messages keep the extra owner until their deferred ack is
-        // encoded, preserving the existing acknowledgement semantics.
+        // and status messages keep the extra owner for interceptor responses;
+        // built-in status processing owns its response after queue admission.
         let should_ack = self.should_ack(nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
 
@@ -812,7 +914,7 @@ impl Client {
             // A tag the client models but answers some other way gets nothing
             // here: a direct <message> draws a delivery <receipt>, an <iq>
             // draws an <iq type="result">, and a generic <ack class="message">
-            // is neither. Inventing one is worse than silence - whoever claimed
+            // is neither. Inventing one is worse than silence — whoever claimed
             // the stanza took on the reply. The tags `should_ack` covers are
             // unaffected; they were already answered above.
             //
@@ -871,6 +973,10 @@ impl Client {
                 self.handle_receipt_inline(node);
             }
             Some(StanzaTag::Message) => {
+                // Classic statuses share the result-driven response path with
+                // raw status stanzas. An enqueue ACK could precede cold props,
+                // decryption or a pending durable commit.
+                cancelled |= from_jid_matches(node.get(), |jid| jid.is_status_broadcast());
                 crate::handlers::message::MessageHandler::handle_inline_scoped(
                     self.clone(),
                     node,
@@ -881,7 +987,7 @@ impl Client {
             }
             // Differs from a `<message>` only in tag, so WA Web retags it and
             // runs the same pipeline.
-            Some(StanzaTag::Status) if is_status_broadcast_stanza(nr) => {
+            Some(StanzaTag::Status) if is_non_newsletter_status_stanza(nr) => {
                 crate::handlers::message::MessageHandler::handle_inline_scoped(
                     self.clone(),
                     node,
@@ -889,6 +995,9 @@ impl Client {
                     Some(NotificationScope::new(generation, shutdown)),
                 )
                 .await;
+                // The processing result owns the response. Intercepted status
+                // stanzas still use the earlier deferred-ACK path.
+                cancelled = true;
             }
             _ => {
                 let handled = self
@@ -920,7 +1029,7 @@ impl Client {
     /// Offer a stanza to the registered interceptors.
     ///
     /// Returns whether one took it. The first to claim the stanza wins, so an
-    /// interceptor registered earlier can shadow a later one - registration
+    /// interceptor registered earlier can shadow a later one — registration
     /// order is the priority order.
     fn intercept_stanza(
         self: &Arc<Self>,
@@ -954,7 +1063,8 @@ impl Client {
     /// rest depends on, and `ib` sets up offline-sync tracking before the batch
     /// arrives. message and status@broadcast only enqueue here, and a spawned
     /// enqueue could put a group message ahead of the pkmsg that establishes its
-    /// session. Acks and receipts qualify only while nothing observes them.
+    /// session. Non-newsletter statuses use that same queue. Acks and receipts
+    /// qualify only while nothing observes them.
     pub(crate) fn processes_inline(&self, node: &wacore_binary::NodeRef<'_>) -> bool {
         match StanzaTag::try_from(node.tag.as_ref()) {
             Ok(
@@ -964,7 +1074,7 @@ impl Client {
                 | StanzaTag::Message
                 | StanzaTag::InfoBanner,
             ) => true,
-            Ok(StanzaTag::Status) => is_status_broadcast_stanza(node),
+            Ok(StanzaTag::Status) => is_non_newsletter_status_stanza(node),
             Ok(StanzaTag::Notification) => self.queues_group_notification(node),
             Ok(StanzaTag::Receipt) => {
                 !self.synchronous_ack
@@ -985,9 +1095,8 @@ impl Client {
         }
     }
 
-    /// Answering nothing leaves the stanza in the offline queue forever, which
-    /// is how an unhandled `<status>` kept recycling the stream. Returns whether
-    /// a nack was queued; one without `id`/`from` would have nothing to address.
+    /// Reject an unmodeled stanza when `id` and `from` allow addressing a reply.
+    /// Returns whether a NACK was queued.
     fn nack_unrecognized_stanza(self: &Arc<Self>, node: &wacore_binary::NodeRef<'_>) -> bool {
         if node.get_attr("id").is_none() || node.get_attr("from").is_none() {
             return false;
@@ -1005,13 +1114,9 @@ impl Client {
     /// `<receipt>`. Failure paths (retry/backfill/nack) emit `<ack>` from
     /// their dedicated handlers, not via this gate.
     ///
-    /// status@broadcast is included as a fallback: drop paths in
-    /// `process_group_enc_batch` (expired status, missing sender key, generic
-    /// decrypt error) intentionally skip the delivery receipt to avoid
-    /// inflating the server-side offline counter for messages we'll never
-    /// process. Without the transport `<ack>` from this gate, the server
-    /// would redeliver indefinitely. WA Web emits `<receipt class="status">`
-    /// in the success path on top of this; the duplicate is tolerated.
+    /// Status responses remain reserved here for claimed interceptors. The
+    /// built-in message handler cancels this generic ACK for both status
+    /// formats and selects a response after processing, like WA Web.
     pub(crate) fn should_ack(&self, node: &wacore_binary::NodeRef<'_>) -> bool {
         if node.get_attr("id").is_none() || node.get_attr("from").is_none() {
             return false;
@@ -1021,7 +1126,7 @@ impl Client {
             Ok(StanzaTag::Message) => {
                 from_jid_matches(node, |j| j.is_newsletter() || j.is_status_broadcast())
             }
-            Ok(StanzaTag::Status) => is_status_broadcast_stanza(node),
+            Ok(StanzaTag::Status) => is_non_newsletter_status_stanza(node),
             _ => false,
         }
     }
@@ -1064,7 +1169,7 @@ impl Client {
         drop(node);
         let tx = self
             .inbound_queues()
-            .ack_queue
+            .ack_queue()
             .get_or_init(|| self.start_transport_ack_worker());
         let mut lease = crate::inbound_queue::reserve(&self.inbound_queues().ack, bytes.capacity());
         for _ in 0..crate::inbound_queue::SATURATION_RETRY_TURNS {
@@ -1089,11 +1194,11 @@ impl Client {
             return;
         };
         if tx
-            .try_send(crate::inbound_queue::QueuedAck {
+            .try_send(Box::new(crate::inbound_queue::QueuedAck {
                 bytes: crate::inbound_queue::retain_ack(bytes, lease),
                 flush: guard,
                 shutdown: shutdown.clone(),
-            })
+            }))
             .is_err()
         {
             warn!("Transport ACK queue exhausted; recycling connection");
@@ -1128,8 +1233,8 @@ impl Client {
     /// client alive.
     fn start_transport_ack_worker(
         self: &Arc<Self>,
-    ) -> async_channel::Sender<crate::inbound_queue::QueuedAck> {
-        let (tx, rx) = async_channel::bounded::<crate::inbound_queue::QueuedAck>(
+    ) -> async_channel::Sender<Box<crate::inbound_queue::QueuedAck>> {
+        let (tx, rx) = async_channel::bounded::<Box<crate::inbound_queue::QueuedAck>>(
             crate::inbound_queue::ACK_QUEUE_ITEMS,
         );
         let rx = crate::inbound_queue::DrainingReceiver(rx);
@@ -1153,11 +1258,11 @@ impl Client {
                 // so its batching only fired when some *other* producer
                 // happened to interleave. `try_recv` only: this never waits
                 // for work that has not arrived.
-                batch.push(first);
+                batch.push(*first);
                 while batch.len() < Self::MAX_ACK_BURST
                     && let Ok(next) = rx.try_recv()
                 {
-                    batch.push(next);
+                    batch.push(*next);
                 }
 
                 // The queue is still drained, exactly as the
@@ -1443,6 +1548,36 @@ impl Client {
             }
         };
 
+        // Primary sessions own their profile; they do not receive the Web
+        // companion's setting_pushName bootstrap. Only seed an absent local
+        // name so a reconnect cannot overwrite a newer local rename.
+        let primary_display_name = self
+            .is_mobile_primary()
+            .then(|| node.get_attr("display_name").map(|name| name.to_string()))
+            .flatten();
+        #[cfg(feature = "mobile-core")]
+        let primary_account = self
+            .is_mobile_primary()
+            .then(|| {
+                node.get_optional_child("device-identity")
+                    .and_then(wacore_binary::NodeRef::content_bytes)
+                    .map(|bytes| {
+                        let device = self.persistence_manager.get_device_snapshot();
+                        let own = device.pn.as_ref().ok_or("missing primary account")?;
+                        let identity: &[u8; 32] = device.identity_key.public_key.public_key_bytes();
+                        let profile = self
+                            .mobile_session
+                            .as_ref()
+                            .ok_or("missing primary session profile")?
+                            .self_identity_profile();
+                        wacore::mobile::primary::validate_primary_account_identity_with_profile(
+                            bytes, identity, own, profile,
+                        )
+                        .map(Box::new)
+                        .map_err(|_| "invalid primary success device identity")
+                    })
+            })
+            .flatten();
         let client_clone = self.clone();
         let task_generation = current_generation;
         #[cfg(feature = "bench-harness")]
@@ -1450,11 +1585,50 @@ impl Client {
         self.runtime.spawn_detached(Box::pin(async move {
             #[cfg(feature = "bench-harness")]
             let mut _startup_task = startup_task;
+            if client_clone.connection_generation.load(Ordering::SeqCst) != task_generation {
+                return;
+            }
+            #[cfg(feature = "mobile-core")]
+            match primary_account {
+                Some(Ok(account)) => {
+                    client_clone
+                        .persistence_manager
+                        .process_command(DeviceCommand::SetAccount(Some(*account)))
+                        .await;
+                }
+                Some(Err(error)) => {
+                    warn!("Primary startup rejected server device identity: {error}");
+                    Box::pin(client_clone.reject_primary_identity(task_generation)).await;
+                    return;
+                }
+                None => {}
+            }
+            if let Some(name) = primary_display_name
+                && client_clone.persistence_manager.get_device_snapshot().push_name.is_empty()
+            {
+                client_clone
+                    .persistence_manager
+                    .process_command(DeviceCommand::SetPushName(name))
+                    .await;
+            }
             // Update LID if changed (moved here to avoid blocking the read loop
             // on Device snapshot + write lock).
             if let Some(lid) = lid_from_server {
                 let device_snapshot =
                     client_clone.persistence_manager.get_device_snapshot();
+                // The tracing-expanded migration future must not inflate
+                // the task retained throughout the offline drain.
+                if client_clone.is_mobile_primary()
+                    && let Some(pn) = device_snapshot.pn.as_ref()
+                    && let Err(error) = Box::pin(client_clone.add_lid_pn_mapping(
+                        lid.user.as_str(),
+                        pn.user.as_str(),
+                        wacore::types::lid_pn::LearningSource::Other,
+                    ))
+                    .await
+                {
+                    warn!("Failed to persist primary own-account LID mapping: {error}");
+                }
                 if device_snapshot.lid.as_ref() != Some(&lid) {
                     debug!("Updating LID from server to '{}'", lid.observe());
                     client_clone
@@ -1467,7 +1641,7 @@ impl Client {
             // WA Web bumps `lc` after each successful auth (Start/Backend.js
             // listener on `onOpenSocketStream`). The Comms `onConnect` handler
             // gates the trigger on `isRegistered()`, so the bump only happens
-            // for already-paired logins - never during the pairing XX
+            // for already-paired logins — never during the pairing XX
             // handshake. We mirror that by skipping when `device.pn` is None.
             let already_paired = client_clone
                 .persistence_manager
@@ -1500,7 +1674,8 @@ impl Client {
             // Check if we need initial app state sync (empty pushname indicates fresh pairing
             // where pushname will come from app state sync's setting_pushName mutation)
             let device_snapshot = client_clone.persistence_manager.get_device_snapshot();
-            let needs_pushname_from_sync = device_snapshot.push_name.is_empty();
+            let mobile_primary = client_clone.is_mobile_primary();
+            let needs_pushname_from_sync = !mobile_primary && device_snapshot.push_name.is_empty();
             if needs_pushname_from_sync {
                 debug!("Push name is empty - will be set from app state sync (setting_pushName)");
             }
@@ -1516,6 +1691,26 @@ impl Client {
             }
 
             check_generation!();
+            #[cfg(feature = "mobile-core")]
+            if let Some(session) = &client_clone.mobile_session {
+                if let Err(error) = client_clone
+                    .ensure_primary_app_state_key(session.app_state_key())
+                    .await
+                {
+                    warn!("Primary startup cannot initialize authoritative app-state: {error}");
+                    Box::pin(client_clone.fail_primary_app_state_startup(task_generation)).await;
+                    return;
+                }
+                check_generation!();
+                // The primary's validated durable key is its own bootstrap
+                // material. It must not wait for a companion key-share from itself.
+                client_clone
+                    .initial_app_state_keys_received
+                    .store(true, Ordering::Release);
+                client_clone.initial_keys_synced_notifier.notify(usize::MAX);
+            }
+
+            check_generation!();
             client_clone.send_unified_session().await;
 
             check_generation!();
@@ -1524,12 +1719,12 @@ impl Client {
                 return;
             }
             // WA Web PassiveTasks: the pre-key upload is a passive task, not a gate
-            // on going active - it only publishes keys for peers' FUTURE sessions
+            // on going active — it only publishes keys for peers' FUTURE sessions
             // (the offline backlog uses keys we already hold, and a fresh device's
             // server pool is empty). Awaiting it here just delayed offline delivery,
             // so spawn it like RotateKeyJob below.
             // Pre-key upload then RotateKeyJob, ordered on ONE detached task.
-            // Both re-declare the signed pre-key to the server - the upload bundles
+            // Both re-declare the signed pre-key to the server — the upload bundles
             // the CURRENT one with its one-time keys, rotation uploads a freshly
             // promoted one. Run as two independent tasks they can overlap, and if
             // rotation lands first, the upload (built from a pre-rotation snapshot)
@@ -1552,12 +1747,13 @@ impl Client {
                         return;
                     }
 
-                    // Diagnostics only - it reads two session rows and logs what it
+                    // Diagnostics only — it reads two session rows and logs what it
                     // found, establishing nothing (the PN→LID migration is lazy, on
                     // the first message). It used to sit between `<success>` and the
                     // `set_passive(false)` that gates offline delivery, where its two
                     // serial DB reads delayed the backlog for a log line.
-                    if let Err(e) = key_client.log_primary_phone_session_state().await
+                    if !key_client.is_mobile_primary()
+                        && let Err(e) = key_client.log_primary_phone_session_state().await
                         && !key_client.is_shutting_down()
                     {
                         warn!(target: "Client/PDO", "Failed to check the primary-phone session on login: {e:?}");
@@ -1595,6 +1791,19 @@ impl Client {
                 && !client_clone.is_shutting_down()
             {
                 warn!("Failed to send post-connect active IQ: {e:?}");
+            }
+
+            // Primary references announce availability immediately after active,
+            // before draining offline messages. A companion instead waits for
+            // its app-state profile bootstrap below. Preserve the host's manual
+            // presence policy through the shared presence API.
+            if mobile_primary {
+                check_generation!();
+                match Box::pin(client_clone.send_automatic_available()).await {
+                    Ok(true) => debug!("Primary initial presence sent successfully."),
+                    Ok(false) => {}
+                    Err(e) => warn!("Failed to send primary initial presence: {e:?}"),
+                }
             }
 
             // === Wait for offline sync to complete ===
@@ -1726,7 +1935,18 @@ impl Client {
             check_generation!();
 
             let flag_set = client_clone.needs_initial_full_sync.is_armed();
-            let needs_initial_sync = flag_set || needs_pushname_from_sync;
+            // The authoritative profile owns its baseline; the explicit
+            // SnapshotCompatible profile retains the shared bootstrap exchange.
+            // Peer snapshot recovery still rejects a primary asking itself.
+            #[cfg(feature = "mobile-core")]
+            let snapshot_bootstrap = client_clone.mobile_session.as_ref().is_some_and(|session| {
+                session.app_state_policy()
+                    == Some(crate::MobileAppStatePolicy::SnapshotCompatible)
+            });
+            #[cfg(not(feature = "mobile-core"))]
+            let snapshot_bootstrap = false;
+            let needs_initial_sync =
+                (!mobile_primary || snapshot_bootstrap) && (flag_set || needs_pushname_from_sync);
 
             if needs_initial_sync {
                 // Boxed, and the arm behind its own `async fn`, because a Rust
@@ -1734,7 +1954,7 @@ impl Client {
                 // inlined here, the fresh-pairing arm's watchdog handle,
                 // key-share listener, batched-sync future, outcome and plan
                 // added ~7 KB to a task that is spawned on every connection and
-                // stays parked through the whole offline drain - for a branch
+                // stays parked through the whole offline drain — for a branch
                 // that runs once per device lifetime.
                 Box::pin(client_clone.run_initial_app_state_sync(
                     task_generation,
@@ -1748,7 +1968,7 @@ impl Client {
                 // === Reconnection path ===
                 // Pushname is already known, send presence and Connected immediately.
                 let device_snapshot = client_clone.persistence_manager.get_device_snapshot();
-                if !device_snapshot.push_name.is_empty() {
+                if !mobile_primary && !device_snapshot.push_name.is_empty() {
                     match client_clone.send_automatic_available().await {
                         Ok(true) => debug!("Initial presence sent successfully."),
                         Ok(false) => {}
@@ -1769,11 +1989,85 @@ impl Client {
         }));
     }
 
+    /// A local bootstrap failure is retryable; retire only its authenticated socket.
+    #[cfg(feature = "mobile-core")]
+    async fn fail_primary_app_state_startup(self: &Arc<Self>, generation: u64) {
+        let transport = {
+            let _publish = self.connection_publish.lock().await;
+            let transport = self.transport.lock().await.clone();
+            let failed = self.session_state.transition(Ordering::SeqCst, |state| {
+                if state.snapshot().generation().get() != generation {
+                    return false;
+                }
+                state.invalidate_authentication();
+                self.session_state
+                    .status
+                    .fetch_or(SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
+                true
+            });
+            if !failed {
+                return;
+            }
+            // The driver consumes the local outcome before cleanup, then reports
+            // it after clearing connection state through its normal event path.
+            self.notify_connection_shutdown();
+            transport
+        };
+        if let Some(transport) = transport {
+            let _ = rt_timeout(
+                &*self.runtime,
+                Self::TRANSPORT_CLOSE_TIMEOUT,
+                transport.disconnect(),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    async fn reject_primary_identity(self: &Arc<Self>, generation: u64) {
+        let transport = {
+            let _publish = self.connection_publish.lock().await;
+            if self.connection_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            // Capture this transport before releasing publication. A replacement
+            // installed during the bounded close must not be closed in its place.
+            let transport = self.transport.lock().await.clone();
+            // Cleanup advances the generation under this same lifecycle lock,
+            // without taking connection_publish. Revalidate after transport capture
+            // and commit the terminal verdict atomically with that generation.
+            let rejected = self.session_state.transition(Ordering::SeqCst, |state| {
+                if state.snapshot().generation().get() != generation {
+                    return false;
+                }
+                self.record_protocol_terminal_reason(
+                    ProtocolTerminalReason::InvalidPrimaryIdentity,
+                );
+                state.forbid_reconnect();
+                state.invalidate_authentication();
+                true
+            });
+            if !rejected {
+                return;
+            }
+            self.notify_connection_shutdown();
+            transport
+        };
+        if let Some(transport) = transport {
+            let _ = rt_timeout(
+                &*self.runtime,
+                Self::TRANSPORT_CLOSE_TIMEOUT,
+                transport.disconnect(),
+            )
+            .await;
+        }
+    }
+
     /// The fresh-pairing arm of the post-login sequence: await the critical
     /// app-state collections (WA Web's `syncCriticalData`) under a 180 s
     /// watchdog, then hand the rest to a background sync.
     ///
-    /// Its own `async fn` so the caller can box it - see the call site in
+    /// Its own `async fn` so the caller can box it — see the call site in
     /// [`Self::handle_success`]. Returning early here is what returning from
     /// the post-login task was before the extraction: nothing follows this arm.
     async fn run_initial_app_state_sync(
@@ -1831,7 +2125,7 @@ impl Client {
             #[cfg(feature = "bench-harness")]
             let _startup_task = timeout_startup;
             timeout_client.runtime.sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS)).await;
-            // Check generation - if connection was replaced, this timeout is stale
+            // Check generation — if connection was replaced, this timeout is stale
             if timeout_client.connection_generation.load(Ordering::SeqCst)
                 != timeout_generation
             {
@@ -1849,7 +2143,7 @@ impl Client {
                      Reconnecting to retry."
                 );
                 // WhatsApp Web does socketLogout here which clears device identity.
-                // We reconnect instead - preserving credentials and keeping the
+                // We reconnect instead — preserving credentials and keeping the
                 // run loop active so auto-reconnect can retry the sync.
                 timeout_client.reconnect_immediately().await;
             }
@@ -1857,7 +2151,7 @@ impl Client {
 
         // Brief grace for the auto-shared key that the primary sends at pairing
         // (the WA Web primary path). The listener is registered before the flag
-        // check because the notifier is not sticky - a key-share landing in the
+        // check because the notifier is not sticky — a key-share landing in the
         // load→listen gap would otherwise be missed. This wait is only an
         // optimization to avoid a redundant explicit key request in the common
         // fast case; if the key is late (heavy history sync) or never
@@ -2420,7 +2714,7 @@ impl Client {
                     self.apply_reconnect_penalty(5);
                     // Not fidelity: WA Web (Handle/StreamError.js) special-cases
                     // only 500..600, so 429 is indistinguishable from any other
-                    // reconnect there - survivable because a human watches the UI.
+                    // reconnect there — survivable because a human watches the UI.
                     // An embedder has none, so report the rate limit through
                     // `StreamError`. Dispatched after the stores so a handler
                     // sees the rate-limited session.
@@ -2440,7 +2734,7 @@ impl Client {
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
                     // code (e.g. <ack/>): treat as informational so we don't trigger reconnect
-                    // storms. is_logged_in stays true on purpose - whatsmeow clears it eagerly,
+                    // storms. is_logged_in stays true on purpose — whatsmeow clears it eagerly,
                     // but here is_fully_ready() gates prekey uploads and we want them to keep
                     // working while the socket is still alive. Severity is warn!, not error!,
                     // because the connection is intentionally preserved.
@@ -2517,15 +2811,15 @@ impl Client {
         }
         // Announced after the classification, not before it. This notify is what
         // wakes work parked in `await_connection`, and that work answers by
-        // reading the state - so announcing first offers it the state of a
+        // reading the state — so announcing first offers it the state of a
         // client that has not yet decided, and the decision that follows makes
         // no sound of its own. Nothing awaits between the stores and here, so
         // the pair is what a waiter observes.
         self.notify_connection_shutdown();
 
         // Every branch below keeps the stanza on its event. The server states
-        // things here exactly once - an account lock's one-time `appeal_token`,
-        // a ban's support URL - and a `warn!` line is not a delivery channel.
+        // things here exactly once — an account lock's one-time `appeal_token`,
+        // a ban's support URL — and a `warn!` line is not a delivery channel.
         if reason.is_logged_out() {
             // `location` (e.g. "rva") is a routing token, not the cause.
             warn!(
@@ -2616,11 +2910,7 @@ impl Client {
             return true;
         }
 
-        if pair::handle_iq_scoped(self, node, shutdown).await {
-            return true;
-        }
-
-        false
+        pair::handle_iq_scoped(self, node, shutdown).await
     }
 
     pub(crate) fn update_server_time_offset(&self, node: &wacore_binary::NodeRef<'_>) {
@@ -2631,13 +2921,559 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    /// Compare this diagnostic on the exact base and head with identical flags.
+    /// It constructs futures without polling them or opening a network session.
+    #[tokio::test]
+    #[ignore = "layout diagnostic: run on base and head with --ignored --nocapture"]
+    async fn audit_connected_retention_future_layouts() {
+        use std::mem::{size_of, size_of_val};
+        let client = crate::test_utils::create_test_client().await;
+        let shutdown = client.connection_shutdown_signal();
+        let node = crate::test_utils::node_to_owned_ref(&NodeBuilder::new("iq").build());
+        println!(
+            "QueueBudgets: {} bytes",
+            size_of::<crate::inbound_queue::QueueBudgets>()
+        );
+        println!(
+            "read_messages_loop: {} bytes",
+            size_of_val(&client.read_messages_loop())
+        );
+        println!(
+            "read_messages_loop_inner: {} bytes",
+            size_of_val(&client.read_messages_loop_inner())
+        );
+        println!(
+            "process_node_scoped: {} bytes",
+            size_of_val(&client.process_node_scoped(node.clone(), &shutdown, false))
+        );
+        println!(
+            "dispatch_node_scoped: {} bytes",
+            size_of_val(&client.dispatch_node_scoped(node, &shutdown, Some(StanzaTag::Iq), 0))
+        );
+        let reader_client = client.clone();
+        let reader = async move {
+            let connection = reader_client.connect().await?;
+            connection.read_until_disconnected().await;
+            Ok::<(), ConnectError>(())
+        };
+        println!(
+            "connected fixture reader task: {} bytes",
+            size_of_val(&reader)
+        );
+        drop(reader);
+        let primary = Jid::pn("12025550189");
+        println!(
+            "ensure_adv_account_identity: {} bytes",
+            size_of_val(&client.ensure_adv_account_identity(&primary))
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[cfg(feature = "mobile-core")]
+    use crate::test_utils::primary_startup_client;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_success_seeds_profile_but_cannot_be_ready_without_its_authoritative_key() {
+        let client = primary_startup_client().await;
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        client.set_connected_for_test(true);
+        let success = NodeBuilder::new("success")
+            .attr("display_name", "Synthetic primary")
+            .attr("lid", "10000000001@lid")
+            .build();
+        client.handle_success(&success.as_node_ref()).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let device = client.persistence_manager.get_device_snapshot();
+        assert_eq!(device.push_name, "Synthetic primary");
+        assert_eq!(device.lid.as_ref().unwrap().user.as_str(), "10000000001");
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_lid_mapping("10000000001")
+                .await
+                .unwrap()
+                .unwrap()
+                .phone_number,
+            "15550000001"
+        );
+        assert!(
+            !client.is_logged_in(),
+            "unusable primary startup must end authentication"
+        );
+        assert!(client.auto_reconnect_enabled());
+        assert!(client.connection_shutdown_signal().is_fired());
+        assert!(
+            events
+                .events()
+                .iter()
+                .all(|event| !matches!(&**event, Event::Connected(_)))
+        );
+        client.notify_connection_shutdown();
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_success_does_not_persist_an_unverified_server_identity() {
+        let client = primary_startup_client().await;
+        let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
+        *client.transport.lock().await =
+            Some(transport.clone() as Arc<dyn crate::transport::Transport>);
+        client.set_connected_for_test(true);
+        let success = NodeBuilder::new("success")
+            .attr("display_name", "Unverified profile")
+            .children([NodeBuilder::new("device-identity")
+                .bytes(vec![0xff])
+                .build()])
+            .build();
+        client.handle_success(&success.as_node_ref()).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let device = client.persistence_manager.get_device_snapshot();
+        assert!(device.account.is_none());
+        assert!(device.push_name.is_empty());
+        assert!(!client.is_logged_in());
+        assert!(!client.auto_reconnect_enabled());
+        assert!(client.connection_shutdown_signal().is_fired());
+        assert_eq!(transport.disconnects_started(), 1);
+        assert_eq!(
+            *client.protocol_terminal_reason.lock().unwrap(),
+            Some(ProtocolTerminalReason::InvalidPrimaryIdentity)
+        );
+        client.notify_connection_shutdown();
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[derive(Default)]
+    struct PrimaryStartupCloseRecorder {
+        closes: AtomicUsize,
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl crate::transport::Transport for PrimaryStartupCloseRecorder {
+        async fn send(&self, _data: bytes::Bytes) -> Result<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_app_state_backend_failure_recycles_authenticated_socket() {
+        let (mut backend, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        backend.backend = crate::test_utils::primary_test_backend();
+        let fail = Arc::new(AtomicBool::new(false));
+        backend.fail_before_method = Some(("get_latest_sync_key_id", fail.clone()));
+        let (client, _) =
+            crate::test_utils::create_primary_iq_test_client_with_backend(Arc::new(backend)).await;
+        let transport = Arc::new(PrimaryStartupCloseRecorder::default());
+        *client.transport.lock().await =
+            Some(transport.clone() as Arc<dyn crate::transport::Transport>);
+        struct ClearedStateObserver {
+            client: std::sync::Weak<Client>,
+            observed: AtomicBool,
+        }
+        impl wacore::types::events::EventHandler for ClearedStateObserver {
+            fn handle_event(&self, event: Arc<Event>) {
+                if matches!(&*event, Event::Disconnected(_)) {
+                    let client = self.client.upgrade().unwrap();
+                    assert!(!client.is_socket_connected());
+                    assert!(!client.is_logged_in());
+                    self.observed.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let observer = Arc::new(ClearedStateObserver {
+            client: Arc::downgrade(&client),
+            observed: AtomicBool::new(false),
+        });
+        client.subscribe_handler(observer.clone()).detach();
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        fail.store(true, Ordering::Relaxed);
+        let success = NodeBuilder::new("success").build();
+        client.handle_success(&success.as_node_ref()).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while transport.closes.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed bootstrap must close its authenticated transport");
+        assert!(!client.is_logged_in());
+        assert!(client.auto_reconnect_enabled());
+        assert!(client.connection_shutdown_signal().is_fired());
+        assert!(client.protocol_terminal_reason.lock().unwrap().is_none());
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+        let reason = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.connection_for_test().read_until_disconnected(),
+        )
+        .await
+        .expect("driver must complete normal cleanup after bootstrap failure");
+        assert_eq!(
+            reason,
+            Some(DisconnectReason::PrimaryAppStateInitializationFailed)
+        );
+        assert!(observer.observed.load(Ordering::SeqCst));
+        assert!(client.auto_reconnect_enabled());
+        let observed = events.events();
+        assert!(observed.iter().any(|event| matches!(
+            &**event,
+            Event::Disconnected(disconnected)
+                if disconnected.reason == DisconnectReason::PrimaryAppStateInitializationFailed
+        )));
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(&**event, Event::Connected(_)))
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn retired_primary_app_state_failure_cannot_affect_replacement() {
+        let client = primary_startup_client().await;
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        let transport = Arc::new(PrimaryStartupCloseRecorder::default());
+        *client.transport.lock().await =
+            Some(transport.clone() as Arc<dyn crate::transport::Transport>);
+        client.set_connected_for_test(true);
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let capture = client.transport.lock().await;
+        let mut failure = Box::pin(client.fail_primary_app_state_startup(generation));
+        assert!(futures::poll!(failure.as_mut()).is_pending());
+        // Retirement uses the same lifecycle lock as the helper's transition.
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        let shutdown = client.connection_shutdown_signal();
+        let reconnect = client.auto_reconnect_enabled();
+        drop(capture);
+        failure.await;
+        assert!(!shutdown.is_fired());
+        assert!(client.is_socket_connected());
+        assert_eq!(client.auto_reconnect_enabled(), reconnect);
+        assert!(client.protocol_terminal_reason.lock().unwrap().is_none());
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 0);
+        assert!(events.events().is_empty());
+        assert_eq!(
+            client.session_state.status.load(Ordering::Relaxed)
+                & SessionState::PRIMARY_APP_STATE_FAILURE,
+            0
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn expected_disconnect_suppresses_primary_app_state_failure_event() {
+        let client = primary_startup_client().await;
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        client.fail_primary_app_state_startup(generation).await;
+        client.expect_session_disconnect();
+        let reason = client.connection_for_test().read_until_disconnected().await;
+        assert_eq!(reason, None);
+        assert!(
+            !events
+                .events()
+                .iter()
+                .any(|event| matches!(&**event, Event::Disconnected(_)))
+        );
+        assert_eq!(
+            client.session_state.status.load(Ordering::Relaxed)
+                & SessionState::PRIMARY_APP_STATE_FAILURE,
+            0
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_app_state_outcome_is_cleared_by_generation_retirement() {
+        let client = primary_startup_client().await;
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        client.fail_primary_app_state_startup(generation).await;
+        assert_ne!(
+            client.session_state.status.load(Ordering::Relaxed)
+                & SessionState::PRIMARY_APP_STATE_FAILURE,
+            0
+        );
+        client.advance_session_generation();
+        assert_eq!(
+            client.session_state.status.load(Ordering::Relaxed)
+                & SessionState::PRIMARY_APP_STATE_FAILURE,
+            0
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn retired_primary_identity_failure_cannot_close_a_replacement() {
+        let client = primary_startup_client().await;
+        let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
+        *client.transport.lock().await =
+            Some(transport.clone() as Arc<dyn crate::transport::Transport>);
+        client.set_generation_for_test(2, Ordering::Release);
+        let shutdown = client.connection_shutdown_signal();
+        let reconnect = client.auto_reconnect_enabled();
+        client.reject_primary_identity(1).await;
+        assert!(!shutdown.is_fired());
+        assert_eq!(client.auto_reconnect_enabled(), reconnect);
+        assert_eq!(transport.disconnects_started(), 0);
+        assert!(client.protocol_terminal_reason.lock().unwrap().is_none());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_identity_failure_waiting_for_transport_cannot_stop_a_retired_session() {
+        #[derive(Default)]
+        struct RecordingCloseTransport {
+            closes: AtomicUsize,
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl crate::transport::Transport for RecordingCloseTransport {
+            async fn send(&self, _data: bytes::Bytes) -> Result<()> {
+                Ok(())
+            }
+
+            async fn disconnect(&self) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let client = primary_startup_client().await;
+        // The slot lock below creates the intended await gap. Stalling close
+        // would instead require advancing this primary fixture's VirtualClock.
+        let old = Arc::new(RecordingCloseTransport::default());
+        *client.transport.lock().await = Some(old.clone() as Arc<dyn crate::transport::Transport>);
+        client.set_connected_for_test(true);
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let reconnect = client.auto_reconnect_enabled();
+        let capture = client.transport.lock().await;
+        let mut rejection = Box::pin(client.reject_primary_identity(generation));
+        assert!(futures::poll!(rejection.as_mut()).is_pending());
+
+        let cleanup_client = Arc::clone(&client);
+        let cleanup = tokio::spawn(async move { cleanup_client.cleanup_connection_state().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.connection_generation.load(Ordering::SeqCst) == generation {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup must retire the generation while transport capture is blocked");
+
+        drop(capture);
+        tokio::time::timeout(Duration::from_secs(2), rejection)
+            .await
+            .expect("retired rejection must finish once transport capture is released");
+        assert_eq!(client.auto_reconnect_enabled(), reconnect);
+        assert!(client.protocol_terminal_reason.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(2), cleanup)
+            .await
+            .expect("immediate transport cleanup must finish")
+            .unwrap();
+        assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+
+        let replacement = Arc::new(crate::transport::mock::StallingMockTransport::new());
+        *client.transport.lock().await =
+            Some(replacement.clone() as Arc<dyn crate::transport::Transport>);
+        client.reset_connection_shutdown();
+        client.set_connected_for_test(true);
+        assert_eq!(replacement.disconnects_started(), 0);
+        assert!(!client.connection_shutdown_signal().is_fired());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_startup_honors_the_selected_snapshot_bootstrap_policy() {
+        use crate::MobileAppStatePolicy::{AuthoritativeZapo, SnapshotCompatible};
+
+        for policy in [AuthoritativeZapo, SnapshotCompatible] {
+            let (client, transport) =
+                crate::test_utils::create_primary_iq_test_client_with_app_state_policy(
+                    crate::test_utils::primary_test_backend(),
+                    Some(policy),
+                )
+                .await;
+            let mut fingerprint = waproto::whatsapp::message::AppStateSyncKeyFingerprint::default();
+            fingerprint.raw_id = Some(7);
+            fingerprint.current_index = Some(0);
+            fingerprint.device_indexes = vec![0];
+            client
+                .persistence_manager
+                .backend()
+                .set_sync_key(
+                    &[0, 0, 0, 0, 0, 1],
+                    crate::store::traits::AppStateSyncKey {
+                        key_data: vec![7; 32],
+                        fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
+                            &fingerprint,
+                        ),
+                        timestamp: 1000,
+                    },
+                )
+                .await
+                .unwrap();
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetPushName("Synthetic primary".into()))
+                .await;
+            let events = Arc::new(crate::test_utils::TestEventCollector::default());
+            client.subscribe_handler(events.clone()).detach();
+            client.invalidate_session_authentication();
+            client.set_connected_for_test(true);
+            client.offline_sync_completed.store(true, Ordering::Relaxed);
+            client
+                .needs_initial_full_sync
+                .settle(client.connection_generation.load(Ordering::SeqCst), true);
+            assert!(
+                !client
+                    .initial_app_state_keys_received
+                    .load(Ordering::Acquire)
+            );
+            let success = NodeBuilder::new("success").build();
+            client.handle_success(&success.as_node_ref()).await;
+
+            let sent_snapshot_request = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut handled = 0;
+                loop {
+                    let frames =
+                        crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
+                    for frame in &frames[handled..] {
+                        let unpacked = wacore_binary::util::unpack(frame).unwrap();
+                        let owned =
+                            wacore_binary::OwnedNodeRef::new(unpacked.into_owned()).unwrap();
+                        let node = owned.get();
+                        if node.tag.as_ref() != StanzaTag::Iq.as_str() {
+                            continue;
+                        }
+                        if node.attrs().optional_string("xmlns").as_deref()
+                            == Some("w:sync:app:state")
+                        {
+                            return true;
+                        }
+                        if let Some(id) = node.attrs().optional_string("id") {
+                            let id = id.to_string();
+                            if client.response_waiters_guard().contains_key(&id) {
+                                let response = NodeBuilder::new("iq")
+                                    .attr("from", "s.whatsapp.net")
+                                    .attr("type", "result")
+                                    .attr("id", id.as_str())
+                                    .build();
+                                crate::test_utils::answer_iq(&client, &id, &response).await;
+                            }
+                        }
+                    }
+                    handled = frames.len();
+                    if events
+                        .events()
+                        .iter()
+                        .any(|event| matches!(&**event, Event::Connected(_)))
+                    {
+                        return false;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("startup must reach bootstrap or readiness");
+            assert_eq!(sent_snapshot_request, policy == SnapshotCompatible);
+            assert!(
+                client
+                    .initial_app_state_keys_received
+                    .load(Ordering::Acquire)
+            );
+            client.notify_connection_shutdown();
+        }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn primary_with_a_durable_key_becomes_ready_without_companion_bootstrap() {
+        let client = primary_startup_client().await;
+        let key_id = [0, 0, 0, 0, 0, 1];
+        let mut fingerprint = waproto::whatsapp::message::AppStateSyncKeyFingerprint::default();
+        fingerprint.raw_id = Some(7);
+        fingerprint.current_index = Some(0);
+        fingerprint.device_indexes = vec![0];
+        client
+            .persistence_manager
+            .backend()
+            .set_sync_key(
+                &key_id,
+                crate::store::traits::AppStateSyncKey {
+                    key_data: vec![7; 32],
+                    fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
+                        &fingerprint,
+                    ),
+                    timestamp: 1000,
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetPushName("New local profile".into()))
+            .await;
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        client.set_connected_for_test(true);
+        client
+            .needs_initial_full_sync
+            .settle(client.connection_generation.load(Ordering::SeqCst), true);
+        // The transport intentionally has no peer: a companion bootstrap would
+        // block on its app-state request/key-share. A primary already owns its
+        // durable key and must publish readiness after its offline drain.
+        client.offline_sync_completed.store(true, Ordering::Relaxed);
+        let success = NodeBuilder::new("success")
+            .attr("display_name", "Older server profile")
+            .build();
+        client.handle_success(&success.as_node_ref()).await;
+        for _ in 0..200 {
+            if events
+                .events()
+                .iter()
+                .any(|event| matches!(&**event, Event::Connected(_)))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            events
+                .events()
+                .iter()
+                .any(|event| matches!(&**event, Event::Connected(_)))
+        );
+        assert_eq!(
+            client.persistence_manager.get_device_snapshot().push_name,
+            "New local profile",
+            "a stale success observation must not overwrite local intent"
+        );
+        client.notify_connection_shutdown();
+    }
+
     #[tokio::test]
     async fn an_ack_capacity_retry_releases_its_source_and_keeps_its_original_scope() {
         use crate::test_utils::{create_iq_test_client, node_to_owned_ref};
         use wacore_binary::builder::NodeBuilder;
         let (client, _transport) = create_iq_test_client().await;
         let (tx, rx) = async_channel::bounded(1);
-        assert!(client.inbound_queues().ack_queue.set(tx).is_ok());
+        assert!(client.inbound_queues().ack_queue().set(tx).is_ok());
         let receipt = || {
             node_to_owned_ref(
                 &NodeBuilder::new("receipt")
@@ -2728,7 +3564,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         let (client, _transport) = create_iq_test_client().await;
         let (tx, rx) = async_channel::bounded(1);
-        assert!(client.inbound_queues().ack_queue.set(tx).is_ok());
+        assert!(client.inbound_queues().ack_queue().set(tx).is_ok());
         let old = client.connection_shutdown_signal();
         client.reset_connection_shutdown();
         let receipt = node_to_owned_ref(
@@ -2747,9 +3583,16 @@ mod tests {
     #[tokio::test]
     async fn production_ack_worker_has_a_bounded_channel() {
         let client = crate::test_utils::create_test_client().await;
-        let tx = client.start_transport_ack_worker();
-        assert_eq!(tx.capacity(), Some(256));
-        tx.close();
+        let largest = crate::test_alloc::min_max_block(usize::MAX, || {
+            let tx = client.start_transport_ack_worker();
+            assert_eq!(tx.capacity(), Some(256));
+            tx.close();
+        });
+        // Inline ACK slots reserve 14 KiB on a 64-bit host even when empty.
+        assert!(
+            largest <= 12 * 1024,
+            "idle ACK worker requested {largest} bytes"
+        );
     }
 
     #[tokio::test]
@@ -2778,7 +3621,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         let (client, _transport) = create_iq_test_client().await;
         let (tx, rx) = async_channel::bounded(1);
-        assert!(client.inbound_queues().ack_queue.set(tx).is_ok());
+        assert!(client.inbound_queues().ack_queue().set(tx).is_ok());
         let receipt = || {
             node_to_owned_ref(
                 &NodeBuilder::new("receipt")
@@ -2913,7 +3756,7 @@ mod tests {
     ///
     /// `size_of_val` on the unsized `dyn Future` behind the `Pin<Box<_>>` reads
     /// the vtable, so what it reports is exactly the coroutine layout the boxing
-    /// allocated - the thing a task's resident cost is made of.
+    /// allocated — the thing a task's resident cost is made of.
     struct SizingRuntime {
         inner: TokioRuntime,
         sizes: Arc<std::sync::Mutex<Vec<usize>>>,
@@ -2958,8 +3801,9 @@ mod tests {
     /// `wait_for_offline_delivery_end` for the whole offline drain, so its
     /// future is resident for minutes on a client with a backlog. Inlining the
     /// fresh-pairing arm made it 8,224 B. The active IQ also needs a box when
-    /// tracing expands its future. Neither belongs in the drain's resident
-    /// storage. This bounds the spawned task, not the temporary boxed work.
+    /// tracing expands its future, as does primary LID/PN migration. None belongs
+    /// in the drain's resident storage. This bounds the spawned task, not the
+    /// temporary boxed work.
     /// Budget: rebaseline per [layout asserts](../../agent_docs/testing.md).
     #[tokio::test]
     async fn the_post_login_task_does_not_carry_the_fresh_pairing_arm() {
@@ -3152,15 +3996,17 @@ mod tests {
             }
 
             /// Start the request, and hand back its id once it is on the wire.
-            async fn start(
+            async fn start<S>(
                 &self,
-                spec: PropsSpec,
+                spec: S,
             ) -> (
-                tokio::task::JoinHandle<
-                    Result<wacore::iq::props::PropsResponse, crate::request::IqError>,
-                >,
+                tokio::task::JoinHandle<Result<S::Response, crate::request::IqError>>,
                 String,
-            ) {
+            )
+            where
+                S: wacore::iq::spec::IqStreamSpec + Send + 'static,
+                S::Response: Send + 'static,
+            {
                 let client = Arc::clone(&self.client);
                 let pending = tokio::spawn(async move { client.execute_streaming(spec).await });
                 let transport = Arc::clone(&self.transport);
@@ -3270,6 +4116,102 @@ mod tests {
                 })
                 .collect();
             assert_eq!(observed, vec!["iq".to_string()]);
+        }
+
+        fn device_result(id: &str) -> Vec<u8> {
+            marshal(
+                &NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", id)
+                    .children([NodeBuilder::new("usync")
+                        .children([NodeBuilder::new("list")
+                            .children([NodeBuilder::new("user")
+                                .attr("jid", Jid::pn("15550000101"))
+                                .children([NodeBuilder::new("devices")
+                                    .children([NodeBuilder::new("device-list")
+                                        .children([NodeBuilder::new("device")
+                                            .attr("id", 0u16)
+                                            .build()])
+                                        .build()])
+                                    .build()])
+                                .build()])
+                            .build()])
+                        .build()])
+                    .build(),
+            )
+            .expect("marshal device response")
+        }
+
+        #[tokio::test]
+        async fn device_list_streaming_preserves_raw_observer_replay() {
+            use wacore::iq::usync::DeviceListSpec;
+            for observed in [false, true] {
+                for packed in [false, true] {
+                    let h = Harness::new().await;
+                    let raw = Arc::new(crate::test_utils::TestEventCollector::default());
+                    let _lease = if observed {
+                        h.client
+                            .core
+                            .event_bus
+                            .subscribe_handler(raw.clone())
+                            .detach();
+                        Some(h.client.acquire_raw_node_forwarding())
+                    } else {
+                        None
+                    };
+                    let spec = DeviceListSpec::new(vec![Jid::pn("15550000101")], "fixture")
+                        .require_complete_response();
+                    let (pending, id) = h.start(spec).await;
+                    let plain = device_result(&id);
+                    let reader = h
+                        .deliver(if packed { compressed(&plain) } else { plain })
+                        .await;
+                    let response = pending.await.expect("task").expect("device response");
+                    h.close(reader).await;
+                    assert_eq!(response.device_lists.len(), 1);
+                    assert_eq!(response.device_lists[0].devices[0].device, 0);
+                    assert_eq!(
+                        raw.events()
+                            .iter()
+                            .filter(|event| matches!(&***event, Event::RawNode(_)))
+                            .count(),
+                        usize::from(observed)
+                    );
+                    assert_eq!(h.client.stream_waiter_count.load(Ordering::Acquire), 0);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn device_list_streaming_rejects_a_corrupt_compression_trailer() {
+            use wacore::iq::usync::DeviceListSpec;
+            let h = Harness::new().await;
+            let (pending, id) = h.start(DeviceListSpec::new(vec![], "fixture")).await;
+            // Put the trailer beyond the initial inflate window, so the read
+            // loop can identify the waiter before it encounters the corruption.
+            let plain = marshal(
+                &NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", id)
+                    .children([
+                        NodeBuilder::new("usync")
+                            .children([NodeBuilder::new("list").build()])
+                            .build(),
+                        NodeBuilder::new("ignored").bytes(vec![7; 8192]).build(),
+                    ])
+                    .build(),
+            )
+            .expect("marshal padded response");
+            let mut packed = compressed(&plain);
+            *packed.last_mut().expect("trailer") ^= 1;
+            let reader = h.deliver(packed).await;
+            let error = pending.await.expect("task").expect_err("corrupt trailer");
+            h.close(reader).await;
+            assert!(
+                matches!(error, crate::request::IqError::ParseError(_)),
+                "{error:?}"
+            );
+            assert_eq!(h.client.stream_waiter_count.load(Ordering::Acquire), 0);
         }
 
         /// An error stanza is never streamed: it is decoded whole and reported

@@ -1,5 +1,5 @@
 //! Inbound commit batcher: accumulates decrypted messages during the offline
-//! drain and commits them per batch - pending-inbound buffer, Signal-cache
+//! drain and commits them per batch — pending-inbound buffer, Signal-cache
 //! flush, durability hook, event dispatch and acks all amortize over the
 //! batch. Mirrors WA Web's `MessageProcessorCache` (`createSnapshot`: bulk
 //! message-table write → bulk signal-store commit → aggregate receipts), with
@@ -19,7 +19,7 @@ use wacore::store::traits::{
 };
 use wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
 
-/// WA Web `web_message_processing_cache_size` (400) - the snapshot flush
+/// WA Web `web_message_processing_cache_size` (400) — the snapshot flush
 /// granularity, distinct from the 200-msg offline *pull* size.
 const MAX_BATCH_MESSAGES: usize = 400;
 /// Byte cap so a media-heavy backlog cannot hold multi-MB protos in memory
@@ -29,6 +29,22 @@ const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// the size cap or end-of-drain. Deliberately stricter than WA Web (whose cache
 /// timeout defaults to 0) because our durability hook must not lag.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+thread_local! {
+    // Poll-scoped rather than task/executor-specific: a hook may resume on a
+    // different worker, and unrelated tasks must not inherit its restriction.
+    static INBOUND_HOOK_CLIENT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+impl Client {
+    pub(crate) fn ensure_signal_maintenance_context(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            INBOUND_HOOK_CLIENT.get() != Some(std::ptr::from_ref(self) as usize),
+            "Signal maintenance cannot run inside an inbound durability hook; retry from a control task"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct BatchState {
@@ -140,7 +156,7 @@ pub(crate) struct InboundCommitBatcher {
     /// Set when the end-of-drain flush could not commit its tail: the guard
     /// restored the entries, and switching to live mode anyway would let the
     /// per-stanza full-cache Signal flush persist their ratchet advances with
-    /// no durable rows - redelivery would then be acked as duplicates. The
+    /// no durable rows — redelivery would then be acked as duplicates. The
     /// batcher stays in drain mode instead (entries keep batching, the flush
     /// timer retries the commit) and the next durable flush completes the
     /// deferred transition.
@@ -157,7 +173,7 @@ pub(crate) struct InboundCommitBatcher {
     #[cfg(test)]
     pub(crate) fail_flushes: std::sync::atomic::AtomicBool,
     /// Reusable encode arena for drain commits, which the processing permit
-    /// already serializes - so this lock is never contended there. Live
+    /// already serializes — so this lock is never contended there. Live
     /// commits use a local buffer instead: sharing it would serialize
     /// concurrent live-path hook calls that could previously overlap. Release
     /// this buffer when the drain finishes; live traffic cannot reuse it.
@@ -238,7 +254,7 @@ impl InboundCommitBatcher {
     /// `MAX_BATCH_BYTES` of decoded protos, two orders of magnitude above every
     /// other collection in the report. The byte figure is the same
     /// `message_encoded_len` sum the flush threshold is compared against, so it
-    /// is a proxy for the decoded footprint, not a measurement of it - the
+    /// is a proxy for the decoded footprint, not a measurement of it — the
     /// decoded `wa::Message` graph is larger than its wire form.
     ///
     /// Two exclusions, both deliberate:
@@ -246,8 +262,8 @@ impl InboundCommitBatcher {
     /// - **A batch inside its commit.** [`Self::take`] empties this state
     ///   before `commit_inbound_batch` awaits the backend, the Signal flush and
     ///   the durability hook, all of which still hold the messages. Counting
-    ///   them would mean re-encoding the batch to price it on the commit path -
-    ///   real work on the receive path to sharpen a report - so this reads
+    ///   them would mean re-encoding the batch to price it on the commit path —
+    ///   real work on the receive path to sharpen a report — so this reads
     ///   "waiting to be committed", not "resident". `has_entries` draws the
     ///   same line, for the same reason.
     /// - **The reusable encode arena.** Scratch capacity is reused between
@@ -291,7 +307,7 @@ impl InboundCommitBatcher {
     /// Last-resort drain exit for the unreachable-in-practice case where the
     /// finisher cannot run (`self_weak` upgrade failure): drop any entries
     /// (unacked, so the server redelivers them) and still switch to live mode
-    /// - staying active with a widened semaphore would batch live traffic
+    /// — staying active with a widened semaphore would batch live traffic
     /// while flushes hold only 1 of its permits.
     pub(crate) fn force_live_dropping_entries(&self) {
         let dropped = self.take().mark_dropped();
@@ -306,7 +322,7 @@ impl InboundCommitBatcher {
 
     /// Connection teardown/setup: drop uncommitted entries (they were never
     /// acked, so the server redelivers them) and re-arm accumulation for the
-    /// next connection's drain. Returns whether entries were dropped - the
+    /// next connection's drain. Returns whether entries were dropped — the
     /// caller must drop the Signal cache with them (their cache-only ratchet
     /// advances have no rows; flushing them later would make each redelivery
     /// an ackable duplicate).
@@ -333,7 +349,7 @@ impl Client {
     pub(crate) fn enter_drain_mode_for_tests(&self) {
         self.offline_sync_completed.store(false, Ordering::Release);
         self.offline_sync_finish_started.store(0, Ordering::Release);
-        self.swap_message_semaphore(1);
+        self.swap_to_drain_semaphore();
         self.inbound_commit_batch.reset();
     }
 
@@ -342,7 +358,7 @@ impl Client {
     /// hybrid drain/live state production cannot reach. Kept next to the
     /// production transition (`finish_offline_sync`) so a new step gets added
     /// to both. The `bench-harness` fixture needs it for the same reason a
-    /// test does - a send measured in drain mode is not the steady state.
+    /// test does — a send measured in drain mode is not the steady state.
     pub(crate) fn enter_live_mode_for_tests(&self) {
         self.offline_sync_completed.store(true, Ordering::Release);
         // The guard is a generation stamp now; mark the current one finished.
@@ -352,14 +368,14 @@ impl Client {
                 .saturating_add(1),
             Ordering::Release,
         );
-        self.swap_message_semaphore(64);
+        self.swap_to_live_semaphore();
         self.inbound_commit_batch.deactivate();
     }
 }
 
 /// Restores a taken drain batch if the commit is cancelled (bounded teardown
 /// timeout) or fails before its durable point: taken entries must never
-/// vanish while another path can still flush their ratchet advances - a
+/// vanish while another path can still flush their ratchet advances — a
 /// persisted ratchet without a buffered row makes the redelivery an ackable
 /// duplicate (silent loss for hook consumers).
 struct ReinsertGuard<'a> {
@@ -1129,53 +1145,82 @@ impl Client {
         InboundCommitState::Deferred(ticket)
     }
 
-    /// Size/byte-cap check, run at the end of stanza processing while the
-    /// global processing permit is still held (so the Signal flush inside the
-    /// commit cannot interleave with a half-processed stanza).
-    pub(crate) async fn maybe_flush_inbound_commits(self: &Arc<Self>) {
-        let over = {
-            let state = self.inbound_commit_batch.lock();
-            state.entries.len() >= MAX_BATCH_MESSAGES || state.bytes >= MAX_BATCH_BYTES
-        };
-        if over {
-            self.flush_inbound_commits_while_processing().await;
-        }
+    /// Whether the accumulated drain batch hit a size/byte trigger. Read-only
+    /// split from the flush so a stanza worker can drop its processing permit
+    /// only when the flush is actually needed.
+    pub(crate) fn inbound_commits_over_capacity(&self) -> bool {
+        let state = self.inbound_commit_batch.lock();
+        state.entries.len() >= MAX_BATCH_MESSAGES || state.bytes >= MAX_BATCH_BYTES
     }
 
-    // The receive caller already owns the processing permit. Capacity pressure
-    // must flush queued predecessors without reacquiring that same permit or
-    // advancing the incoming ciphertext before admission succeeds.
-    pub(super) async fn flush_inbound_commits_while_processing(self: &Arc<Self>) -> bool {
+    /// Commit the accumulated drain batch under a freshly acquired quiescence,
+    /// for callers that hold no processing permit (a stanza worker that just
+    /// released its own, or any out-of-band site).
+    pub(crate) async fn flush_inbound_commits_quiesced(
+        self: &Arc<Self>,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let _permits = self.acquire_message_quiescence().await;
+        self.commit_inbound_batch_quiesced(expected_generation)
+            .await
+    }
+
+    /// Commit the accumulated drain batch while the caller ALREADY HOLDS the
+    /// drain quiescence — every drain permit, so no stanza is mid-decrypt
+    /// while the commit's Signal flush persists the cache. Stanza workers get
+    /// here via `with_stanza_permit_suspended`: they release their own permit
+    /// first (re-acquiring afterwards); their already-enqueued entry rides
+    /// this batch, so the release does not expose uncommitted advances.
+    ///
+    /// `expected_generation` stands the flush down if a reconnect reset the
+    /// batcher while the caller waited for quiescence: the new connection
+    /// owns the batch then, and taking it here would commit entries ahead of
+    /// their own drain's finisher.
+    pub(crate) async fn commit_inbound_batch_quiesced(
+        self: &Arc<Self>,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        if let Some(generation) = expected_generation
+            && self.connection_generation.load(Ordering::Acquire) != generation
+        {
+            return true;
+        }
         let PendingInboundBatch {
             entries,
             commit_ticket,
         } = self.inbound_commit_batch.take();
-        let durable = self
-            .commit_pending_batch(entries.into(), BatchOrigin::OfflineDrain, commit_ticket)
-            .await;
+        let durable = if entries.is_empty() {
+            // An empty deferred tail may still contain dirty SKDM state. Its
+            // receipts must wait for persistence, just as in the drain finisher.
+            self.drain_signal_flush_reporting().await
+        } else {
+            self.commit_pending_batch(entries.into(), BatchOrigin::OfflineDrain, commit_ticket)
+                .await
+        };
         if durable && self.inbound_commit_batch.live_transition_pending() {
             self.complete_deferred_live_transition();
         }
         durable
     }
 
-    /// Flush after acquiring a global processing permit, so no stanza is
+    /// Flush after acquiring the full drain quiescence, so no stanza is
     /// mid-decrypt when the Signal cache is flushed: a crash could otherwise
     /// persist a ratchet advance for a message no batch has committed, turning
     /// its redelivery into an unrecoverable duplicate. During the drain the
-    /// semaphore holds a single permit, so this fully serializes with stanza
-    /// processing. An empty batch is NOT a no-op: it still flushes the Signal
+    /// quiescence takes every processing permit, so this fully serializes with
+    /// stanza processing. An empty batch is NOT a no-op: it still flushes the Signal
     /// cache under the permit (idempotent when the cache is already clean), so
     /// an out-of-band batch-safe caller that raced the drain finisher still
     /// gets its advance persisted rather than silently skipped.
     ///
     /// With `deactivate`, this is the end-of-drain transition: commit the tail
-    /// batch and switch the batcher to live mode under the same permit hold.
-    /// That is what makes the transition raceless - no stanza is mid-flight
-    /// when the mode flips (a stanza's enqueue and its stanza-end flush always
-    /// agree), and every stanza still queued behind this permit commits as
-    /// Live strictly AFTER the tail batch, preserving arrival order across the
-    /// boundary. Runs before the semaphore widens to the live permit count.
+    /// batch and switch the batcher to live mode under the same quiescence
+    /// hold. That is what makes the transition raceless — no stanza is
+    /// mid-flight when the mode flips (a stanza's enqueue and its stanza-end
+    /// flush always agree), and every stanza still queued behind this
+    /// quiescence commits as Live strictly AFTER the tail batch, preserving
+    /// arrival order across the boundary. Runs before the semaphore widens to
+    /// the live permit count.
     ///
     /// Returns whether the drain state is durable (see
     /// [`commit_inbound_batch`](Self::commit_inbound_batch)); callers gate the
@@ -1186,7 +1231,7 @@ impl Client {
         expected_epoch: Option<u64>,
         expected_generation: Option<u64>,
     ) -> bool {
-        let _permit = self.acquire_message_processing_permit().await;
+        let _permits = self.acquire_message_quiescence().await;
         if let Some(generation) = expected_generation
             && self.connection_generation.load(Ordering::Acquire) != generation
         {
@@ -1209,7 +1254,7 @@ impl Client {
             // permit. While draining this persists SKDM-only advances (stanzas
             // that mutate Signal state without enqueueing a message), whose
             // buffered receipts flush right after this function's
-            // drain-end/teardown call sites - a failed flush reports
+            // drain-end/teardown call sites — a failed flush reports
             // not-durable to hold them back (the cache keeps its dirty entries
             // for a later retry). When the batcher deactivated between an
             // out-of-band batch-safe caller's is_active() check and this
@@ -1231,7 +1276,7 @@ impl Client {
             // The pre-take check only covers up to the take: a teardown can
             // time out around the awaited commit above and reset the batcher,
             // so mutating the mode now would deactivate (or defer) the NEW
-            // connection's drain. The commit itself was still sound - its
+            // connection's drain. The commit itself was still sound — its
             // entries were taken before the reset and its rows are durable.
             return durable;
         }
@@ -1245,13 +1290,13 @@ impl Client {
                 // The guard restored the entries; switching to live mode now
                 // would let per-stanza full-cache flushes persist their
                 // ratchet advances with no durable rows (acked-duplicate loss
-                // on redelivery). Keep batching - the flush timer and later
+                // on redelivery). Keep batching — the flush timer and later
                 // flushes retry the commit, and the first durable one
                 // completes this transition.
                 self.inbound_commit_batch.defer_live_transition();
                 self.arm_deferred_transition_retry();
                 log::warn!(
-                    "End-of-drain commit failed; staying in drain mode (single permit) until a durable flush completes the live transition"
+                    "End-of-drain commit failed; staying in drain mode until a durable flush completes the live transition"
                 );
             }
         } else if durable && was_draining && self.inbound_commit_batch.live_transition_pending() {
@@ -1262,11 +1307,11 @@ impl Client {
 
     /// Finish a drain→live transition that a failed end-of-drain tail commit
     /// deferred: the finisher already published completion but left the
-    /// batcher in drain mode AND the semaphore at one permit - the flush
+    /// batcher in drain mode AND the semaphore on the drain pool — the flush
     /// invariant (no stanza mid-decrypt while the whole Signal cache is
-    /// persisted) only holds while stanzas are serialized. Called with the
-    /// permit held and a durable commit just done, so the flip is as raceless
-    /// as the normal end-of-drain one.
+    /// persisted) only holds under full drain quiescence. Called with all
+    /// drain permits held and a durable commit just done, so the flip is as
+    /// raceless as the normal end-of-drain one.
     pub(crate) fn complete_deferred_live_transition(&self) {
         // Receipts buffered during the deferred window (SKDM-only stanzas
         // keep buffering while the batcher is active) are safe to send now:
@@ -1274,7 +1319,7 @@ impl Client {
         // Signal state.
         self.flush_offline_receipts();
         self.inbound_commit_batch.deactivate();
-        self.swap_message_semaphore(64);
+        self.swap_to_live_semaphore();
         // Key-share jobs may have observed the earlier failed transition.
         self.offline_sync_notifier.notify(usize::MAX);
         log::info!("Deferred drain-to-live transition completed after a durable flush");
@@ -1283,7 +1328,7 @@ impl Client {
     /// Retry loop for a deferred transition, armed once at defer time: the
     /// guard restored the entries with their timer disarmed and the drain-end
     /// flush has already run, so on an idle connection NOTHING else would
-    /// retry the commit - the tail (or dirty SKDM-only state) would sit
+    /// retry the commit — the tail (or dirty SKDM-only state) would sit
     /// uncommitted until teardown. Exits as soon as the transition completes
     /// (here or via any other durable flush) or a reconnect resets the
     /// batcher.
@@ -1318,8 +1363,8 @@ impl Client {
     /// AND settle the Signal cache (flush-or-drop, then clear) in ONE
     /// permit-held section. Doing these as separate steps released the permit
     /// in between, and an old chat-lane worker (they drain until the
-    /// connection generation changes) could grab it and be mid-decrypt -
-    /// ratchets advanced, entry not yet enqueued - while the raw flush
+    /// connection generation changes) could grab it and be mid-decrypt —
+    /// ratchets advanced, entry not yet enqueued — while the raw flush
     /// persisted its rowless advances; the reset then dropped the entry and
     /// its redelivery was acked as a duplicate.
     ///
@@ -1331,7 +1376,7 @@ impl Client {
         limit: std::time::Duration,
     ) -> DrainOutcome {
         let settle = async {
-            let _permit = self.acquire_message_processing_permit().await;
+            let _permits = self.acquire_message_quiescence().await;
             let batch = self.inbound_commit_batch.take();
             let durable = if batch.is_empty() {
                 true
@@ -1357,7 +1402,7 @@ impl Client {
                     }
                     // Committed/acked state the server never redelivers: keep
                     // it resident so the next successful flush persists it.
-                    // Safe to carry across the reconnect - the teardown
+                    // Safe to carry across the reconnect — the teardown
                     // generation bump plus the post-permit re-check mean no
                     // late decrypt can mix rowless advances into it.
                     Err(e) => {
@@ -1378,7 +1423,7 @@ impl Client {
         match wacore::runtime::timeout(&*self.runtime, limit, settle).await {
             Ok(outcome) => outcome,
             Err(_) => {
-                // Drop the whole dirty cache - do NOT sample has_entries() (it
+                // Drop the whole dirty cache — do NOT sample has_entries() (it
                 // races the permit holder we timed out on, per the earlier
                 // review). A hook-timeout is the common case: the settle held
                 // the permit and its ReinsertGuard has restored the entries by
@@ -1386,7 +1431,7 @@ impl Client {
                 // never persisted → server redelivers). The rare case is a
                 // worker hung mid-decrypt holding the permit; it may have
                 // advanced a ratchet WITHOUT enqueueing an entry (SKDM-only),
-                // which the reset-coupled clear cannot see - so the only
+                // which the reset-coupled clear cannot see — so the only
                 // rowless-safe action is to clear unconditionally here. The one
                 // thing this can drop is committed state a PRIOR connection's
                 // failed flush retained AND no flush since re-persisted: a
@@ -1405,7 +1450,7 @@ impl Client {
     /// [`flush_inbound_commits_under_permit`](Self::flush_inbound_commits_under_permit)
     /// with a deadline, for pre-close receipt gating: a stalled permit holder
     /// or a hung hook must not wedge disconnect/reconnect. On timeout (or a
-    /// failed durable write) the entries stay in the batcher unacked - the
+    /// failed durable write) the entries stay in the batcher unacked — the
     /// caller must not flush buffered receipts or persist the Signal cache
     /// for them, and the server redelivers them on the next connect.
     pub(crate) async fn flush_inbound_commits_bounded(
@@ -1465,12 +1510,13 @@ impl Client {
         }
     }
 
-    /// Commit any accumulated entries while the caller ALREADY HOLDS the
-    /// processing permit (mid-stanza recovery paths like UntrustedIdentity),
-    /// so a full-cache Signal flush that follows cannot persist ratchet
-    /// advances for entries without a durable buffered row. Returns whether
-    /// that follow-up flush is safe: on a failed commit the entries are back
-    /// in the batcher (unbuffered), and the caller must skip its flush.
+    /// Commit any accumulated entries while the caller ALREADY HOLDS the full
+    /// drain quiescence (mid-stanza recovery paths like UntrustedIdentity,
+    /// via `with_stanza_permit_suspended`), so a full-cache Signal flush that
+    /// follows cannot persist ratchet advances for entries without a durable
+    /// buffered row. Returns whether that follow-up flush is safe: on a
+    /// failed commit the entries are back in the batcher (unbuffered), and
+    /// the caller must skip its flush.
     #[must_use = "a false result means the entries are back in the batcher and the follow-up Signal flush must be skipped"]
     pub(crate) async fn commit_inbound_batch_holding_permit(self: &Arc<Self>) -> bool {
         let batch = self.inbound_commit_batch.take();
@@ -1478,12 +1524,12 @@ impl Client {
             return true;
         }
         // Deliberately NOT completing a pending deferred transition here even
-        // on a durable commit: the caller holds a permit from the old
-        // single-permit semaphore and follows up with a raw whole-cache
-        // flush, which is only safe while that permit excludes every other
-        // stanza - widening to 64 permits first would let new workers be
-        // mid-decrypt under it. The deferred-retry loop completes the
-        // transition moments later, outside any raw-flush window.
+        // on a durable commit: the caller holds the full drain quiescence and
+        // follows up with a raw whole-cache flush, which is only safe while
+        // every other stanza is excluded — widening to the live pool first
+        // would let new workers be mid-decrypt under it. The deferred-retry
+        // loop completes the transition moments later, outside any raw-flush
+        // window.
         self.commit_pending_batch(
             batch.entries.into(),
             BatchOrigin::OfflineDrain,
@@ -1626,7 +1672,7 @@ impl Client {
     /// signal for teardown's flush-vs-drop decision.
     ///
     /// Returns whether the durable state (buffer rows + Signal flush)
-    /// committed - the gate for flushing buffered offline receipts. A hook
+    /// committed — the gate for flushing buffered offline receipts. A hook
     /// failure still returns `true`: its rows are durable and the replay path
     /// retries it, so already-buffered receipts of other messages stay safe.
     #[cfg(test)]
@@ -1797,14 +1843,14 @@ impl Client {
             // A failed flush reports not-durable so buffered receipts are held
             // back. The guard is still armed: the rows are in place and
             // re-storing them is idempotent (replace-into), so the restored
-            // entries make the batch retryable THIS session - the retry
+            // entries make the batch retryable THIS session — the retry
             // re-runs the full commit (rows → flush → hook → event → cleanup → ACK)
             // instead of parking the messages until a reconnect replay.
             if is_drain && !self.drain_signal_flush_reporting().await {
                 return PendingCommitOutcome::FAILED;
             }
             // Rows durable and Signal flushed: from here on a cancelled
-            // future must not restore the entries - redelivery replays from
+            // future must not restore the entries — redelivery replays from
             // the rows.
             reinsert.mark_durable();
             if !producer_recovery && !has_physical_aliases(&stored) {
@@ -1832,13 +1878,23 @@ impl Client {
             }
             if !items.is_empty()
                 && let Some(hook) = self.inbound_durability_hook()
-                && let Err(e) = hook.on_messages(self.clone(), &items).await
             {
-                log::warn!(
-                    "Inbound durability hook failed for batch of {}; suppressing acks for redelivery: {e:?}",
-                    items.len()
-                );
-                return PendingCommitOutcome::BUFFERED;
+                let mut hook_future = std::pin::pin!(hook.on_messages(self.clone(), &items));
+                let result = std::future::poll_fn(|cx| {
+                    let previous = INBOUND_HOOK_CLIENT
+                        .replace(Some(std::ptr::from_ref(self.as_ref()) as usize));
+                    let _restore =
+                        scopeguard::guard(previous, |previous| INBOUND_HOOK_CLIENT.set(previous));
+                    hook_future.as_mut().poll(cx)
+                })
+                .await;
+                if let Err(e) = result {
+                    log::warn!(
+                        "Inbound durability hook failed for batch of {}; suppressing acks for redelivery: {e:?}",
+                        items.len()
+                    );
+                    return PendingCommitOutcome::BUFFERED;
+                }
             }
             hook_committed = self.inbound_durability_hook.get().is_some();
 
@@ -2018,6 +2074,589 @@ mod tests {
                 ..Default::default()
             }))
             .build()
+    }
+
+    #[derive(Clone, Copy)]
+    enum HookDeviceLookup {
+        Metadata,
+        Rotation,
+        MappedMetadata,
+        MappedReset,
+        StoredMapping,
+    }
+
+    /// A metadata-only lookup for a user outside this batch must not try to
+    /// acquire the single processing permit already held by the hook's caller.
+    async fn hook_lookup_during_drain(case: HookDeviceLookup) {
+        use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
+        use std::time::Duration;
+        use wacore_binary::builder::NodeBuilder;
+        let recovery = matches!(case, HookDeviceLookup::Rotation);
+        let mapping = matches!(
+            case,
+            HookDeviceLookup::MappedMetadata | HookDeviceLookup::MappedReset
+        );
+        let reset = matches!(case, HookDeviceLookup::MappedReset);
+        let stored_mapping = matches!(case, HookDeviceLookup::StoredMapping);
+        struct LookupHook {
+            user: Jid,
+            expect_error: bool,
+            force_refresh: bool,
+            stored_mapping: bool,
+        }
+        #[async_trait::async_trait]
+        impl InboundDurabilityHook for LookupHook {
+            async fn on_messages(
+                &self,
+                client: Arc<Client>,
+                batch: &[InboundMessage],
+            ) -> anyhow::Result<()> {
+                assert!(
+                    batch
+                        .iter()
+                        .all(|message| message.info.source.sender != self.user)
+                );
+                if self.stored_mapping {
+                    client
+                        .add_lid_pn_mapping(
+                            "100000000000195",
+                            &self.user.user,
+                            crate::lid_pn_cache::LearningSource::Usync,
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                let result: anyhow::Result<Vec<Jid>> = if self.force_refresh {
+                    client.refresh_user_devices(vec![self.user.clone()]).await
+                } else {
+                    client
+                        .signal()
+                        .get_user_devices(std::slice::from_ref(&self.user))
+                        .await
+                        .map_err(Into::into)
+                };
+                if self.expect_error {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("cannot run inside an inbound durability hook"),
+                        "{error:#}"
+                    );
+                    return Err(error);
+                }
+                let devices = result?;
+                assert_eq!(devices, vec![self.user.clone()]);
+                Ok(())
+            }
+        }
+        let (client, transport) = create_iq_test_client().await;
+        let user = Jid::pn("12025550195");
+        client
+            .inbound_durability_hook
+            .set(Arc::new(LookupHook {
+                user: user.clone(),
+                expect_error: recovery || reset,
+                force_refresh: reset,
+                stored_mapping,
+            }))
+            .ok()
+            .unwrap();
+        let old = wacore::libsignal::protocol::KeyPair::generate(&mut rand::make_rng::<
+            rand::rngs::StdRng,
+        >());
+        if recovery || stored_mapping {
+            client
+                .signal_cache
+                .put_identity(
+                    &user.to_protocol_address(),
+                    old.public_key.public_key_bytes(),
+                )
+                .await;
+        }
+        if reset {
+            crate::test_utils::seed_adv_primary(&client, &user).await;
+            client
+                .update_device_list(wacore::store::traits::DeviceListRecord {
+                    user: user.user.as_str().into(),
+                    devices: [
+                        wacore::store::traits::DeviceInfo::new(0, None),
+                        wacore::store::traits::DeviceInfo::new(3, Some(1)),
+                    ]
+                    .into(),
+                    raw_id: Some(1),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                })
+                .await
+                .unwrap();
+        }
+        let before_anchor = client.cached_adv_account_identity(&user).await.unwrap();
+        client.enter_drain_mode_for_tests();
+        let commit = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let _permit = client.acquire_message_processing_permit().await;
+                client
+                    .commit_pending_batch_result(
+                        vec![PendingDelivery::from(item("HOOK_DEVICE_LOOKUP"))].into(),
+                        BatchOrigin::OfflineDrain,
+                        None,
+                        true,
+                    )
+                    .await
+            })
+        };
+        if stored_mapping {
+            let outcome = tokio::time::timeout(Duration::from_secs(5), commit)
+                .await
+                .expect("public mapping must finish while the hook owns the drain permit")
+                .unwrap();
+            assert!(outcome.persisted && outcome.delivered);
+            assert!(
+                client
+                    .lid_pn_cache
+                    .is_persisted(&user.user, "100000000000195")
+                    .await
+            );
+            // Alias migration uses the ordinary per-address session guards;
+            // unlike key recovery it does not acquire the processing permit.
+            assert!(
+                client
+                    .cached_adv_account_identity(&user)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                client
+                    .cached_adv_account_identity(&Jid::lid("100000000000195"))
+                    .await
+                    .unwrap(),
+                before_anchor
+            );
+            return;
+        }
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let mut devices = vec![NodeBuilder::new("device").attr("id", "0").build()];
+        if recovery || reset {
+            devices.push(
+                NodeBuilder::new("device")
+                    .attr("id", "2")
+                    .attr("key-index", "1")
+                    .build(),
+            );
+        }
+        let mut children = vec![NodeBuilder::new("device-list").children(devices).build()];
+        if recovery || reset {
+            let mut details = wa::ADVKeyIndexList::default();
+            details.raw_id = Some(if reset { 2 } else { 1 });
+            details.timestamp = Some(100);
+            details.current_index = Some(1);
+            details.valid_indexes = vec![1];
+            children.push(
+                NodeBuilder::new("key-index-list")
+                    .attr("ts", "100")
+                    .bytes(crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    ))
+                    .build(),
+            );
+        }
+        let lid = Jid::lid("100000000000195");
+        let mut user_children = vec![NodeBuilder::new("devices").children(children).build()];
+        if mapping {
+            user_children.push(NodeBuilder::new("lid").attr("val", lid.to_string()).build());
+        }
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", user.to_string())
+                        .children(user_children)
+                        .build()])
+                    .build()])
+                .build()])
+            .build();
+        answer_iq(&client, &id, &response).await;
+        if recovery {
+            let iq = decode_sent_iq(&transport, 1).await;
+            let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+            answer_iq(&client, &id, &response).await;
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), commit)
+            .await
+            .expect("hook lookup must finish while it owns the drain permit")
+            .unwrap();
+        assert!(outcome.persisted);
+        assert_eq!(outcome.delivered, !(recovery || reset));
+        if recovery || reset {
+            assert_eq!(
+                client.cached_adv_account_identity(&user).await.unwrap(),
+                before_anchor
+            );
+            assert_eq!(
+                transport.sent().len(),
+                if recovery { 2 } else { 1 },
+                "hook must not start a detached key-recovery worker"
+            );
+            assert!(
+                client
+                    .lid_pn_cache
+                    .get_current_lid(&user.user)
+                    .await
+                    .is_none()
+            );
+        } else {
+            assert!(client.load_device_record(&user.user).await.is_some());
+            if mapping {
+                assert_eq!(
+                    client
+                        .lid_pn_cache
+                        .get_current_lid(&user.user)
+                        .await
+                        .as_deref(),
+                    Some(lid.user.as_str())
+                );
+                assert!(
+                    client
+                        .persistence_manager
+                        .backend()
+                        .get_lid_mapping(&lid.user)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+        client.ensure_signal_maintenance_context().unwrap();
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn adv_review_round2_peer_reset_preflights_before_learning_other_mapping() {
+        use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
+        use std::time::Duration;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        use wacore::types::jid::JidExt as _;
+        use wacore_binary::builder::NodeBuilder;
+
+        struct TwoUserHook(Vec<Jid>);
+        #[async_trait::async_trait]
+        impl InboundDurabilityHook for TwoUserHook {
+            async fn on_messages(
+                &self,
+                client: Arc<Client>,
+                _: &[InboundMessage],
+            ) -> anyhow::Result<()> {
+                let error = client
+                    .refresh_user_devices(self.0.clone())
+                    .await
+                    .unwrap_err();
+                anyhow::ensure!(
+                    error
+                        .to_string()
+                        .contains("cannot run inside an inbound durability hook"),
+                    "{error:#}"
+                );
+                Err(error)
+            }
+        }
+
+        for in_hook in [true, false] {
+            let (client, transport) = create_iq_test_client().await;
+            let phone = Jid::pn("12025550167");
+            let lid = Jid::lid("100000000000267");
+            let peer = Jid::pn("12025550168");
+            let users = vec![phone.clone(), peer.clone()];
+            if in_hook {
+                client
+                    .inbound_durability_hook
+                    .set(Arc::new(TwoUserHook(users.clone())))
+                    .ok()
+                    .unwrap();
+                client.enter_drain_mode_for_tests();
+            }
+            let operation = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    if in_hook {
+                        let _permit = client.acquire_message_processing_permit().await;
+                        let outcome = client
+                            .commit_pending_batch_result(
+                                vec![PendingDelivery::from(item("ROUND2_PEER_RESET"))].into(),
+                                BatchOrigin::OfflineDrain,
+                                None,
+                                true,
+                            )
+                            .await;
+                        assert!(outcome.persisted);
+                        Ok(outcome.delivered)
+                    } else {
+                        client.refresh_user_devices(users).await.map(|_| true)
+                    }
+                })
+            };
+            let iq = decode_sent_iq(&transport, 0).await;
+            crate::test_utils::seed_adv_primary(&client, &peer).await;
+            client
+                .update_device_list(DeviceListRecord {
+                    user: peer.user.as_str().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(3, Some(1))].into(),
+                    raw_id: Some(1),
+                    timestamp: 1,
+                    phash: None,
+                })
+                .await
+                .unwrap();
+            let old_device = peer.with_device(3);
+            let old_address = old_device.to_protocol_address();
+            let old_device_key = old_device.to_string();
+            let old_session = crate::test_utils::synthetic_serialized_session(73, None);
+            let backend = client.persistence_manager.backend();
+            backend
+                .put_session(old_address.as_str(), &old_session)
+                .await
+                .unwrap();
+            assert!(
+                client
+                    .signal_cache
+                    .peek_session(&old_address, backend.as_ref())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let group = "12025550108-1@g.us";
+            backend
+                .set_sender_key_status(group, &[(&old_device_key, true)])
+                .await
+                .unwrap();
+            let mut details = wa::ADVKeyIndexList::default();
+            details.raw_id = Some(2);
+            details.timestamp = Some(100);
+            details.current_index = Some(1);
+            details.valid_indexes = vec![1];
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list")
+                        .children([
+                            NodeBuilder::new("user")
+                                .attr("jid", phone.to_string())
+                                .children([
+                                    NodeBuilder::new("lid").attr("val", lid.to_string()).build(),
+                                    NodeBuilder::new("devices")
+                                        .children([NodeBuilder::new("device-list")
+                                            .children([NodeBuilder::new("device")
+                                                .attr("id", "0")
+                                                .build()])
+                                            .build()])
+                                        .build(),
+                                ])
+                                .build(),
+                            NodeBuilder::new("user")
+                                .attr("jid", peer.to_string())
+                                .children([NodeBuilder::new("devices")
+                                    .children([
+                                        NodeBuilder::new("device-list")
+                                            .children([
+                                                NodeBuilder::new("device").attr("id", "0").build(),
+                                                NodeBuilder::new("device")
+                                                    .attr("id", "2")
+                                                    .attr("key-index", "1")
+                                                    .build(),
+                                            ])
+                                            .build(),
+                                        NodeBuilder::new("key-index-list")
+                                            .attr("ts", "100")
+                                            .bytes(crate::test_utils::sign_adv_key_index(
+                                                waproto::codec::adv_key_index_list_to_vec(&details),
+                                            ))
+                                            .build(),
+                                    ])
+                                    .build()])
+                                .build(),
+                        ])
+                        .build()])
+                    .build()])
+                .build();
+            let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+            answer_iq(&client, &id, &response).await;
+            // The concurrent registry publication makes the first response
+            // stale. Answer its legitimate retry with the same full batch.
+            let retry = tokio::time::timeout(Duration::from_secs(5), decode_sent_iq(&transport, 1))
+                .await
+                .unwrap();
+            assert!(client.device_list_identity_alias(&phone).await.is_none());
+            let id = retry
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(&client, &id, &response).await;
+            let delivered = tokio::time::timeout(Duration::from_secs(5), operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(delivered, !in_hook);
+            let backend = client.persistence_manager.backend();
+            assert_eq!(
+                backend
+                    .get_session(old_address.as_str())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                in_hook.then_some(old_session.as_slice()),
+                "rejected hook admission must preserve the companion session"
+            );
+            assert_eq!(
+                client
+                    .signal_cache
+                    .peek_session(&old_address, backend.as_ref())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                in_hook
+            );
+            assert_eq!(
+                backend.get_sender_key_devices(group).await.unwrap(),
+                if in_hook {
+                    vec![(old_device_key, true)]
+                } else {
+                    Vec::new()
+                },
+                "rejected hook admission must preserve sender-key distribution tracking"
+            );
+            assert_eq!(
+                client.device_list_identity_alias(&phone).await.is_some(),
+                !in_hook,
+                "a hook rejected for the independent peer must not publish the other mapping"
+            );
+            assert_eq!(
+                backend.get_lid_mapping(&lid.user).await.unwrap().is_some(),
+                !in_hook
+            );
+            assert_eq!(
+                backend.get_pn_mapping(&phone.user).await.unwrap().is_some(),
+                !in_hook
+            );
+            let record = client.load_device_record_for_jid(&peer).await.unwrap();
+            assert_eq!(record.raw_id, Some(if in_hook { 1 } else { 2 }));
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|d| d.device_id())
+                    .collect::<Vec<_>>(),
+                if in_hook { vec![0, 3] } else { vec![0, 2] }
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_durability_hook_can_resolve_an_uncached_ordinary_user() {
+        hook_lookup_during_drain(HookDeviceLookup::Metadata).await;
+    }
+
+    #[tokio::test]
+    async fn offline_durability_hook_recovery_fails_without_stalling_or_changing_trust() {
+        hook_lookup_during_drain(HookDeviceLookup::Rotation).await;
+    }
+
+    #[tokio::test]
+    async fn public_mapping_finishes_inside_the_durability_hook() {
+        hook_lookup_during_drain(HookDeviceLookup::StoredMapping).await;
+    }
+
+    #[tokio::test]
+    async fn offline_durability_hook_can_resolve_a_new_mapping_without_reentering_the_permit() {
+        hook_lookup_during_drain(HookDeviceLookup::MappedMetadata).await;
+    }
+
+    #[tokio::test]
+    async fn mapped_reset_cannot_escape_hook_admission_through_an_owned_worker() {
+        hook_lookup_during_drain(HookDeviceLookup::MappedReset).await;
+    }
+
+    /// Failed drain admission must propagate through the real dispatcher, so
+    /// acknowledging the device notification cannot discard its unapplied work.
+    #[tokio::test]
+    async fn device_notification_maintenance_failure_withholds_transport_ack() {
+        use crate::test_utils::{
+            create_iq_test_client, node_to_owned_ref, wait_for_outbound_tasks,
+        };
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        use wacore_binary::builder::NodeBuilder;
+        for operation in ["add", "remove"] {
+            let (client, transport) = create_iq_test_client().await;
+            let user = Jid::pn("12025550199");
+            crate::test_utils::seed_adv_primary(&client, &user).await;
+            client
+                .update_device_list(DeviceListRecord {
+                    user: user.user.as_str().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    raw_id: Some(1),
+                    timestamp: 1,
+                    phash: None,
+                })
+                .await
+                .unwrap();
+            client.enter_drain_mode_for_tests();
+            client
+                .inbound_commit_batch
+                .fail_flushes
+                .store(true, Ordering::Release);
+            let _ = client.enqueue_inbound_commit(
+                PendingDelivery::from(item("DEVICE_NOTIFY_PENDING")),
+                false,
+            );
+            let mut details = wa::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.current_index = Some(1);
+            details.valid_indexes = vec![1];
+            let signed = crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            );
+            let device = user.with_device(if operation == "add" { 8 } else { 7 });
+            let node = NodeBuilder::new("notification")
+                .attr("type", "devices")
+                .attr("id", "DEVICE_NOTIFY_RETRY")
+                .attr("from", user.to_string())
+                .children([NodeBuilder::new(operation)
+                    .children([
+                        NodeBuilder::new("device")
+                            .attr("jid", device.to_string())
+                            .attr("key-index", "1")
+                            .build(),
+                        NodeBuilder::new("key-index-list")
+                            .attr("ts", "100")
+                            .bytes(signed)
+                            .build(),
+                    ])
+                    .build()])
+                .build();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.process_node(node_to_owned_ref(&node)),
+            )
+            .await
+            .unwrap();
+            wait_for_outbound_tasks(&client).await;
+            assert!(
+                transport.sent().is_empty(),
+                "failed {operation} must not be ACKed"
+            );
+            let record = client.load_device_record(&user.user).await.unwrap();
+            assert_eq!(record.devices.len(), 2);
+            assert!(record.devices.iter().any(|device| device.device_id() == 7));
+            assert!(client.inbound_commit_batch.has_entries());
+            client.signal_shutdown_sync();
+        }
     }
 
     async fn capture_pending_receipts(
@@ -3162,7 +3801,9 @@ mod tests {
                 .commit_or_batch_inbound(item(&format!("S{i}")), false)
                 .await;
         }
-        client.maybe_flush_inbound_commits().await;
+        if client.inbound_commit_batch.is_active() && client.inbound_commits_over_capacity() {
+            client.flush_inbound_commits_quiesced(None).await;
+        }
 
         let batches = hook.batches.lock().expect("hook lock").clone();
         assert_eq!(batches.len(), 1, "one commit for the full batch");
@@ -3199,7 +3840,7 @@ mod tests {
     }
 
     // End-of-drain transition: the tail batch commits first (as OfflineDrain),
-    // the batcher flips to live mode, and anything after commits as Live -
+    // the batcher flips to live mode, and anything after commits as Live —
     // never interleaved ahead of the tail.
     #[tokio::test]
     async fn finish_drain_commits_tail_then_switches_to_live() {
@@ -3453,7 +4094,7 @@ mod tests {
     // finisher can invalidate before it acquires the permit. When the
     // under-permit commit deactivates the batcher (here, by completing a
     // deferred transition), the wrapper must fall through to the raw Signal
-    // flush instead of returning Ok on the stale check - otherwise the
+    // flush instead of returning Ok on the stale check — otherwise the
     // caller's out-of-band advance is silently skipped. This drives that
     // completion through the wrapper and asserts it lands in live mode.
     #[tokio::test]
@@ -3506,7 +4147,7 @@ mod tests {
         );
     }
 
-    // An empty commit must still flush the Signal cache under the permit -
+    // An empty commit must still flush the Signal cache under the permit —
     // this is what lets flush_signal_cache_batch_safe persist an out-of-band
     // advance when the drain finisher deactivated the batcher between its
     // is_active() check and the permit. Observable via the injected flush
@@ -3540,6 +4181,41 @@ mod tests {
                 .await,
             "with the flush succeeding the empty commit reports durable"
         );
+    }
+
+    /// A failed SKDM-only tail must keep receipts and drain mode through maintenance retries.
+    #[tokio::test]
+    async fn empty_deferred_maintenance_waits_for_signal_durability() {
+        let client = create_test_client_with_failing_http("empty_deferred_maintenance").await;
+        client.enter_drain_mode_for_tests();
+        assert!(client.try_buffer_offline_receipt(&item("SKDM").info));
+        client
+            .inbound_commit_batch
+            .fail_flushes
+            .store(true, Ordering::Release);
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        assert!(!client.finish_inbound_commit_drain(generation).await);
+        assert!(client.inbound_commit_batch.live_transition_pending());
+        assert!(
+            !client
+                .flush_inbound_commits_quiesced(Some(generation))
+                .await
+        );
+        assert!(client.inbound_commit_batch.live_transition_pending());
+        assert!(client.inbound_commit_batch.is_active());
+        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 1);
+        client
+            .inbound_commit_batch
+            .fail_flushes
+            .store(false, Ordering::Release);
+        assert!(
+            client
+                .flush_inbound_commits_quiesced(Some(generation))
+                .await
+        );
+        assert!(!client.inbound_commit_batch.live_transition_pending());
+        assert!(!client.inbound_commit_batch.is_active());
+        assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
     }
 
     // WA Web createSnapshot flushes aggregate offline receipts per snapshot;

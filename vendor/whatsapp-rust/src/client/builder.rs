@@ -82,6 +82,11 @@ impl ClientBuild {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ClientBuilderError {
+    #[error("invalid mobile session configuration: {0}")]
+    MobileSessionConfiguration(&'static str),
+    #[cfg(feature = "mobile-core")]
+    #[error("{0}")]
+    MobileSession(#[from] wacore::mobile::MobileSessionError),
     #[error("missing async runtime")]
     MissingRuntime,
     #[error("an instance clock requires the instance-clock SDK feature")]
@@ -168,6 +173,12 @@ pub struct ClientOptions {
     pub resend_rate_limit: Option<(u32, u32)>,
     /// `None` disables periodic persistence; zero is rejected during build.
     pub background_saver_interval: Option<Duration>,
+    /// Stanzas processed concurrently while the offline backlog drains.
+    /// `0` auto-detects one per available core, capped at
+    /// 8; an explicit value is
+    /// clamped to the same range. Per-chat ordering is unaffected — the chat
+    /// lane owns that regardless of pool width.
+    pub offline_drain_permits: usize,
 }
 
 impl Default for ClientOptions {
@@ -184,6 +195,7 @@ impl Default for ClientOptions {
             wanted_pre_key_count: None,
             resend_rate_limit: None,
             background_saver_interval: None,
+            offline_drain_permits: 0,
         }
     }
 }
@@ -225,6 +237,13 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Select a registered primary-mobile profile. Supply an explicit mobile transport factory.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_session(mut self, session: Arc<crate::RegisteredMobileSession>) -> Self {
+        self.extensions_mut().mobile_session = Some(session);
+        self
+    }
+
     /// Create an empty builder. All four platform dependencies are required.
     pub fn new() -> Self {
         Self {
@@ -546,12 +565,15 @@ impl ClientBuilder {
     /// KB that cannot afford even the compressed frame plus the inflate state
     /// (~80 KB together) at the moment it arrives.
     ///
-    /// Turned off, every flag reads as its registry default, the value WA Web
+    /// Turned off, flags read as their registry defaults, the values WA Web
     /// itself uses before its first fetch: the server sees no `abt` request
     /// (whatsmeow never sends one) and accepts the client either way, but an
     /// account the server has 1:1-LID-migrated is not recognised as such from
     /// the props (`lid_one_on_one_migration_enabled` defaults to off), and
     /// privacy-token and trusted-contact-token gates run on their defaults.
+    /// Status messages whose Signal session depends on props wait for a known
+    /// catalog instead of assuming a namespace. Call `Client::fetch_props`
+    /// manually before receiving those messages when automatic fetch is off.
     pub fn with_ab_props_fetch(mut self, enabled: bool) -> Self {
         self.options.ab_props_fetch = enabled;
         self
@@ -617,6 +639,14 @@ impl ClientBuilder {
     /// Run periodic device persistence for the lifetime of the client.
     pub fn with_background_saver_interval(mut self, interval: Duration) -> Self {
         self.options.background_saver_interval = Some(interval);
+        self
+    }
+
+    /// Stanzas processed concurrently while the offline backlog drains;
+    /// `0` auto-detects one per available core, capped (see
+    /// [`ClientOptions::offline_drain_permits`]).
+    pub fn with_offline_drain_permits(mut self, permits: usize) -> Self {
+        self.options.offline_drain_permits = permits;
         self
     }
 
@@ -706,6 +736,44 @@ impl ClientBuilder {
                 .as_ref()
                 .cloned()
                 .ok_or(ClientBuilderError::MissingPersistenceManager)?;
+            let persisted_mobile = persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .is_some();
+            #[cfg(feature = "mobile-core")]
+            let mobile = self
+                .extensions
+                .as_deref()
+                .and_then(|extensions| extensions.mobile_session.as_ref());
+            #[cfg(feature = "mobile-core")]
+            let configured_mobile = mobile.is_some();
+            #[cfg(not(feature = "mobile-core"))]
+            let configured_mobile = false;
+            if persisted_mobile != configured_mobile {
+                return Err(ClientBuilderError::MobileSessionConfiguration(
+                    "persisted role mismatch",
+                ));
+            }
+            #[cfg(feature = "mobile-core")]
+            if let Some(session) = mobile {
+                session.validate_device(&persistence_manager.get_device_snapshot())?;
+                let clock = runtime.instance_clock().ok_or(
+                    ClientBuilderError::MobileSessionConfiguration("missing instance clock"),
+                )?;
+                let reading = clock
+                    .reading()
+                    .map_err(ClientBuilderError::InvalidInstanceClock)?;
+                if reading.wall_time_millis() < 0 {
+                    return Err(ClientBuilderError::MobileSessionConfiguration(
+                        "negative instance clock",
+                    ));
+                }
+                if self.options.override_version.is_some() {
+                    return Err(ClientBuilderError::MobileSessionConfiguration(
+                        "mobile version belongs in its profile",
+                    ));
+                }
+            }
             validate_clock_alignment(&runtime, &persistence_manager)?;
             if let Some(clock) = runtime.instance_clock() {
                 clock
@@ -811,6 +879,7 @@ impl ClientBuilder {
                 additional_static_media_hosts: options
                     .additional_static_media_hosts
                     .into_boxed_slice(),
+                offline_drain_permits: options.offline_drain_permits,
                 ..self
                     .extensions
                     .map(|extensions| *extensions)
@@ -1097,6 +1166,8 @@ impl Drop for ClientConstructionGuard {
 
 #[derive(Default)]
 pub(super) struct ClientExtensions {
+    #[cfg(feature = "mobile-core")]
+    pub(super) mobile_session: Option<Arc<crate::RegisteredMobileSession>>,
     pub(super) inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
     pub(super) history_sync_capture_hook: Option<Arc<dyn HistorySyncCaptureHook>>,
     pub(super) history_sync_durability_hook: Option<Arc<dyn HistorySyncDurabilityHook>>,
@@ -1113,6 +1184,7 @@ pub(super) struct ClientExtensions {
     pub(super) additional_static_media_hosts: Box<[wacore::download::MediaHost]>,
     pub(super) history_sync_admission: Option<Arc<dyn HistorySyncAdmission>>,
     pub(super) connect_admission: Option<Arc<dyn ConnectAdmission>>,
+    pub(super) offline_drain_permits: usize,
 }
 
 impl ClientAssembly {
@@ -1333,6 +1405,38 @@ mod tests {
             .with_persistence_manager(persistence_manager)
             .with_transport_factory(MockTransportFactory::new())
             .with_http_client(MockHttpClient)
+    }
+
+    #[tokio::test]
+    async fn mobile_persisted_role_cannot_load_through_web_builder() {
+        let builder = complete_builder().await;
+        let binding = wacore::store::MobileSessionBinding::new(
+            [1; 32],
+            builder
+                .persistence_manager
+                .as_ref()
+                .unwrap()
+                .get_device_snapshot()
+                .mobile_identity_hash(),
+            wacore::store::StoredMobilePlatform::Android,
+            vec![],
+            None,
+        )
+        .unwrap();
+        builder
+            .persistence_manager
+            .as_ref()
+            .unwrap()
+            .process_command(wacore::store::DeviceCommand::SetMobileSessionBinding(
+                binding,
+            ))
+            .await;
+        assert!(matches!(
+            builder.build().await,
+            Err(ClientBuilderError::MobileSessionConfiguration(
+                "persisted role mismatch"
+            ))
+        ));
     }
 
     struct RetryPolicy;

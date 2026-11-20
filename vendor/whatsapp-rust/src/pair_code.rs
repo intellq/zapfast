@@ -44,7 +44,7 @@
 //! ## Concurrent with QR Codes
 //!
 //! Pair code and QR code run on the same connection, and whichever completes
-//! first wins - matching WA Web, which leaves its QR rotation running when the
+//! first wins — matching WA Web, which leaves its QR rotation running when the
 //! user switches to phone-number linking.
 //!
 //! They are not, however, the same clock. A QR code is superseded every 20s and
@@ -83,16 +83,16 @@ pub enum PairError {
     /// The pair-code IQ was rejected by the server.
     ///
     /// Note the server returns `bad-request` (400) **both** for genuinely invalid
-    /// content and for **rate-limiting** - it throttles pair-code requests per
+    /// content and for **rate-limiting** — it throttles pair-code requests per
     /// phone number and reuses the same error. So a 400 here is not necessarily a
     /// permanent/invalid-input failure: back off and retry rather than treating
     /// every 400 as fatal. (The lib canonicalizes the `companion_platform_display`
-    /// OS, so a display-shaped rejection is already ruled out - see
+    /// OS, so a display-shaped rejection is already ruled out — see
     /// [`wacore::companion_reg::CompanionOs`].) Any server `backoff` hint is
     /// preserved on the wrapped [`IqError`].
     ///
     /// Renders what it wraps, per the [rendering
-    /// convention](crate::error#rendering) - so the code and text reach a log
+    /// convention](crate::error#rendering) — so the code and text reach a log
     /// line that only prints the error, without the reader having to reach for
     /// the `Debug` form.
     #[error("{0}")]
@@ -110,7 +110,7 @@ impl PairError {
     /// is not a stable surface.
     ///
     /// Classified from the `code` and `text` together, so a pairing WA Web
-    /// would not accept yields `None` rather than the named arm - see
+    /// would not accept yields `None` rather than the named arm — see
     /// [`PairCodeRejection::from_server`]. The refused-but-unclassifiable case
     /// is therefore indistinguishable here from "nothing was refused"; both
     /// mean the same thing to a consumer, which is that there is no typed
@@ -122,17 +122,17 @@ impl PairError {
     }
 
     /// Whether this request lost the pairing flow to someone else rather than
-    /// ending it - so its failure says nothing about whether a code arrives.
+    /// ending it — so its failure says nothing about whether a code arrives.
     ///
     /// These are the failures [`Event::PairingCodeError`] must stay silent for,
     /// because its meaning is "no code is coming" and here that is not what
     /// happened:
     ///
-    /// - [`PairCodeError::CodeAlreadyOutstanding`] - refused *because* an
+    /// - [`PairCodeError::CodeAlreadyOutstanding`] — refused *because* an
     ///   earlier code is still inside its validity window. That code is on
     ///   screen and may yet be entered; the consumer already has it from the
     ///   [`Event::PairingCode`] that minted it.
-    /// - [`PairCodeError::Cancelled`] - the caller withdrew this request via
+    /// - [`PairCodeError::Cancelled`] — the caller withdrew this request via
     ///   [`Client::cancel_pair_code`], and a replacement may already own the
     ///   slot. Reporting the *predecessor* would let a consumer read the live
     ///   replacement as failed and tear down a code that is about to arrive.
@@ -149,8 +149,8 @@ impl PairError {
     /// How long the server asked the client to wait before retrying, from the
     /// `backoff` attribute.
     ///
-    /// Usually `None` - the server rarely populates it on this request, and WA
-    /// Web never reads it - but a value here is the server naming its own delay,
+    /// Usually `None` — the server rarely populates it on this request, and WA
+    /// Web never reads it — but a value here is the server naming its own delay,
     /// which beats an interval the consumer picked.
     pub fn backoff(&self) -> Option<std::time::Duration> {
         use crate::error::ErrorChainExt;
@@ -175,7 +175,7 @@ impl Client {
     /// issued code is still within its validity window. A second code does not
     /// replace the first for the phone: the server routes `primary_hello` by
     /// number, so whoever enters the older code still reaches stage 2 and is
-    /// answered with a key bundle their code cannot open - the phone reports a
+    /// answered with a key bundle their code cannot open — the phone reports a
     /// failed link and nothing surfaces here. Call
     /// [`Client::cancel_pair_code`] first when the replacement is intentional.
     ///
@@ -193,7 +193,7 @@ impl Client {
     /// * `Err` - If validation fails, a code is already outstanding, not
     ///   connected, or server error. A [`PairError::RequestFailed`] carrying
     ///   `bad-request` may be **rate-limiting** (throttled per phone number),
-    ///   not invalid input - back off and retry.
+    ///   not invalid input — back off and retry.
     ///
     /// # Example
     ///
@@ -223,7 +223,7 @@ impl Client {
     ) -> Result<String, PairError> {
         // The failure is dispatched here rather than at each `return Err`
         // below: stage 1 fails from a dozen places, and what a consumer needs
-        // from all of them is the same single fact - no code is coming. Wrapping
+        // from all of them is the same single fact — no code is coming. Wrapping
         // the flow is also what stops a *later* early return from going
         // unreported. `BotBuilder::with_pair_code` depends on it having no gaps,
         // because it drives this from a detached task whose `Err` reaches nobody.
@@ -253,9 +253,9 @@ impl Client {
     /// The event means "no code is coming", so the question is not *how* the
     /// request failed but whether a code is nonetheless on its way. Answered on
     /// the state, not on the error variant: the variants that can reach here
-    /// while a flow is live are open-ended - a duplicate request, a withdrawn
+    /// while a flow is live are open-ended — a duplicate request, a withdrawn
     /// one, its IQ timing out, or a second caller simply passing a bad phone
-    /// number while the first code is still on screen - and enumerating them
+    /// number while the first code is still on screen — and enumerating them
     /// has already been wrong four times.
     ///
     /// [`PairCodeError::Cancelled`] is still matched explicitly, because a
@@ -309,7 +309,7 @@ impl Client {
         // A second code does not replace the first for the *phone*: the server
         // routes `primary_hello` by number, never seeing the code, so whoever
         // is still reading the older one reaches stage 2 and is handed a key
-        // bundle their code cannot open - the phone reports a failed link and
+        // bundle their code cannot open — the phone reports a failed link and
         // nothing surfaces here. WA Web makes the overlap impossible by
         // guarding `startAltLinkingFlow` with `invariant(stage === Initialized)`
         // (`Alt/DeviceLinkingApi.js`); `cancel_pair_code` is our
@@ -338,7 +338,7 @@ impl Client {
             };
         }
         // Every path out has to hand the claim back, including a caller who
-        // drops this future (a `timeout` shorter than the IQ's, say) - an
+        // drops this future (a `timeout` shorter than the IQ's, say) — an
         // orphaned claim rejects every later request for the rest of the
         // validity window. Disarmed only once the flow is installed.
         let mut claim_guard = ClaimGuard {
@@ -357,21 +357,12 @@ impl Client {
 
         // Get device state for noise key
         let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let noise_static_pub: [u8; 32] = device_snapshot
-            .noise_key
-            .public_key
-            .public_key_bytes()
-            .try_into()
-            .expect("noise key is 32 bytes");
+        let noise_static_pub = *device_snapshot.noise_key.public_key.public_key_bytes();
 
         // Derive key and encrypt ephemeral pub (expensive PBKDF2 operation)
         // Run in spawn_blocking to avoid stalling the async runtime
         let code_clone = code.clone();
-        let ephemeral_pub: [u8; 32] = ephemeral_keypair
-            .public_key
-            .public_key_bytes()
-            .try_into()
-            .expect("ephemeral key is 32 bytes");
+        let ephemeral_pub = *ephemeral_keypair.public_key.public_key_bytes();
 
         let wrapped_ephemeral = wacore::runtime::blocking(&*self.runtime, move || {
             PairCodeUtils::encrypt_ephemeral_pub(&ephemeral_pub, &code_clone)
@@ -435,7 +426,7 @@ impl Client {
         // The PBKDF2 above takes long enough for a `cancel_pair_code` to land.
         // Sending anyway would put a second `companion_hello` on the server for
         // this number, which then routes `primary_hello` to whichever it likes
-        // - the overlap the claim exists to prevent.
+        // — the overlap the claim exists to prevent.
         if !self.owns_code_claim(claim).await {
             // Someone else owns the slot; releasing would take theirs.
             claim_guard.armed = false;
@@ -493,7 +484,7 @@ impl Client {
         }
 
         // Dispatch event for the user to display the code. The validity clock
-        // started before stage 1, so advertise the *remaining* window - otherwise
+        // started before stage 1, so advertise the *remaining* window — otherwise
         // a consumer's countdown would outlast the server's (and our own
         // `handle_primary_hello`) expiry by the stage-1 elapsed time.
         let remaining = code_expires_at.saturating_duration_since(self.runtime.monotonic_time());
@@ -509,8 +500,8 @@ impl Client {
 
     /// Hand back a claim taken by [`Self::pair_with_code`] when stage 1 failed.
     ///
-    /// Identified by its token, so a claim already superseded - by a
-    /// cancellation, or by the replacement that followed one - is left alone.
+    /// Identified by its token, so a claim already superseded — by a
+    /// cancellation, or by the replacement that followed one — is left alone.
     async fn owns_code_claim(self: &Arc<Self>, claim: wacore::pair_code::PairCodeClaim) -> bool {
         matches!(&*self.pair_code_state.lock().await, PairCodeState::RequestingCode { claim: c, .. } if *c == claim)
     }
@@ -525,7 +516,7 @@ impl Client {
     /// Abandons the outstanding pair-code flow, if any.
     ///
     /// The explicit reset [`Client::pair_with_code`] requires before it will
-    /// mint a replacement - WA Web's `initializeAltDeviceLinking()`. After this
+    /// mint a replacement — WA Web's `initializeAltDeviceLinking()`. After this
     /// the previous code can no longer complete: a `primary_hello` for it is
     /// dropped rather than answered with a bundle its holder cannot open.
     ///
@@ -551,7 +542,7 @@ impl Client {
 /// Releases a stage-1 claim unless the flow it belongs to was installed.
 ///
 /// Error paths call [`Self::release_now`]; `Drop` is the backstop for a caller
-/// that drops the future instead. It cannot await, so that release is spawned -
+/// that drops the future instead. It cannot await, so that release is spawned —
 /// the claim is identified by its token, which makes a late release harmless
 /// once something else has taken the slot.
 struct ClaimGuard {
@@ -690,7 +681,7 @@ async fn handle_primary_hello(
     // whereas running stage 2 inline puts a 131k-round PBKDF2 between the
     // server's notification and our acknowledgement of it.
     //
-    // The lock still serializes stage 2 end to end - see `run_stage_two`.
+    // The lock still serializes stage 2 end to end — see `run_stage_two`.
     let mut state_guard = client.pair_code_state.lock().await;
     if shutdown.is_fired() || client.shutdown_signal().is_fired() {
         return true;
@@ -706,8 +697,8 @@ async fn handle_primary_hello(
         } => {
             // Validate before counting: only a genuine, in-window attempt
             // (matching ref, unexpired code) may spend a retry slot, so a
-            // stale/foreign or late notification - neither of which triggers
-            // a companion_finish - can't exhaust the budget.
+            // stale/foreign or late notification — neither of which triggers
+            // a companion_finish — can't exhaust the budget.
             if pairing_ref.as_slice() != notif_ref.as_slice() {
                 warn!(
                     target: "Client/PairCode",
@@ -763,7 +754,7 @@ async fn handle_primary_hello(
     // Armed on acceptance, matching WA Web: `primaryHelloReceivedAltLinking`
     // fires before `handlePrimaryHelloInternal` runs, so the screen's clock
     // starts on the notification. Waiting for a successful `companion_finish`
-    // would leave a failed stage 2 with no timeout at all - the case that most
+    // would leave a failed stage 2 with no timeout at all — the case that most
     // needs the consumer to hear about it.
     start_pair_success_timeout(
         Arc::clone(&client),
@@ -804,7 +795,7 @@ async fn handle_primary_hello(
 /// The lock stops at the send, not at the answer: ordering that pair is the
 /// whole reason it is held, and the answer takes no part in it. Keeping it
 /// across the round trip would block `cancel_pair_code` on a server that never
-/// replies - exactly the case this wait exists to detect.
+/// replies — exactly the case this wait exists to detect.
 #[allow(clippy::too_many_arguments)]
 async fn run_stage_two(
     client: Arc<Client>,
@@ -821,7 +812,7 @@ async fn run_stage_two(
     if shutdown.is_fired() || client.shutdown_signal().is_fired() {
         return;
     }
-    // The flow can be retired while this task waits for the lock - by
+    // The flow can be retired while this task waits for the lock — by
     // pair-success, a cancellation, or a replacement code. Matching the ref
     // rather than the variant is what tells a replacement apart from our own
     // flow: answering for one would persist a retired adv secret over the
@@ -887,12 +878,7 @@ async fn run_stage_two(
         return;
     }
     let req_id = client.generate_request_id();
-    let identity_pub: [u8; 32] = device_snapshot
-        .identity_key
-        .public_key
-        .public_key_bytes()
-        .try_into()
-        .expect("identity key is 32 bytes");
+    let identity_pub = *device_snapshot.identity_key.public_key.public_key_bytes();
 
     let iq = PairCodeUtils::build_companion_finish_iq(
         &phone_jid,
@@ -940,7 +926,7 @@ async fn run_stage_two(
 ///
 /// Without it the refusal was invisible: the IQ went out unanswered-for, its
 /// response matched no waiter, and the consumer learnt only from the one-minute
-/// silence timer - with no way to tell a refused bundle from a primary that
+/// silence timer — with no way to tell a refused bundle from a primary that
 /// went quiet.
 ///
 /// A timeout is the one failure that does not retire anything. It carries no
@@ -984,8 +970,8 @@ async fn report_stage_two_failure(
 /// Write the code off if `pair-success` never answers `companion_finish`.
 ///
 /// The primary reading the code proves nothing about the outcome: if it cannot
-/// open the key bundle - which is what a superseded or mistyped code looks like
-/// from here - it reports a failed link to its own user and says nothing to us.
+/// open the key bundle — which is what a superseded or mistyped code looks like
+/// from here — it reports a failed link to its own user and says nothing to us.
 /// WA Web treats that silence as the failure signal, arming a one-minute timer
 /// on `primary_hello_received` and regenerating the code when it fires
 /// (`Link/DevicePhoneNumberCodeScreen.react.js`).
@@ -1067,7 +1053,7 @@ fn pair_success_timeout(
 ///
 /// Keyed on the ref *and* the attempt: pair-success, a cancellation, or a
 /// replacement code all leave a state this does not match, and a retry accepted
-/// partway through the window owns its own attempt - so neither the timeout nor
+/// partway through the window owns its own attempt — so neither the timeout nor
 /// a failed `companion_finish` may write off a flow that moved on.
 ///
 /// The state is cleared before the caller's event goes out, so a consumer
@@ -1117,7 +1103,7 @@ async fn retire_stage_two_flow_locked(
 /// Stage 2 derives the adv secret from the key bundle and persists it before
 /// `companion_finish` goes out, so a flow that ends there leaves the device
 /// holding a secret only the primary that failed to link could ever match. WA
-/// Web sheds the same value whenever a linking flow restarts -
+/// Web sheds the same value whenever a linking flow restarts —
 /// `initializeAltDeviceLinking` clears it and `initializeQRLinking` generates a
 /// fresh one (`Alt/DeviceLinkingApi.js`).
 ///
@@ -1137,7 +1123,7 @@ async fn replace_adv_secret_key(client: &Arc<Client>) {
         ))
         .await;
     // The QR payload embeds this key, and a code already on screen would now
-    // pair against a secret nothing matches - see `Client::refresh_pairing_qr`.
+    // pair against a secret nothing matches — see `Client::refresh_pairing_qr`.
     client.refresh_pairing_qr().await;
 }
 
@@ -1168,7 +1154,7 @@ async fn handle_refresh_code(
         .map(|v| v.as_str().as_ref() == "true")
         .unwrap_or(false);
 
-    // Ignore a refresh whose ref doesn't match the outstanding code - matches
+    // Ignore a refresh whose ref doesn't match the outstanding code — matches
     // WA Web's `getCurrentRef()` guard. A matching one retires the flow on the
     // spot: the consumer is being told to request a replacement, and leaving
     // the old flow standing would make `pair_with_code` reject it. WA Web does
@@ -1377,7 +1363,7 @@ mod tests {
 
     /// Validation runs before the outstanding-flow check, so a second caller
     /// with a bad number fails as `PhoneNumberTooShort` and never reaches the
-    /// suppressed variants. It must still stay silent while a code is live -
+    /// suppressed variants. It must still stay silent while a code is live —
     /// which is why the suppression asks the state, not the error.
     #[tokio::test]
     async fn a_validation_failure_beside_a_live_code_is_not_reported() {
@@ -1462,7 +1448,7 @@ mod tests {
         );
     }
 
-    /// `feature-not-available` is the one refusal that retrying cannot fix - it
+    /// `feature-not-available` is the one refusal that retrying cannot fix — it
     /// must not read as throttled, or a consumer would back off forever instead
     /// of falling back to the QR code the way WA Web does.
     #[test]
@@ -1863,7 +1849,7 @@ mod tests {
     }
 
     /// A `refresh_code` for a different ref (or with no flow in progress) is
-    /// ignored - no event, matching WA Web's `getCurrentRef()` guard.
+    /// ignored — no event, matching WA Web's `getCurrentRef()` guard.
     #[tokio::test]
     async fn refresh_code_mismatched_ref_is_ignored() {
         let client = create_test_client().await;
@@ -1887,7 +1873,7 @@ mod tests {
     // WA Web guards `startAltLinkingFlow` with `invariant(stage === Initialized)`
     // (`Alt/DeviceLinkingApi.js`): a second `companion_hello` may only follow an
     // explicit `initializeAltDeviceLinking()`. Silently minting a second code
-    // strands whoever is reading the first one - the server keeps routing
+    // strands whoever is reading the first one — the server keeps routing
     // `primary_hello` by phone number, so the stale code reaches stage 2 and the
     // primary is handed a key bundle its code cannot open.
 
@@ -2018,7 +2004,7 @@ mod tests {
 
     /// The happy path: the server takes the bundle, so the flow stays open for
     /// the `pair-success` that follows. Proven against the silence timer rather
-    /// than by inspection - an accepted answer must reach the end of the window
+    /// than by inspection — an accepted answer must reach the end of the window
     /// as silence, never as a refusal.
     #[tokio::test(start_paused = true)]
     async fn an_accepted_companion_finish_keeps_the_flow_open() {
@@ -2032,7 +2018,7 @@ mod tests {
         answer_companion_finish(&client, &transport, 0, None).await;
 
         advance_past(PairCodeUtils::companion_finish_iq_timeout()).await;
-        // The stage-2 task is detached, so a clock jump alone proves nothing -
+        // The stage-2 task is detached, so a clock jump alone proves nothing —
         // it needs turns of the executor to act on what it received.
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -2167,7 +2153,7 @@ mod tests {
         assert!(is_waiting(&client).await, "the retry keeps the slot");
     }
 
-    /// An unanswered `companion_finish` is not a refusal - it is the silence
+    /// An unanswered `companion_finish` is not a refusal — it is the silence
     /// [`start_pair_success_timeout`] already owns, over a longer window. Ending
     /// the flow on the shorter IQ timeout would cut a link the server may still
     /// be completing.
@@ -2223,7 +2209,7 @@ mod tests {
     }
 
     /// The other side of that: a flow cancelled before stage 2 never rotated
-    /// anything, and a paired device's secret is the account's own - re-minting
+    /// anything, and a paired device's secret is the account's own — re-minting
     /// either would be destructive.
     #[tokio::test]
     async fn cancelling_leaves_a_secret_stage_two_never_touched() {
@@ -2283,7 +2269,7 @@ mod tests {
         assert!(PairCodeUtils::validate_code(&code));
     }
 
-    /// An expired code strands nobody - its holder cannot complete it either -
+    /// An expired code strands nobody — its holder cannot complete it either —
     /// so it must not block a fresh request.
     #[tokio::test]
     async fn an_expired_code_does_not_block_a_new_one() {
@@ -2302,7 +2288,7 @@ mod tests {
     }
 
     /// The server's `refresh_code` asks for a replacement, so it must also
-    /// clear the way for one - WA Web's `force_manual_refresh` path calls
+    /// clear the way for one — WA Web's `force_manual_refresh` path calls
     /// `initializeAltDeviceLinking()` before the screen re-requests.
     #[tokio::test]
     async fn refresh_code_clears_the_flow_it_asks_to_replace() {
@@ -2322,7 +2308,7 @@ mod tests {
     /// Regression: the guard has to survive two callers, not just two calls.
     /// Checking the state and then releasing the lock across the
     /// `companion_hello` round trip lets both pass, and the second response
-    /// overwrites the first flow's key material - so the code returned first
+    /// overwrites the first flow's key material — so the code returned first
     /// can no longer complete.
     #[tokio::test]
     async fn a_request_racing_another_is_refused_too() {
@@ -2415,7 +2401,7 @@ mod tests {
     /// Regression: a second-granularity stamp is not an identity. Cancel a
     /// request and start its replacement inside the same wall-clock second and
     /// both claims carry the same number, so the first one's late response
-    /// installs its own code over the replacement's claim - and its failure
+    /// installs its own code over the replacement's claim — and its failure
     /// path would release the replacement's.
     #[tokio::test]
     async fn a_claim_is_identified_by_more_than_the_second_it_started_in() {
@@ -2538,7 +2524,7 @@ mod tests {
     /// Regression: the pairing ref and any in-flight `companion_hello` belong to
     /// the connection that carried them. Left standing across a teardown, they
     /// make the one-code guard reject the request that reconnecting is supposed
-    /// to enable - for the rest of the validity window.
+    /// to enable — for the rest of the validity window.
     #[tokio::test]
     async fn a_teardown_does_not_leave_the_slot_claimed() {
         let (client, _transport) = create_iq_test_client().await;
@@ -2552,8 +2538,8 @@ mod tests {
         );
     }
 
-    /// Regression: a caller that gives up on the request - a `timeout` shorter
-    /// than the IQ's own, say - used to leave its claim behind, and an orphaned
+    /// Regression: a caller that gives up on the request — a `timeout` shorter
+    /// than the IQ's own, say — used to leave its claim behind, and an orphaned
     /// claim rejects every later request for the rest of the validity window.
     #[tokio::test]
     async fn dropping_the_request_hands_the_claim_back() {
@@ -2606,7 +2592,7 @@ mod tests {
 
     /// The predicate stage 1 rechecks before putting `companion_hello` on the
     /// wire. Sending after a withdrawal registers a second flow for this number
-    /// on the server, which then routes `primary_hello` to whichever it likes -
+    /// on the server, which then routes `primary_hello` to whichever it likes —
     /// the overlap the claim exists to prevent. (The race itself has no
     /// deterministic test: the derivation it runs against is real CPU work.)
     #[tokio::test]
@@ -2636,7 +2622,7 @@ mod tests {
     // ── Stage-2 liveness (WA Web parity) ─────────────────────────────────────
 
     /// Regression: WA Web acks the `primary_hello` notification before stage 2
-    /// runs - `Alt/DeviceLinkingHandleNotification.js` starts
+    /// runs — `Alt/DeviceLinkingHandleNotification.js` starts
     /// `handlePrimaryHello` without awaiting it and returns the ack in the same
     /// expression. Holding the ack behind a 131k-round PBKDF2 is a divergence
     /// the server sees. Runs on the default current-thread runtime, so the
@@ -2699,7 +2685,7 @@ mod tests {
     /// the lock, that its flow was replaced rather than merely retired. Matching
     /// on the variant alone reads the replacement as its own flow, and it would
     /// then persist a retired adv secret and answer with a `companion_finish`
-    /// keyed to the old ref - breaking the replacement that was about to work.
+    /// keyed to the old ref — breaking the replacement that was about to work.
     #[tokio::test]
     async fn a_stage_two_task_does_not_answer_for_the_flow_that_replaced_it() {
         let (client, transport) = create_iq_test_client().await;
@@ -2758,7 +2744,7 @@ mod tests {
     }
 
     /// Regression: `companion_finish` leaving the socket is not the end of the
-    /// flow - the server may still never send `pair-success` (a primary that
+    /// flow — the server may still never send `pair-success` (a primary that
     /// could not open the key bundle simply goes quiet). WA Web arms a
     /// one-minute timer on `primary_hello_received`
     /// (`Link/DevicePhoneNumberCodeScreen.react.js`) and regenerates the code
@@ -2956,7 +2942,7 @@ mod tests {
 
         advance_past(PairCodeUtils::primary_hello_pair_success_timeout()).await;
         // The timer task is spawned, so it needs turns of the executor, not just
-        // a clock jump - `poll_until` would return on its first check here.
+        // a clock jump — `poll_until` would return on its first check here.
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }

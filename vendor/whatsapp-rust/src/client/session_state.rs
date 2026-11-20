@@ -155,6 +155,20 @@ impl Client {
         self.session_state.reconnect_errors.load(ordering)
     }
 
+    /// Resets the backoff for a `reconnect_immediately()` unless a penalty is
+    /// pending, and says whether it did. One transition, so a manual
+    /// `reconnect()` cannot set its penalty and `MANUAL_RECONNECT_ATTEMPT`
+    /// between the check and the reset and have the reset erase the attempt.
+    pub(super) fn release_unpenalized_backoff(&self) -> bool {
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            if state.snapshot().penalty_pending() {
+                return false;
+            }
+            state.reset_backoff();
+            true
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn backoff_penalty_pending(&self, ordering: Ordering) -> bool {
         self.session_state.status.load(ordering) & SessionState::PENALTY != 0
@@ -321,6 +335,10 @@ impl Client {
         let ticket = state.claim_authentication().ok()?;
         self.connection_generation
             .store(ticket.generation().get(), Ordering::SeqCst);
+        #[cfg(feature = "mobile-core")]
+        self.session_state
+            .status
+            .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
         self.session_state.publish(&state, Ordering::SeqCst);
         Some(ticket)
     }
@@ -364,6 +382,10 @@ impl Client {
             .expect("worker generation exhausted");
         self.connection_generation
             .store(state.snapshot().generation().get(), Ordering::SeqCst);
+        #[cfg(feature = "mobile-core")]
+        self.session_state
+            .status
+            .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
         self.session_state.publish(&state, Ordering::SeqCst);
         previous.get()
     }
@@ -380,6 +402,10 @@ impl Client {
                 .expect("fixture generation"),
         );
         self.connection_generation.store(generation, ordering);
+        #[cfg(feature = "mobile-core")]
+        self.session_state
+            .status
+            .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
         self.session_state.publish(&state, Ordering::SeqCst);
     }
 
@@ -406,6 +432,10 @@ impl Client {
                 other => other,
             },
         );
+        #[cfg(feature = "mobile-core")]
+        self.session_state
+            .status
+            .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
         self.session_state.publish(&state, Ordering::SeqCst);
         previous
     }

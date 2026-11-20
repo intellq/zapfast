@@ -61,6 +61,8 @@ pub enum DeregistrationOutcome {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DeregistrationSkipReason {
+    /// A registered phone is the primary account, not a companion to unlink.
+    MobilePrimary,
     /// The socket was disconnected when logout checked it.
     Offline,
     /// No phone-number identity was available for the companion request.
@@ -101,6 +103,9 @@ pub enum RunCompletionReason {
 pub enum ProtocolTerminalReason {
     StreamErrorCode(u16),
     ConnectFailure(ConnectFailureReason),
+    /// The authenticated server supplied an invalid primary account identity.
+    /// This is a local validation failure, not a fabricated server error code.
+    InvalidPrimaryIdentity,
     /// A nonempty stream-conflict type, classified without retaining its text.
     Conflict(ConflictKind),
 }
@@ -161,6 +166,18 @@ impl Drop for Client {
 }
 
 impl Client {
+    /// Whether this client was explicitly configured as a registered mobile primary.
+    pub fn is_mobile_primary(&self) -> bool {
+        #[cfg(feature = "mobile-core")]
+        {
+            self.mobile_session.is_some()
+        }
+        #[cfg(not(feature = "mobile-core"))]
+        {
+            false
+        }
+    }
+
     fn clear_protocol_terminal_reason(&self) {
         *self
             .protocol_terminal_reason
@@ -181,7 +198,7 @@ impl Client {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
     }
-    /// WA Web `resetDelay: 30000` - only after a connection has stayed up this
+    /// WA Web `resetDelay: 30000` — only after a connection has stayed up this
     /// long is the reconnect backoff counter reset to its base.
     #[cfg(test)]
     pub(crate) const STABLE_CONNECTION_RESET: Duration =
@@ -194,14 +211,14 @@ impl Client {
     /// send, so it queues behind whatever is already in flight there; on a
     /// black-holed connection that write is not refused, it is retried by the
     /// kernel until `tcp_retries2` runs out (~15 minutes on Linux). Every
-    /// teardown path here runs on the caller's thread of control - the run loop
-    /// for a reconnect, the application's for `shutdown()` - so an untimed
+    /// teardown path here runs on the caller's thread of control — the run loop
+    /// for a reconnect, the application's for `shutdown()` — so an untimed
     /// close parks the whole client behind a socket the OS has not finished
     /// failing. Two seconds is far past what a live socket needs (the close
     /// frame is one small write) and far short of what a dead one costs.
     ///
     /// Walking away is safe: the transport is dropped with the connection
-    /// state, and the close is best-effort anyway - the server drops a session
+    /// state, and the close is best-effort anyway — the server drops a session
     /// whose socket stops answering.
     pub(crate) const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -240,7 +257,7 @@ impl Client {
     /// Synchronous flag-only equivalent of the first lines of `shutdown()`.
     /// Spawned tasks watching `is_shutting_down()` / `shutdown_notifier` exit
     /// on their next poll. Does NOT flush, close the transport, or touch
-    /// persistence - prefer `shutdown()` whenever you can `await`. Exists
+    /// persistence — prefer `shutdown()` whenever you can `await`. Exists
     /// for `Drop` impls on FFI wrappers (e.g. `WasmWhatsAppClient`) that
     /// can't run async cleanup synchronously.
     pub fn signal_shutdown_sync(&self) {
@@ -269,7 +286,7 @@ impl Client {
             .unwrap_or_else(|p| p.into_inner())
             .notify();
         // Also the session signal, because this is the one point every
-        // connection ends through - planned or fatal. `handle_stream_error`
+        // connection ends through — planned or fatal. `handle_stream_error`
         // makes a client terminal by setting `session_state` and
         // `expected_disconnect` and then calling only this; work parked in
         // `await_connection` would otherwise wait for the run loop to unwind far
@@ -340,7 +357,7 @@ impl Client {
         // The reconnect preference alone is not proof: an application may
         // disable it on a healthy connection to mean "do
         // not come back after this one ends". The internal paths that really do
-        // end the session - conflict, 516, an unrecoverable connect failure -
+        // end the session — conflict, 516, an unrecoverable connect failure —
         // always set `expected_disconnect` alongside it, so the pair is what
         // separates a policy from a verdict.
         //
@@ -348,7 +365,7 @@ impl Client {
         // `is_running` and breaking, without firing the notifier or touching
         // `expected_disconnect`, so that pairing has to count too. It is read
         // together with a dead socket, because `is_running` is also false for a
-        // direct-connect client that never started a supervision loop - and one
+        // direct-connect client that never started a supervision loop — and one
         // of those with a live connection is not finished, it just never had a
         // loop to end. By the time the run loop breaks, `cleanup_connection_state`
         // has already cleared `is_connected`, so the real exit still reads as one.
@@ -372,9 +389,9 @@ impl Client {
     ///
     /// A named transition rather than two stores at the branch, because the
     /// notify is not optional here and there is nowhere else to learn of it:
-    /// this is the only terminal transition that fires no notifier - a later
+    /// this is the only terminal transition that fires no notifier — a later
     /// `run()` must stay possible, so the shutdown one is deliberately left
-    /// alone - and announces no socket, ever again. Work parked waiting for a
+    /// alone — and announces no socket, ever again. Work parked waiting for a
     /// connection finds out here or not at all.
     pub(crate) fn stop_supervision_loop(&self) {
         self.stop_driver_state();
@@ -503,6 +520,8 @@ impl Client {
         extensions: ClientExtensions,
     ) -> ClientAssembly {
         let ClientExtensions {
+            #[cfg(feature = "mobile-core")]
+            mobile_session,
             #[cfg(feature = "client-lifecycle")]
             lifecycle,
             #[cfg(feature = "plugins")]
@@ -518,20 +537,21 @@ impl Client {
             additional_static_media_hosts,
             history_sync_admission,
             connect_admission,
+            offline_drain_permits,
         } = extensions;
+        let offline_drain_permits = resolve_offline_drain_permits(offline_drain_permits);
         let mut unique_id_bytes = [0u8; 2];
         rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut unique_id_bytes);
 
-        let device_snapshot = persistence_manager.get_device_snapshot();
-        let mut core_device = device_snapshot.core.clone();
-        core_device.status_privacy = None;
-        let core = wacore::client::CoreClient::new(core_device);
+        let core = ClientCore {
+            event_bus: wacore::types::events::CoreEventBus::new(),
+        };
 
         // `MajorSyncTask` queue. 8 slots, not 32: `async_channel` allocates the
         // whole ring up front (~66 B/slot), so the depth is always-resident
         // structure on every client, and this queue is empty on every idle one.
-        // The producers are history-sync and app-state notifications - rare, and
-        // history sync is separately concurrency-capped at 2 in the worker - so a
+        // The producers are history-sync and app-state notifications — rare, and
+        // history sync is separately concurrency-capped at 2 in the worker — so a
         // backlog deeper than 8 means the worker is wedged, in which case
         // back-pressuring a detached notification handler is the better answer
         // than buffering more of them.
@@ -561,6 +581,10 @@ impl Client {
             send_active_receipts: AtomicU32::new(0),
             ik_handshake_failures: AtomicU32::new(0),
             noise_cert_policy,
+            #[cfg(feature = "mobile-core")]
+            mobile_session,
+            #[cfg(feature = "mobile-core")]
+            mobile_handshake_attempts: AtomicU32::new(0),
             additional_static_media_hosts,
             shutdown_notifier: wacore::runtime::ShutdownNotifier::new(),
             connection_shutdown: std::sync::Mutex::new(wacore::runtime::ShutdownNotifier::new()),
@@ -590,15 +614,16 @@ impl Client {
             unified_session: crate::unified_session::UnifiedSessionManager::new(),
 
             signal_cache: Arc::new(crate::store::signal_cache::SignalStoreCache::new()),
-            message_processing_semaphore: std::sync::Mutex::new(Arc::new(
-                async_lock::Semaphore::new(1),
+            message_processing_semaphore: std::sync::Mutex::new(MessagePermitSemaphore::drain(
+                offline_drain_permits,
             )),
             message_semaphore_generation: AtomicU64::new(0),
+            offline_drain_permits,
             // Coordination caches: capacity-only eviction, no TTL/TTI.
             // These hold live mutexes and channel senders; time-based eviction
             // while tasks hold references would silently break serialisation.
             // The evict_guard also blocks capacity eviction of a mutex a task is
-            // holding (strong_count > 1) - evicting it would mint a second mutex
+            // holding (strong_count > 1) — evicting it would mint a second mutex
             // and let two writers race the same Signal session.
             session_locks: Cache::builder()
                 .max_capacity(cache_config.session_locks_capacity.max(1))
@@ -680,6 +705,7 @@ impl Client {
 
             session_state: SessionState::new(true),
             pause_state_notifier: event_listener::Event::new(),
+            immediate_reconnect_notifier: event_listener::Event::new(),
             pause_generation: AtomicU64::new(0),
             connection_publish: Mutex::new(()),
 
@@ -847,7 +873,7 @@ impl Client {
     ///
     /// Returns when the session is over for good: [`shutdown`](Self::shutdown),
     /// [`logout`](Self::logout), or a connection ending with auto-reconnect off.
-    /// [`pause`](Self::pause) does not end it - the loop parks and this call
+    /// [`pause`](Self::pause) does not end it — the loop parks and this call
     /// keeps running until [`resume`](Self::resume) or one of the above.
     ///
     /// Preserves this loop's observed outcome, independently of shutdown reports.
@@ -1027,19 +1053,19 @@ impl Client {
             }
 
             // The application having asked this client to stop, which
-            // `expected_disconnect` cannot answer on its own - twice over. The
+            // `expected_disconnect` cannot answer on its own — twice over. The
             // post-pairing 515 sets that flag too, and every attempt *clears* it
             // at the top of this loop, so a `shutdown()` landing during the
             // attempt (a window as wide as the 20s connect timeout) leaves no
             // trace in it at all. Left to it, the loop announced a reconnect
             // that the shutdown had already ruled out, then fell straight out of
-            // the `while` - the log claiming the opposite of what had happened.
+            // the `while` — the log claiming the opposite of what had happened.
             //
             // Asked instead from the two signals a per-attempt reset cannot
             // reach: the shutdown latch, set once and never cleared by
             // `shutdown`, `logout` and `signal_shutdown_sync`, and
             // `is_running`, this loop's own stop condition. The trailing pair is
-            // the same question at the ordering the flags are published in - the
+            // the same question at the ordering the flags are published in — the
             // Acquire pairs with the Release in `publish_terminal_verdict`,
             // which clears the reader flag *before* publishing the verdict, so a
             // verdict read here guarantees the cleared flag is visible to the
@@ -1049,9 +1075,9 @@ impl Client {
             // What is left is a `shutdown()` that *begins* after this question
             // has been answered, and no check placed earlier can observe one:
             // the lines below report the state at the moment they are written,
-            // which is all a log can do. The loop is still correct there - the
+            // which is all a log can do. The loop is still correct there — the
             // `while` condition, and the shutdown the backoff races, both see
-            // it - so the cost is one already-stale line, not a session that
+            // it — so the cost is one already-stale line, not a session that
             // fails to end.
             let reconnect = wacore::protocol::reconnect::reconnect_action(
                 shutdown.is_fired()
@@ -1081,6 +1107,14 @@ impl Client {
                 };
                 break;
             }
+
+            // Registered before the expected-disconnect flag is read, for the
+            // same edge-trigger reason as `pause_changed` below: a
+            // `reconnect_immediately()` that sets the flag just after this read
+            // fires its notify later, after its teardown, and only a listener
+            // that already exists catches it. Without one the loop parks for a
+            // delay the caller asked it to skip.
+            let immediate_reconnect = self.immediate_reconnect_notifier.listen();
 
             // If this was an expected disconnect (e.g., 515 after pairing), reconnect immediately
             if wacore::protocol::reconnect::reconnect_action(
@@ -1132,7 +1166,7 @@ impl Client {
             );
             // Race the wait against the terminal shutdown: the loop only tests
             // `is_running` at the top, so a bare sleep would hold a shutdown
-            // unobserved for as long as the backoff runs - up to the 900s cap,
+            // unobserved for as long as the backoff runs — up to the 900s cap,
             // which a 429 reaches in a couple of stream errors. Falling through
             // is the whole fix; the loop condition handles the exit.
             //
@@ -1143,9 +1177,11 @@ impl Client {
             // watching it would collapse the backoff instead of interrupting it.
             let shutdown_fired = wacore::runtime::wait_for_shutdown(&shutdown);
             let reconnect_disabled = self.wait_for_auto_reconnect_disabled();
+            let immediate_reconnect =
+                self.wait_for_unpenalized_immediate_reconnect(immediate_reconnect);
             // Third arm for the pause state, on the listener registered
             // above. `pause()` landing here must not wait out a delay before
-            // parking, and `resume()` must not wait one out at all - the
+            // parking, and `resume()` must not wait one out at all — the
             // contract is that a pause owes no backoff, and the cap is 900s.
             // A bare session-state notification must not complete this arm:
             // every teardown fires it and would collapse the backoff. The
@@ -1168,6 +1204,16 @@ impl Client {
                 _ = pause_changed.fuse() => {
                     client_log!(self, debug, "Pause state changed during reconnect backoff, re-reading it.");
                 }
+                // The application asked to skip the backoff while it was
+                // already running, and no server penalty stands behind it (see
+                // `wait_for_unpenalized_immediate_reconnect`). Forgiven the same
+                // way the expected-disconnect branch above forgives it; the top
+                // of the loop still honours a pause and any installed admission
+                // policy before dialling. The reset itself happened in that
+                // future, under the same lock as its penalty check.
+                _ = immediate_reconnect.fuse() => {
+                    client_log!(self, info, "Immediate reconnect requested during reconnect backoff, reconnecting now.");
+                }
             }
         }
         #[cfg(feature = "client-lifecycle")]
@@ -1178,6 +1224,37 @@ impl Client {
             RunCompletionReason::ShutdownRequested
         } else {
             completion
+        }
+    }
+
+    /// Completes on a `reconnect_immediately()` the backoff may honour, having
+    /// reset that backoff.
+    ///
+    /// Not while a backoff penalty is pending: that delay is one the server
+    /// asked for (a 429 adds five Fibonacci steps) or a manual `reconnect()`
+    /// imposed, not one accrued from local failures. The callers that land here
+    /// are the repeating ones (a host watchdog, a wake handler, a Reconnect
+    /// button), so releasing on them would turn a rate-limit backoff into a dial
+    /// per call. Such a request is ignored and the backoff runs on, which is
+    /// what it did before this arm existed. The penalty clears only on the next
+    /// authenticated connection, so it cannot lapse during the wait.
+    async fn wait_for_unpenalized_immediate_reconnect(
+        &self,
+        mut listener: event_listener::EventListener,
+    ) {
+        loop {
+            listener.await;
+            // Checks the penalty and resets the backoff under one lock; see
+            // `release_unpenalized_backoff`.
+            if self.release_unpenalized_backoff() {
+                return;
+            }
+            client_log!(
+                self,
+                debug,
+                "Immediate reconnect ignored during a penalised reconnect backoff."
+            );
+            listener = self.immediate_reconnect_notifier.listen();
         }
     }
 
@@ -1292,7 +1369,7 @@ impl Client {
         // a flag only the loop consults is one an in-flight attempt can outrun,
         // publishing a live socket for a client the application has parked.
         // Refused here and re-read at every step below, `pause()` means what it
-        // says. Not final, unlike a shutdown - `resume()` lifts it.
+        // says. Not final, unlike a shutdown — `resume()` lifts it.
         if self.is_paused() {
             return Err(ConnectError::Paused);
         }
@@ -1301,10 +1378,9 @@ impl Client {
 
     /// Why this connection attempt must not go on, if it must not.
     ///
-    /// Re-asked at every step of the connect graph, because both answers can
-    /// arrive while a version fetch, a transport and a handshake are being
-    /// awaited - a window as wide as the 20s connect timeout. Checked once at
-    /// the start, either one would be published straight over.
+    /// Re-asked at each checkpoint and under the publication lock. Shutdown
+    /// also interrupts network waits, while pause generations must survive a
+    /// pause/resume pair that completes during an attempt.
     fn connect_refusal(&self, attempt_pause_generation: u64) -> Option<ConnectError> {
         if self.shutdown_signal().is_fired() || self.session_state.is_terminal() {
             return Some(ConnectError::Shutdown);
@@ -1312,7 +1388,7 @@ impl Client {
         // The generation, not just the flag: a `pause()` and `resume()` that
         // both complete while this attempt is awaiting its handshake leave every
         // level-triggered read of the flag saying `false`, and the attempt sails
-        // on - carrying an `outbound_flush` scope it reopened before the pause
+        // on — carrying an `outbound_flush` scope it reopened before the pause
         // closed, so its receipts, retries and transport acks would be dropped
         // for the life of the connection. An attempt that spanned a pause is not
         // the connection the resume asked for; the next one is.
@@ -1351,7 +1427,7 @@ impl Client {
         let loop_result = self.read_messages_loop().await;
         // Consume intentional_reconnect on EVERY exit, reading it AFTER the loop
         // ends (reconnect() sets it while the loop runs, then tears down via the
-        // shutdown signal - the Expected path). Consuming it only on some paths
+        // shutdown signal — the Expected path). Consuming it only on some paths
         // left it stale for the next connection, misclassifying the next genuine
         // disconnect as intentional and swallowing its Disconnected event.
         let intentional = self.consume_intentional_session_disconnect();
@@ -1359,30 +1435,57 @@ impl Client {
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
         let terminal_reason = self.take_protocol_terminal_reason();
-        let unexpected_disconnect = match loop_result {
-            Ok(node_io::ReadLoopExit::Expected) => {
-                debug!("Message loop exited gracefully (expected disconnect).");
+        // The pending SDK-local outcome shares the lifecycle lock with
+        // generation retirement. A replaced driver's owner cannot consume it.
+        #[cfg(feature = "mobile-core")]
+        let primary_app_state_failure = {
+            let state = self
+                .session_state
+                .lifecycle_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.connection_owner() == owner
+                && self
+                    .session_state
+                    .status
+                    .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed)
+                    & SessionState::PRIMARY_APP_STATE_FAILURE
+                    != 0
+        };
+        #[cfg(not(feature = "mobile-core"))]
+        let primary_app_state_failure = false;
+        let unexpected_disconnect = if primary_app_state_failure {
+            if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
                 None
+            } else {
+                Some(DisconnectReason::PrimaryAppStateInitializationFailed)
             }
-            Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
-                if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
-                    debug!("Message loop exited during expected disconnect.");
+        } else {
+            match loop_result {
+                Ok(node_io::ReadLoopExit::Expected) => {
+                    debug!("Message loop exited gracefully (expected disconnect).");
                     None
-                } else {
-                    // read_messages_loop already logged this at info; a clean
-                    // recycle stays quiet here too.
-                    Some(reason)
                 }
-            }
-            Err(e) => {
-                if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
-                    debug!("Message loop exited during expected disconnect.");
-                    None
-                } else {
-                    // read_messages_loop already logged the cause at warn; keep
-                    // this at debug to avoid double-reporting.
-                    debug!("Message loop exited, will reconnect if enabled: {e:#}");
-                    Some(e.into_reason())
+                Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
+                    if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
+                        debug!("Message loop exited during expected disconnect.");
+                        None
+                    } else {
+                        // read_messages_loop already logged this at info; a clean
+                        // recycle stays quiet here too.
+                        Some(reason)
+                    }
+                }
+                Err(e) => {
+                    if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
+                        debug!("Message loop exited during expected disconnect.");
+                        None
+                    } else {
+                        // read_messages_loop already logged the cause at warn; keep
+                        // this at debug to avoid double-reporting.
+                        debug!("Message loop exited, will reconnect if enabled: {e:#}");
+                        Some(e.into_reason())
+                    }
                 }
             }
         };
@@ -1410,9 +1513,23 @@ impl Client {
         Connection { client: self }
     }
 
+    /// Both terminal shutdown publishers also fire the session wake. Share
+    /// that wake with connected work instead of retaining another lazy event
+    /// for a temporary connect wait. Register before the final sticky check;
+    /// pause, readiness and reconnect hints must only cause a re-check.
+    async fn wait_for_connect_shutdown(&self, shutdown: &wacore::runtime::ShutdownSignal) {
+        while !shutdown.is_fired() {
+            let changed = self.session_state_notifier.listen();
+            if shutdown.is_fired() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     // err(level = "warn", ...): run()'s caller already classifies failures here itself
-    // (debug! for a transient HandshakeError worth a quiet retry, error! otherwise - see
-    // run()'s connect_err handling) - the default ERROR level on this span ignored that
+    // (debug! for a transient HandshakeError worth a quiet retry, error! otherwise — see
+    // run()'s connect_err handling) — the default ERROR level on this span ignored that
     // and turned every transient handshake retry into its own GlitchTip issue. A genuine
     // failure still surfaces via that caller's error! call, independent of this span's level.
     #[cfg_attr(
@@ -1426,11 +1543,50 @@ impl Client {
         )
     )]
     async fn connect_graph(self: &Arc<Self>) -> Result<Connection<'_>, ConnectError> {
+        // Persisted role is checked on every reconnect, before version or transport I/O.
+        if self
+            .persistence_manager
+            .get_device_snapshot()
+            .mobile_session
+            .is_some()
+            != self.is_mobile_primary()
+        {
+            return Err(ConnectError::InvalidSessionRole);
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = &self.mobile_session {
+            session
+                .validate_device(&self.persistence_manager.get_device_snapshot())
+                .map_err(handshake::HandshakeError::Mobile)?;
+            let clock = self
+                .runtime
+                .instance_clock()
+                .ok_or(handshake::HandshakeError::Mobile(
+                    wacore::mobile::MobileSessionError::MissingClock,
+                ))?;
+            let reading = clock.reading().map_err(|_| {
+                handshake::HandshakeError::Mobile(
+                    wacore::mobile::MobileSessionError::MalformedClock,
+                )
+            })?;
+            if reading.wall_time_millis() < 0 {
+                return Err(handshake::HandshakeError::Mobile(
+                    wacore::mobile::MobileSessionError::MalformedClock,
+                )
+                .into());
+            }
+        }
+
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.conn.connect", module_path!());
 
         let attempt = self.begin_connection_attempt()?;
         let _guard = scopeguard::guard(attempt, |ticket| self.finish_connection_attempt(ticket));
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = &self.mobile_session {
+            self.ensure_primary_app_state_key(session.app_state_key())
+                .await?;
+        }
 
         self.clear_protocol_terminal_reason();
         let _t = wacore::telemetry::timer(wacore::telemetry::CONNECT_DURATION);
@@ -1469,7 +1625,7 @@ impl Client {
         // drop: entries present here mean their cache-only ratchet advances
         // have no rows (e.g. a stanza that outlived the teardown settle and
         // enqueued late), and flushing those later would make each redelivery
-        // an ackable duplicate - so the cache falls with them. With nothing
+        // an ackable duplicate — so the cache falls with them. With nothing
         // dropped, anything resident is state a failed teardown flush
         // deliberately retained (committed/acked, never redelivered) for the
         // next successful flush to persist.
@@ -1486,30 +1642,67 @@ impl Client {
         // WA Web: both MQTT and DGW transports use a 20s connect timeout.
         // Without this, a dead network blocks on the OS TCP SYN timeout (~60-75s).
         // Version fetch is also wrapped so a hung HTTP request doesn't block connect().
-        let version_future = rt_timeout(
-            &*self.runtime,
-            TRANSPORT_CONNECT_TIMEOUT,
+        let version_future = rt_timeout(&*self.runtime, TRANSPORT_CONNECT_TIMEOUT, async {
+            if self.is_mobile_primary() {
+                return Ok(None);
+            }
             crate::version::resolve_and_update_version_on(
                 &self.persistence_manager,
                 &self.http_client,
                 self.override_version,
                 &self.runtime,
-            ),
-        );
-        let transport_future = rt_timeout(
-            &*self.runtime,
-            TRANSPORT_CONNECT_TIMEOUT,
-            self.transport_factory.create_transport(),
-        );
+            )
+            .await
+        });
+        // Retain a completed transport while the version fetch is pending so
+        // cancellation can explicitly close it before dropping the attempt.
+        let mut opened_transport = None;
+        let transport_future = async {
+            let result = rt_timeout(
+                &*self.runtime,
+                TRANSPORT_CONNECT_TIMEOUT,
+                self.transport_factory.create_transport(),
+            )
+            .await;
+            if let Ok(Ok((transport, _))) = &result {
+                opened_transport = Some(transport.clone());
+            }
+            result
+        };
 
-        debug!("Connecting WebSocket and fetching latest client version in parallel...");
-        let (version_result, transport_result) = futures::join!(version_future, transport_future);
+        if self.is_mobile_primary() {
+            debug!("Connecting registered mobile transport with explicit application version");
+        } else {
+            debug!("Connecting WebSocket and fetching latest client version in parallel...");
+        }
+        let shutdown = self.shutdown_signal();
+        let connected = {
+            let connecting = async { futures::join!(version_future, transport_future) }.fuse();
+            let stopped = self.wait_for_connect_shutdown(&shutdown).fuse();
+            futures::pin_mut!(connecting, stopped);
+            futures::select_biased! {
+                _ = stopped => None,
+                result = connecting => Some(result),
+            }
+        };
+        let Some((version_result, transport_result)) = connected else {
+            if let Some(transport) = opened_transport {
+                self.close_transport_bounded(&transport).await;
+            }
+            return Err(ConnectError::Shutdown);
+        };
 
         let version_fallback = match version_result {
             Ok(resolved) => resolved.map_err(ConnectError::Version)?,
             // A source that hangs until the timeout is unreachable, just more
             // slowly, so it settles for the same fallback a refused one does
             // rather than failing the connect a blocked host would survive.
+            Err(_) if self.is_mobile_primary() => {
+                return Err(ConnectError::Timeout {
+                    stage: ConnectStage::VersionFetch,
+                    timeout: TRANSPORT_CONNECT_TIMEOUT,
+                });
+            }
             Err(_) => crate::version::fallback_for_unreachable_source(
                 &self.persistence_manager.get_device_snapshot(),
             )
@@ -1529,7 +1722,7 @@ impl Client {
                 timeout: TRANSPORT_CONNECT_TIMEOUT,
             })?
             .map_err(ConnectError::Transport)?;
-        debug!("Version fetch and transport connection established.");
+        debug!("Client version selected and transport connection established.");
 
         // The check in `connect` cannot stand for the whole attempt: a version
         // fetch, a transport and a handshake are awaited after it, and a
@@ -1541,18 +1734,59 @@ impl Client {
             return Err(refusal);
         }
 
-        let noise_socket = match handshake::do_handshake_with_cert_policy(
-            self.runtime.clone(),
-            &self.persistence_manager,
-            &self.ik_handshake_failures,
-            transport.clone(),
-            &mut transport_events,
-            crate::socket::noise_socket::SendObservers::with_stats(self.stats.clone())
-                .with_sent_frames(self.sent_frame_tap.clone()),
-            self.noise_cert_policy,
-        )
-        .await
-        {
+        let handshake_result = {
+            let handshaking = async {
+                #[cfg(feature = "mobile-core")]
+                if let Some(session) = &self.mobile_session {
+                    let attempt = self
+                        .mobile_handshake_attempts
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                            current.checked_add(1)
+                        })
+                        .map_err(|_| {
+                            handshake::HandshakeError::Mobile(
+                                wacore::mobile::MobileSessionError::InvalidProfile(
+                                    "mobile_handshake_attempts_exhausted",
+                                ),
+                            )
+                        })?;
+                    return handshake::do_mobile_handshake(
+                        self.runtime.clone(),
+                        &self.persistence_manager,
+                        transport.clone(),
+                        &mut transport_events,
+                        crate::socket::noise_socket::SendObservers::with_stats(self.stats.clone())
+                            .with_sent_frames(self.sent_frame_tap.clone()),
+                        session,
+                        attempt,
+                    )
+                    .await;
+                }
+                handshake::do_handshake_with_cert_policy(
+                    self.runtime.clone(),
+                    &self.persistence_manager,
+                    &self.ik_handshake_failures,
+                    transport.clone(),
+                    &mut transport_events,
+                    crate::socket::noise_socket::SendObservers::with_stats(self.stats.clone())
+                        .with_sent_frames(self.sent_frame_tap.clone()),
+                    self.noise_cert_policy,
+                )
+                .await
+            }
+            .fuse();
+            let stopped = self.wait_for_connect_shutdown(&shutdown).fuse();
+            futures::pin_mut!(handshaking, stopped);
+            futures::select_biased! {
+                _ = stopped => None,
+                result = handshaking => Some(result),
+            }
+        };
+        let Some(handshake_result) = handshake_result else {
+            self.close_transport_bounded(&transport).await;
+            return Err(ConnectError::Shutdown);
+        };
+        let noise_socket = match handshake_result {
             Ok(socket) => socket,
             Err(e) => {
                 self.close_transport_bounded(&transport).await;
@@ -1573,7 +1807,7 @@ impl Client {
         // Invalidated before the socket is published, not after `<success>`
         // lands. `handle_success` sets `is_logged_in` one step before it
         // increments the generation, and the value left behind by the *previous*
-        // connection equals the generation still in place during that step - so
+        // connection equals the generation still in place during that step — so
         // without this the window reads as authenticated on a generation the
         // next instruction retires. Nothing is authenticated until this
         // connection says so itself.
@@ -1585,7 +1819,7 @@ impl Client {
         // without it, a pause landing between the two reads `is_connected` as
         // false and captures no transport, while this goes on to publish and
         // flag a connection nothing will ever tear down. Nothing here awaits
-        // network I/O - the slot writes are the whole of it - so this is not the
+        // network I/O — the slot writes are the whole of it — so this is not the
         // hazard the pause/resume ordering lock was.
         let orphan = {
             let _publish = self.connection_publish.lock().await;
@@ -1629,6 +1863,8 @@ impl Client {
     }
 
     /// Best-effort companion deregistration followed by terminal local shutdown.
+    /// Registered mobile primaries perform local shutdown and retain credentials;
+    /// there is no companion membership for device zero to remove.
     ///
     /// The report distinguishes skipped requests, confirmed IQ responses and
     /// failures, and retains this invocation's shutdown observations. Even a
@@ -1664,7 +1900,15 @@ impl Client {
         // or reachability policy. An attempt can still fail before a frame is
         // written; only a successful IQ response confirms deregistration.
         let deregistration =
-            if !self.is_socket_connected() {
+            if self.is_mobile_primary()
+                || self
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .mobile_session
+                    .is_some()
+            {
+                DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::MobilePrimary)
+            } else if !self.is_socket_connected() {
                 DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::Offline)
             } else {
                 match self.require_pn() {
@@ -1709,7 +1953,7 @@ impl Client {
     ///
     /// Terminal, not a pause. The shutdown it fires is published once and for
     /// all, so afterwards [`run`](Self::run) returns immediately and
-    /// [`connect`](Self::connect) refuses with [`ConnectError::Shutdown`] - a
+    /// [`connect`](Self::connect) refuses with [`ConnectError::Shutdown`] — a
     /// new [`Client`] over the same store is the way back. That is the semantics
     /// [`logout`](Self::logout) relies on by ending with this call, and the one
     /// [`signal_shutdown_sync`](Self::signal_shutdown_sync) reproduces for
@@ -1746,7 +1990,7 @@ impl Client {
         //
         // Commit any accumulated drain batch first so its acks land in this
         // receipt drain. Bounded like the outbound flush below: on timeout the
-        // entries simply stay unacked and the server redelivers them - and the
+        // entries simply stay unacked and the server redelivers them — and the
         // buffered receipts stay unsent too, because their SKDM/session state
         // may not be durable yet (receipting an SKDM whose sender key only
         // lives in the cache would lose it to a crash with no redelivery).
@@ -1828,7 +2072,12 @@ impl Client {
     ///
     /// Unlike [`reconnect`](Self::reconnect), which introduces a deliberate offline window,
     /// this method sets the `expected_disconnect` flag so the run loop
-    /// skips the backoff delay and reconnects as fast as possible. An installed
+    /// skips the backoff delay and reconnects as fast as possible. Called while
+    /// the run loop is already waiting out a reconnect backoff (the connection
+    /// is gone, so there is nothing to tear down), it ends that wait and resets
+    /// the backoff, unless that backoff carries a penalty (a 429 rate limit, or
+    /// a manual [`reconnect`](Self::reconnect)): then it is kept, and the call
+    /// does not shorten it. An installed
     /// [`crate::ConnectAdmission`] policy still reserves that run-loop attempt.
     #[cfg_attr(
         feature = "tracing",
@@ -1845,6 +2094,14 @@ impl Client {
         self.expect_session_disconnect();
 
         self.teardown_for_reconnect().await;
+        // After the teardown, not before: a backoff released while this call
+        // was still closing the transport could dial, and the teardown's
+        // connection shutdown would then end the attempt it had just released.
+        // When a live connection was torn down, the flag set above is what the
+        // run loop reads; this notify then finds no listener, or at worst
+        // releases one backoff of a redial that already failed, which is
+        // still the immediate retry the caller asked for.
+        self.immediate_reconnect_notifier.notify(usize::MAX);
     }
 
     async fn teardown_for_reconnect(self: &Arc<Self>) {
@@ -1869,28 +2126,28 @@ impl Client {
     /// comes back on the library's schedule, and [`shutdown`](Self::shutdown),
     /// which does not come back at all. The supervision loop started by
     /// [`run`](Self::run) stays alive and parked, so the future a caller is
-    /// awaiting keeps running and the client is **not** terminal - it is between
+    /// awaiting keeps running and the client is **not** terminal — it is between
     /// connections, on purpose, for as long as the application wants.
     ///
     /// What it guarantees: once this returns, the socket is closed, pending
     /// receipts and Signal state have been flushed on the same terms as
     /// `shutdown()`, and **no connection will be opened by anyone** until
     /// resumed. [`connect`](Self::connect) is refused with
-    /// [`ConnectError::Paused`] for as long as it holds - including an attempt
+    /// [`ConnectError::Paused`] for as long as it holds — including an attempt
     /// already in flight when this was called, which is retracted rather than
     /// published. A guarantee the run loop alone could not give: it consults
-    /// its state between attempts, and an attempt can outrun that. Idempotent -
+    /// its state between attempts, and an attempt can outrun that. Idempotent —
     /// pausing a paused client just tears down again.
     ///
     /// One qualification on "the socket is closed": an attempt still inside its
     /// handshake holds its transport in that future, where this call cannot
     /// reach it. That socket is closed by the attempt itself at its next
     /// refusal check, which can land just after this returns. What holds
-    /// unconditionally is the part a caller can act on - no such attempt ever
+    /// unconditionally is the part a caller can act on — no such attempt ever
     /// becomes a published, readable connection.
     ///
     /// What it does **not** do. It dispatches no
-    /// [`Event::Disconnected`](crate::types::events::Event) - the application
+    /// [`Event::Disconnected`](crate::types::events::Event) — the application
     /// ended this connection, so the teardown is not news, the same reasoning
     /// `reconnect()` applies. It is not a protocol-level presence change: the
     /// account stays registered and other devices see nothing. And it does not
@@ -1899,7 +2156,7 @@ impl Client {
     /// no pause, because that is the same preference the stream errors that end
     /// a session for good are read through.
     ///
-    /// Resuming reconnects like any other reconnect - new connection
+    /// Resuming reconnects like any other reconnect — new connection
     /// generation, fresh `<success>`, app state re-synced. Nothing is carried
     /// across the pause that a network drop would not also have taken.
     #[cfg_attr(
@@ -1911,7 +2168,7 @@ impl Client {
         self.record_identity_on_current_span("wa.conn.pause", module_path!());
         // Deliberately NOT serialised against `resume` with a lock. The obvious
         // way to keep a resume from cutting across this teardown is to hold one
-        // for the whole of it - and that parks `resume` behind an untimed
+        // for the whole of it — and that parks `resume` behind an untimed
         // socket close, so a transport that never answers turns "come back on
         // my word" into a session that never comes back at all. The ordering
         // that actually mattered is the reconnect backoff, and
@@ -1947,7 +2204,7 @@ impl Client {
             }
             // Not conditional on that, though. It says "the end of this attempt
             // owes no backoff", and an attempt refused before it ever published
-            // a connection owes one just as little - otherwise a pause and
+            // a connection owes one just as little — otherwise a pause and
             // resume that both land mid-connect leave the loop serving a delay
             // of up to the 900s cap for a retraction the application asked for.
             self.mark_pause_exit_pending();
@@ -1955,7 +2212,7 @@ impl Client {
             // Bound to the connection this call is ending, before the first
             // await. The flushes below are bounded but not instant, and a
             // `resume()` landing across them can have the run loop publish a
-            // replacement into this slot - a lookup made afterwards would close
+            // replacement into this slot — a lookup made afterwards would close
             // the connection the resume just asked for.
             let torn_down = self.transport.lock().await.clone();
             (had_connection, torn_down, self.connection_owner())
@@ -1974,7 +2231,7 @@ impl Client {
         // `resume()` across the await above can have a replacement installed
         // that has already reopened the outbound scope and reset the
         // per-connection notifier for itself. Fencing unconditionally would
-        // silence the connection the resume asked for - its receipts, retries
+        // silence the connection the resume asked for — its receipts, retries
         // and transport acks rejected for the life of the connection, its
         // subscribers told to stand down. Asked under the publish section, so a
         // replacement cannot appear between the question and the act it gates.
@@ -2004,7 +2261,7 @@ impl Client {
 
         // A connection nobody is reading has no `drive_connection` to run the
         // teardown behind it, and `connect()` publishes `is_connected` before
-        // handing the `Connection` back - so a caller that connected directly
+        // handing the `Connection` back — so a caller that connected directly
         // and never drove it would be left flagged connected for good, and
         // every later `connect()` refused as `AlreadyConnected`. `is_running`
         // is how the client asks whether anything is reading; when nothing is,
@@ -2013,7 +2270,7 @@ impl Client {
         // Gated on identity, not on the pause still standing: cleanup clears
         // connection state wholesale, so the question is whether the state still
         // belongs to the connection this call tore down. Asking "am I still
-        // paused" instead got that wrong in both directions - it skipped the
+        // paused" instead got that wrong in both directions — it skipped the
         // cleanup after an overlapping resume, leaving a direct caller flagged
         // connected for good, and it would have run it for a replacement.
         if had_connection
@@ -2030,8 +2287,8 @@ impl Client {
     /// The question every step of [`pause`](Self::pause) after its first await
     /// has to ask before touching anything connection-scoped. A `resume()` can
     /// have a replacement installed by then, and that replacement has already
-    /// claimed the shared state - the outbound scope, the per-connection
-    /// notifier, the connected flag - for itself.
+    /// claimed the shared state — the outbound scope, the per-connection
+    /// notifier, the connected flag — for itself.
     async fn still_owns_connection(
         &self,
         torn_down: Option<&Arc<dyn crate::transport::Transport>>,
@@ -2046,7 +2303,7 @@ impl Client {
     /// no backoff owed for an offline window the application chose. An installed
     /// [`crate::ConnectAdmission`] policy still reserves the next attempt anew.
     ///
-    /// Returns once the loop has been told, not once it is connected - wait for
+    /// Returns once the loop has been told, not once it is connected — wait for
     /// that with [`wait_for_session_ready`](Self::wait_for_session_ready). A no-op on a
     /// client that is not paused, and on one that has since been disconnected:
     /// this clears the pause, it does not undo a shutdown.
@@ -2055,7 +2312,7 @@ impl Client {
     /// deliberately does not wait for one: the teardown ends in an untimed
     /// socket close, and a resume that queued behind it could be held off for
     /// as long as an unresponsive transport cared to take. "No backoff is owed"
-    /// does not depend on the two being ordered - the run loop reads that from
+    /// does not depend on the two being ordered — the run loop reads that from
     /// the connection that ended, not from whichever call landed first.
     pub fn resume(&self) {
         if !self.resume_session_state() {
@@ -2075,7 +2332,7 @@ impl Client {
     /// Park the supervision loop for the length of a pause.
     ///
     /// Returns when the pause is released or when nothing is driving the client
-    /// any more - `shutdown()` and `logout()` clear `is_running`, and the
+    /// any more — `shutdown()` and `logout()` clear `is_running`, and the
     /// caller re-tests it, so a session ended mid-pause ends here rather than
     /// waiting for a resume that is never coming.
     ///
@@ -2185,9 +2442,9 @@ impl Client {
         // Bump the generation FIRST: it is the "this connection is over"
         // signal every per-connection loop already polls. Chat-lane workers
         // stop draining their queues (their remaining stanzas were never
-        // acked and redeliver), stale finishers/timers stand down, and -
+        // acked and redeliver), stale finishers/timers stand down, and —
         // combined with the post-permit generation re-check in
-        // process_classified_message - no decrypt can START after the
+        // process_classified_message — no decrypt can START after the
         // permit-held cache settle below, so no rowless ratchet advances can
         // dirty the cache behind teardown's back.
         let closed_generation = self.advance_session_generation();
@@ -2213,7 +2470,7 @@ impl Client {
         // The coalesced-flush scheduler needs no explicit reset: its state is
         // generation-scoped, so the bump above already hands ownership to the
         // next connection's first request and retires any stale worker.
-        // Note: node_waiters are intentionally NOT cleared here - they are
+        // Note: node_waiters are intentionally NOT cleared here — they are
         // cross-connection (callers may register a waiter before an action that
         // completes on a subsequent connection, e.g. after 515 reconnect).
         // sent_node_waiters ARE cleared because they match pre-encryption
@@ -2248,8 +2505,8 @@ impl Client {
             .take();
         // Stop the noise sender explicitly rather than leaving it to the last
         // `Arc` clone. Its callers hold the socket across their awaits, so a
-        // send parked on a dead transport keeps the task - and the transport's
-        // sink - alive well past this teardown, and the close below would then
+        // send parked on a dead transport keeps the task — and the transport's
+        // sink — alive well past this teardown, and the close below would then
         // queue behind a write the kernel is still retrying. Done before the
         // close for that reason, and after the caller's bounded outbound flush,
         // so nothing that was still allowed to go out is cancelled here.
@@ -2289,7 +2546,7 @@ impl Client {
         // Commit any accumulated drain batch and settle the Signal cache in
         // ONE permit-held section (see teardown_inbound_commits_bounded):
         // persisting ratchet advances while dropping their uncommitted batch
-        // entries - or while an old lane worker is mid-decrypt - would turn
+        // entries — or while an old lane worker is mid-decrypt — would turn
         // redeliveries into ackable duplicates with no buffered copy.
         // Acks/events from this commit are best-effort (the socket is gone);
         // the durable hook commit is what matters. Reached on every teardown
@@ -2309,7 +2566,7 @@ impl Client {
                 .await
         } else {
             // Same class of bug as the complete_offline_sync twin: a silent
-            // skip here is the acked-before-committed loss - make it loud,
+            // skip here is the acked-before-committed loss — make it loud,
             // and drop the dirty cache with the entries it covers.
             log::error!(
                 "cleanup_connection_state: self_weak upgrade failed; dropping uncommitted drain entries and their unflushed Signal state"
@@ -2328,8 +2585,8 @@ impl Client {
         self.offline_terminal_gate_reached
             .store(true, Ordering::Release);
         let terminal_gate = self.offline_terminal_lock.lock().await;
-        // Reset semaphore to 1 permit for next offline sync.
-        self.swap_message_semaphore(1);
+        // Reset to the drain pool for the next offline sync.
+        self.swap_to_drain_semaphore();
         // Reset dead-socket timestamps so stale values from the previous
         // connection don't trigger an immediate reconnect on the next one.
         self.stats.reset_connection_activity();
@@ -2342,7 +2599,7 @@ impl Client {
         self.clear_offline_receipt_buffer();
         // Same rule as receipts: uncommitted entries drop here and the server
         // redelivers them on the next connect. The cache falls with dropped
-        // entries (rowless advances - including a timed-out settle's restored
+        // entries (rowless advances — including a timed-out settle's restored
         // batch); with nothing dropped it survives for the next flush.
         if self.inbound_commit_batch.reset() {
             log::warn!(
@@ -2526,7 +2783,7 @@ impl Client {
     /// What the client's connection state means for work handed to it now.
     ///
     /// The one place the connection state is turned into an answer, so a
-    /// caller never has to assemble one from the individual flags - and so a
+    /// caller never has to assemble one from the individual flags — and so a
     /// condition added later is classified once rather than once per reader.
     ///
     /// Terminal is asked first. The two are not mutually exclusive during a
@@ -2544,8 +2801,8 @@ impl Client {
             return Reachability::Reachable;
         }
         // A client with no supervision loop has no reader, so nothing will ever
-        // answer an IQ and no `<success>` will ever arrive. Not terminal - the
-        // connection is fine and the application may still use it - but nothing
+        // answer an IQ and no `<success>` will ever arrive. Not terminal — the
+        // connection is fine and the application may still use it — but nothing
         // is going to change it either.
         if !self.driver_running(Ordering::Relaxed) {
             return Reachability::Unsupervised;
@@ -2573,7 +2830,7 @@ impl Client {
     ///
     /// Waiting restores the ability to ask, never the request that was refused.
     /// Nothing is re-sent, so a caller that wants its call to happen issues it
-    /// again after this returns - and issues it knowing the answer can be stale
+    /// again after this returns — and issues it knowing the answer can be stale
     /// the moment it is given, since a connection can be lost again between
     /// this returning and the next call reaching the socket.
     ///
@@ -2598,7 +2855,7 @@ impl Client {
     /// landing in the gap is not missed. Socket readiness alone is not enough
     /// to wait on: it fires before login, and nothing fires at all when the
     /// client stops without a replacement socket. A notification that does not
-    /// settle the question simply loops - the wait ends on the state, never on
+    /// settle the question simply loops — the wait ends on the state, never on
     /// one event, which is also what keeps a wait won just before a teardown
     /// from being handed a connection that is already going.
     pub(crate) async fn wait_for_reachability(&self, park_through_pause: bool) -> Reachability {
@@ -2630,7 +2887,7 @@ impl Client {
 ///
 /// Deliberately a state and not a property of the error. A refusal is a fact
 /// about one instant, and by the time a caller reads it the client may already
-/// have moved on - the connection lost right after a call was admitted, or
+/// have moved on — the connection lost right after a call was admitted, or
 /// restored right after one was refused. Anything derived from the error would
 /// be a snapshot that is stale on arrival; this is re-read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2666,8 +2923,8 @@ pub enum Reachability {
     /// only the application knows when that comes.
     Paused,
     /// Nothing is reading this client, so no answer would be decoded and no
-    /// reconnect will be attempted. Not terminal - the application may still
-    /// drive it - but waiting cannot be what fixes it.
+    /// reconnect will be attempted. Not terminal — the application may still
+    /// drive it — but waiting cannot be what fixes it.
     ///
     /// Outranks [`Self::Paused`] where both hold: a paused client with no
     /// reader has nothing to reconnect it either way, and reporting the pause
@@ -2899,8 +3156,8 @@ mod tests {
     /// This is the shape a long-lived session hits: the peer disappears without
     /// a FIN, the write the noise sender is parked in is retried by the kernel
     /// for another quarter of an hour, and the close queues behind it because
-    /// both share the transport's sink. Untimed, `shutdown()` - and every
-    /// reconnect, which tears down the same way - inherits that wait, so the
+    /// both share the transport's sink. Untimed, `shutdown()` — and every
+    /// reconnect, which tears down the same way — inherits that wait, so the
     /// run loop stops driving anything for as long as the OS takes to give up.
     #[tokio::test(start_paused = true)]
     async fn teardown_is_bounded_when_the_socket_never_closes() {
@@ -3458,6 +3715,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn primary_logout_closes_locally_without_unlinking_device_zero() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let pn = Jid::new("15550000001", wacore_binary::Server::Pn);
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(pn)))
+            .await;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let binding = wacore::store::MobileSessionBinding::new(
+            [1; 32],
+            snapshot.mobile_identity_hash(),
+            wacore::store::StoredMobilePlatform::Android,
+            vec![],
+            None,
+        )
+        .expect("synthetic primary binding");
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetMobileSessionBinding(binding))
+            .await;
+        let report = tokio::time::timeout(Duration::from_secs(5), client.logout())
+            .await
+            .expect("local primary logout must terminate");
+        assert!(matches!(
+            report.deregistration,
+            DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::MobilePrimary)
+        ));
+        assert!(
+            transport.sent().is_empty(),
+            "primary logout must not unlink a companion"
+        );
+        assert_logout_shutdown(&client, &report);
+        assert!(
+            client
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .is_some(),
+            "local shutdown must retain registered phone credentials"
+        );
+    }
+
+    #[tokio::test]
     async fn logout_without_identity_reports_no_attempt_even_with_a_socket() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let report = tokio::time::timeout(Duration::from_secs(5), client.logout())
@@ -3828,6 +4128,202 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn connect_cancellation_does_not_retain_an_additional_event() {
+        let client = crate::test_utils::create_test_client().await;
+        // Model the session event already used by connected work.
+        drop(client.session_state_notifier.listen());
+        let shutdown = client.shutdown_signal();
+        let (sample, ()) = crate::test_alloc::heap_sample(|| {
+            let mut waiter = std::pin::pin!(client.wait_for_connect_shutdown(&shutdown));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(waiter.as_mut().poll(&mut context).is_pending());
+        });
+        assert_eq!(
+            sample.retained, 0,
+            "a transient connect wait retained heap: {sample:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_cancellation_filters_session_hints_and_catches_sticky_shutdown() {
+        let client = crate::test_utils::create_test_client().await;
+        let shutdown = client.shutdown_signal();
+        let mut waiter = std::pin::pin!(client.wait_for_connect_shutdown(&shutdown));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiter.as_mut().poll(&mut context).is_pending());
+        client.notify_session_state();
+        assert!(waiter.as_mut().poll(&mut context).is_pending());
+        client.signal_shutdown_sync();
+        assert!(waiter.as_mut().poll(&mut context).is_ready());
+        let mut late = std::pin::pin!(client.wait_for_connect_shutdown(&shutdown));
+        assert!(late.as_mut().poll(&mut context).is_ready());
+    }
+
+    struct ShutdownConnectHttp(async_channel::Sender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl crate::http::HttpClient for ShutdownConnectHttp {
+        async fn execute(&self, _: crate::http::HttpRequest) -> Result<crate::http::HttpResponse> {
+            self.0.send("version").await.unwrap();
+            std::future::pending().await
+        }
+    }
+
+    struct ShutdownConnectTransport {
+        entered: async_channel::Sender<&'static str>,
+        pending_send: bool,
+        stalled_close: bool,
+        closes: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::transport::Transport for ShutdownConnectTransport {
+        async fn send(&self, _: bytes::Bytes) -> Result<()> {
+            self.entered.send("handshake").await.unwrap();
+            if self.pending_send {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn disconnect(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            if self.stalled_close {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    struct ShutdownConnectFactory {
+        transport: Arc<ShutdownConnectTransport>,
+        pending_dial: bool,
+        // Keep the receiver open without supplying a server hello.
+        events: async_channel::Receiver<crate::transport::TransportEvent>,
+        _sender: async_channel::Sender<crate::transport::TransportEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::transport::TransportFactory for ShutdownConnectFactory {
+        async fn create_transport(
+            &self,
+        ) -> Result<(
+            Arc<dyn crate::transport::Transport>,
+            async_channel::Receiver<crate::transport::TransportEvent>,
+        )> {
+            self.transport.entered.send("transport").await.unwrap();
+            if self.pending_dial {
+                std::future::pending::<()>().await;
+            }
+            Ok((self.transport.clone(), self.events.clone()))
+        }
+    }
+
+    async fn shutdown_interrupts_connect(
+        pending_version: bool,
+        pending_dial: bool,
+        pending_send: bool,
+        stalled_close: bool,
+    ) {
+        let (entered, observed) = async_channel::unbounded();
+        let transport = Arc::new(ShutdownConnectTransport {
+            entered: entered.clone(),
+            pending_send,
+            stalled_close,
+            closes: AtomicU32::new(0),
+        });
+        let (sender, events) = async_channel::bounded(1);
+        let factory = Arc::new(ShutdownConnectFactory {
+            transport: transport.clone(),
+            pending_dial,
+            events,
+            _sender: sender,
+        });
+        let persistence = Arc::new(
+            PersistenceManager::new(crate::test_utils::create_test_backend().await)
+                .await
+                .unwrap(),
+        );
+        let builder = Client::builder()
+            .with_runtime(crate::runtime_impl::TokioRuntime)
+            .with_persistence_manager(persistence)
+            .with_transport_factory_arc(factory)
+            .with_http_client(ShutdownConnectHttp(entered));
+        let (client, _) = if pending_version {
+            builder.build().await
+        } else {
+            builder.with_version_override((2, 3000, 1)).build().await
+        }
+        .unwrap()
+        .into_parts();
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect().await.map(|_| ()) }
+        });
+        // Await actual entry into each pending stage, without advancing time.
+        let expected = if pending_version || pending_dial {
+            "transport"
+        } else {
+            "handshake"
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut version_seen = !pending_version;
+            let mut stage_seen = false;
+            while !version_seen || !stage_seen {
+                let stage = observed.recv().await.unwrap();
+                version_seen |= stage == "version";
+                stage_seen |= stage == expected;
+            }
+        })
+        .await
+        .expect("connect must reach the pending stage");
+        let started = tokio::time::Instant::now();
+        let _report = client.shutdown().await;
+        let result = tokio::time::timeout(Duration::from_secs(3), attempt)
+            .await
+            .expect("shutdown must interrupt connect before its 20s timeout")
+            .unwrap();
+        assert!(matches!(result, Err(ConnectError::Shutdown)));
+        assert_eq!(
+            transport.closes.load(Ordering::SeqCst),
+            u32::from(!pending_dial)
+        );
+        assert_eq!(
+            started.elapsed(),
+            if stalled_close {
+                Client::TRANSPORT_CLOSE_TIMEOUT
+            } else {
+                Duration::ZERO
+            }
+        );
+        assert_abandoned_attempt_cleared(&client).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_transport() {
+        shutdown_interrupts_connect(false, true, false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_version_and_transport() {
+        shutdown_interrupts_connect(true, true, false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_version_and_closes_open_transport() {
+        shutdown_interrupts_connect(true, false, false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_handshake_send_with_bounded_close() {
+        shutdown_interrupts_connect(false, false, true, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_handshake_response() {
+        shutdown_interrupts_connect(false, false, false, false).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn abandoned_dial_stalled_close_preserves_pause_and_resume_generation() {
         for resume_before_dial_returns in [false, true] {
@@ -3863,7 +4359,6 @@ mod tests {
             });
             next_connect_attempt(&entered).await;
             let _ = client.shutdown().await;
-            release.send(()).await.expect("release next dial");
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(3), next)
                     .await
@@ -3871,14 +4366,15 @@ mod tests {
                     .expect("next connect task"),
                 Err(ConnectError::Shutdown)
             ));
+            assert_eq!(transport.disconnects_started(), 1, "next dial never opened");
             assert_abandoned_attempt_cleared(&client).await;
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn abandoned_dial_stalled_close_preserves_shutdown() {
+    async fn shutdown_cancels_dial_before_transport_opens() {
         let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
-        let (factory, entered, release) = abandoned_dial(transport.clone(), false);
+        let (factory, entered, _release) = abandoned_dial(transport.clone(), false);
         let client = client_with_abandoned_dial(factory).await;
         let attempt = tokio::spawn({
             let client = client.clone();
@@ -3886,7 +4382,6 @@ mod tests {
         });
         next_connect_attempt(&entered).await;
         let _ = client.shutdown().await;
-        release.send(()).await.expect("release dial");
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(3), attempt)
                 .await
@@ -3894,14 +4389,18 @@ mod tests {
                 .expect("connect task"),
             Err(ConnectError::Shutdown)
         ));
-        assert_eq!(transport.disconnects_started(), 1);
+        assert_eq!(
+            transport.disconnects_started(),
+            0,
+            "dial was cancelled before opening"
+        );
         assert_abandoned_attempt_cleared(&client).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn abandoned_dial_stalled_close_allows_bot_shutdown_to_join_owner() {
+    async fn bot_shutdown_joins_pending_dial_without_releasing_it() {
         let transport = Arc::new(crate::transport::mock::StallingMockTransport::new());
-        let (factory, entered, release) = abandoned_dial(transport.clone(), false);
+        let (factory, entered, _release) = abandoned_dial(transport.clone(), false);
         let bot = crate::bot::Bot::builder()
             .with_backend_arc(crate::test_utils::create_test_backend().await)
             .with_transport_factory_arc(factory)
@@ -3916,7 +4415,6 @@ mod tests {
         next_connect_attempt(&entered).await;
         let shutdown = tokio::spawn(handle.shutdown());
         crate::test_utils::poll_until("terminal shutdown requested", || client.is_terminal()).await;
-        release.send(()).await.expect("release dial");
         let report = tokio::time::timeout(Duration::from_secs(3), shutdown)
             .await
             .expect("BotHandle must join the abandoned attempt after bounded close")
@@ -3925,7 +4423,11 @@ mod tests {
             report.run,
             crate::bot::BotRunOutcome::Completed(RunCompletionReason::ShutdownRequested)
         ));
-        assert_eq!(transport.disconnects_started(), 1);
+        assert_eq!(
+            transport.disconnects_started(),
+            0,
+            "dial was cancelled before opening"
+        );
         assert_abandoned_attempt_cleared(&client).await;
     }
 
@@ -3998,8 +4500,7 @@ mod tests {
                         .unwrap();
                     let identity = KeyPair::generate(&mut rand::rng());
                     let ephemeral = KeyPair::generate(&mut rand::rng());
-                    let identity_pub: [u8; 32] =
-                        identity.public_key.public_key_bytes().try_into().unwrap();
+                    let identity_pub: [u8; 32] = *identity.public_key.public_key_bytes();
                     let mut noise =
                         wacore_noise::NoiseHandshake::new(NOISE_PATTERN_XX, &WA_CONN_HEADER)?;
                     noise.authenticate(&peer);
@@ -4467,7 +4968,7 @@ mod tests {
     /// The misreport this branch's guard exists for. `shutdown()` is
     /// terminal: it clears `is_running`, which is the loop's own stop
     /// condition. Landing it while a connect attempt is in flight used to make
-    /// the loop announce an immediate reconnect on its way out - and that line
+    /// the loop announce an immediate reconnect on its way out — and that line
     /// is the only account a reader has of a session that never came back.
     #[tokio::test]
     async fn a_requested_disconnect_is_not_announced_as_a_reconnect() {
@@ -4509,8 +5010,8 @@ mod tests {
     }
 
     /// The case the branch is really for, kept intact: a connection that ended
-    /// with `expected_disconnect` set while the loop is still running - the
-    /// post-pairing 515 - is announced as an immediate reconnect, and the
+    /// with `expected_disconnect` set while the loop is still running — the
+    /// post-pairing 515 — is announced as an immediate reconnect, and the
     /// attempt that follows is what makes the announcement true.
     #[tokio::test]
     async fn a_protocol_reconnect_is_still_announced_and_still_made() {
@@ -4553,7 +5054,7 @@ mod tests {
 
     /// The wider half of the same window. `run` clears `expected_disconnect` at
     /// the top of every attempt, so a `shutdown()` that lands just before that
-    /// reset - anywhere in a window as wide as the 20s connect timeout - leaves
+    /// reset — anywhere in a window as wide as the 20s connect timeout — leaves
     /// the flag false by the time the branch reads it. Judged on that flag alone
     /// the loop announces a backoff for a reconnect `connect()` is already
     /// refusing, which is the same untrue line one branch further down.
@@ -4600,7 +5101,7 @@ mod tests {
 
     /// The branch's per-connection reset runs whichever exit it takes. Doing it
     /// only on the reconnecting side would leave `stats().reconnect_errors`
-    /// reporting failures from before the connection that succeeded - a public
+    /// reporting failures from before the connection that succeeded — a public
     /// number a change about a log line has no business moving.
     #[tokio::test]
     async fn a_requested_disconnect_still_clears_the_connection_counters() {
@@ -4651,7 +5152,7 @@ mod tests {
             .expect("the release channel must stay open");
 
         // Parked on the session notifier is the loop's own observable for
-        // "waiting out a pause" - no sleep can stand in for it.
+        // "waiting out a pause" — no sleep can stand in for it.
         crate::test_utils::wait_for_notifier_listeners(&client.session_state_notifier, 1).await;
         assert!(
             entered.is_empty(),
@@ -4680,7 +5181,7 @@ mod tests {
 
     /// A pause is not a failure, so it is not announced as one. The loop owes no
     /// backoff for an offline window the application chose, and a delay logged
-    /// here would be a reconnect time any `resume()` is free to beat - the same
+    /// here would be a reconnect time any `resume()` is free to beat — the same
     /// class of untrue line the terminal-disconnect branch was fixed for.
     #[tokio::test]
     async fn pausing_announces_no_backoff_it_will_not_wait() {
@@ -4704,7 +5205,15 @@ mod tests {
             .send(())
             .await
             .expect("the release channel must stay open");
-        crate::test_utils::wait_for_notifier_listeners(&client.session_state_notifier, 1).await;
+        // Connecting also listens to session hints so shutdown can cancel it.
+        // Wait for this transition's log, rather than a listener that may still
+        // belong to the in-flight connect attempt.
+        crate::test_utils::poll_until("the run loop to announce the pause", || {
+            logs.records_for(RUN_LOOP_LOG)
+                .iter()
+                .any(|(_, message)| message.contains("Session paused"))
+        })
+        .await;
 
         let said = logs.records_for(RUN_LOOP_LOG);
         assert!(
@@ -4728,7 +5237,7 @@ mod tests {
             .expect("the run task must not panic");
     }
 
-    /// A pause parks the loop, so `shutdown()` has to reach it there - the
+    /// A pause parks the loop, so `shutdown()` has to reach it there — the
     /// wait is on the session notifier, which every path that clears
     /// `is_running` fires. Missed, the run future outlives the shutdown for as
     /// long as the pause does, which is forever.
@@ -4754,8 +5263,8 @@ mod tests {
     }
 
     /// The guarantee a loop-only flag could not give. `pause()` returning means
-    /// no connection exists and none will be opened - by the run loop or by a
-    /// caller reaching for `connect()` directly - until `resume()` lifts it.
+    /// no connection exists and none will be opened — by the run loop or by a
+    /// caller reaching for `connect()` directly — until `resume()` lifts it.
     /// Refused, not queued, and not final: the error says so.
     #[tokio::test]
     async fn connecting_is_refused_while_the_session_is_paused() {
@@ -4821,7 +5330,7 @@ mod tests {
     /// back, so a caller that connected directly and has not started reading is
     /// flagged connected with no `drive_connection` behind it to run a teardown.
     /// Pausing there has to do the cleanup itself, or the flag stands for good
-    /// and every later `connect()` is refused as `AlreadyConnected` - a pause
+    /// and every later `connect()` is refused as `AlreadyConnected` — a pause
     /// that cannot be resumed from.
     #[tokio::test]
     async fn pausing_an_undriven_connection_still_clears_the_connected_flag() {
@@ -4838,7 +5347,7 @@ mod tests {
             .expect("pause must not block");
 
         // At least once: the cleanup closes the socket too, and transports make
-        // `disconnect()` idempotent for exactly this overlap - the same one
+        // `disconnect()` idempotent for exactly this overlap — the same one
         // `Client::shutdown()` has.
         assert!(closes.load(Ordering::SeqCst) >= 1, "the socket is closed");
         assert!(
@@ -4859,7 +5368,7 @@ mod tests {
     /// across the teardown. Gated on the pause still standing, it did not: the
     /// resume cleared the flag, the only cleanup path was skipped, and a caller
     /// who had connected directly was left flagged connected for good with every
-    /// later `connect()` refused as `AlreadyConnected` - a resume that cannot
+    /// later `connect()` refused as `AlreadyConnected` — a resume that cannot
     /// reconnect. Identity is the right question, and the answer is the same
     /// either way: the state is this call's to clear because the socket it tore
     /// down is still the published one.
@@ -4910,7 +5419,7 @@ mod tests {
     /// A teardown must stop fencing the moment it stops owning the connection.
     /// `outbound_flush` and the per-connection shutdown notifier are shared and
     /// unversioned, and a replacement installed by a resume has already reopened
-    /// and reset them for itself - so an old pause finishing its drain and then
+    /// and reset them for itself — so an old pause finishing its drain and then
     /// firing them would reject that connection's receipts, retries and
     /// transport acks for its whole life and stand its subscribers down.
     #[tokio::test]
@@ -4961,7 +5470,7 @@ mod tests {
     /// Which socket a pause owns is decided when it starts, not when it gets
     /// round to closing one. Its flushes are bounded but not instant, and a
     /// `resume()` landing across them lets the run loop publish a replacement
-    /// into the same slot - so a teardown that looked the slot up afterwards
+    /// into the same slot — so a teardown that looked the slot up afterwards
     /// would close the connection the resume had just asked for, and the
     /// resumed session would die on arrival.
     #[tokio::test]
@@ -4973,7 +5482,7 @@ mod tests {
         drop(repl_release);
         *client.transport.lock().await = Some(torn_down);
 
-        // Holds the outbound flush open, which is where `pause()` waits - the
+        // Holds the outbound flush open, which is where `pause()` waits — the
         // window a resume and a fresh connection fit into.
         let in_flight = client
             .outbound_flush
@@ -5017,7 +5526,7 @@ mod tests {
 
     /// The teardown ends in an untimed socket close, so a `resume()` that had to
     /// queue behind it would be held off for as long as an unresponsive
-    /// transport cared to take - turning "come back on my word" into a session
+    /// transport cared to take — turning "come back on my word" into a session
     /// that never comes back. It must not wait, and the guarantee it exists for
     /// must not depend on its waiting: the loop reads the no-backoff fact off
     /// the connection that ended, not off which caller won.
@@ -5080,8 +5589,8 @@ mod tests {
     }
 
     /// The promise the branch above now keeps: `shutdown()` ends the session,
-    /// not just the socket. There is no way back for this client - `run()`
-    /// refuses to start another supervision loop - which is exactly why the
+    /// not just the socket. There is no way back for this client — `run()`
+    /// refuses to start another supervision loop — which is exactly why the
     /// loop must not advertise one on its way out.
     #[tokio::test]
     async fn a_disconnected_client_cannot_be_run_again() {
@@ -5109,7 +5618,7 @@ mod tests {
 
     /// Starts `run()` and returns once the loop has actually reached its
     /// reconnect backoff. The attempt counter is bumped immediately before the
-    /// wait, so observing the bump is proof the loop is parked there - no
+    /// wait, so observing the bump is proof the loop is parked there — no
     /// timed guess involved.
     async fn run_until_parked_in_backoff(
         client: &Arc<Client>,
@@ -5131,7 +5640,7 @@ mod tests {
     /// then, not when the sleep happens to expire. `shutdown()` returns
     /// promptly either way; what the consumer awaits is the run future, and
     /// with an uninterruptible wait that future outlives the shutdown by up to
-    /// the 900s cap - long enough that a supervisor awaiting `Bot::run` reads
+    /// the 900s cap — long enough that a supervisor awaiting `Bot::run` reads
     /// it as a hang.
     #[tokio::test]
     async fn disconnect_interrupts_the_reconnect_backoff() {
@@ -5260,7 +5769,7 @@ mod tests {
     /// `signal_shutdown_sync()` is the flag-only path taken by `Drop` impls on
     /// FFI wrappers, and its contract is the same: watchers exit on their next
     /// poll. The run loop is a watcher, so the parked backoff must wake here
-    /// too - it is the path a `Drop` cannot follow up with an `await`.
+    /// too — it is the path a `Drop` cannot follow up with an `await`.
     #[tokio::test]
     async fn signal_shutdown_sync_interrupts_the_reconnect_backoff() {
         let client = crate::test_utils::create_test_client().await;
@@ -5278,7 +5787,7 @@ mod tests {
     /// disconnect the loop is supposed to reconnect from, so the backoff must
     /// not watch it. Subscribing to the wrong signal would pass the two tests
     /// above while silently turning every backoff into a no-op and hammering
-    /// the server - this pins the normal path down.
+    /// the server — this pins the normal path down.
     #[tokio::test]
     async fn a_connection_level_shutdown_does_not_cut_the_backoff_short() {
         let client = crate::test_utils::create_test_client().await;
@@ -5293,6 +5802,109 @@ mod tests {
             client.reconnect_errors(Ordering::Relaxed),
             CAPPED_BACKOFF_ATTEMPTS + 1,
             "a per-connection shutdown must not release the reconnect backoff"
+        );
+
+        let _ = client.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("run() must still return on a terminal shutdown")
+            .expect("the run task must not panic");
+    }
+
+    /// `reconnect_immediately()` promises to skip the backoff, and the case
+    /// where that matters most is the one where the connection is already gone
+    /// and the loop is parked at the cap: a host watchdog or a user's
+    /// "Reconnect" lands there after any long outage. With nothing to tear
+    /// down, only the backoff racing the request can keep that promise.
+    #[tokio::test]
+    async fn reconnect_immediately_interrupts_the_reconnect_backoff() {
+        let client = crate::test_utils::create_test_client().await;
+        let run = run_until_parked_in_backoff(&client).await;
+
+        client.reconnect_immediately().await;
+
+        // Released and reset: the loop dials again at once, and the attempt
+        // counter restarts from zero instead of climbing past the cap.
+        crate::test_utils::poll_until(
+            "the run loop to leave the capped backoff and redial",
+            || client.reconnect_errors(Ordering::Relaxed) <= CAPPED_BACKOFF_ATTEMPTS,
+        )
+        .await;
+
+        let _ = client.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("run() must still return on a terminal shutdown")
+            .expect("the run task must not panic");
+    }
+
+    /// A backoff the server asked for is not the caller's to skip. A 429 adds
+    /// five steps and marks the penalty; the callers this arm serves repeat, so
+    /// releasing on them would turn the rate-limit backoff into a dial per
+    /// watchdog tick against a server that just said to slow down.
+    #[tokio::test]
+    async fn reconnect_immediately_keeps_a_rate_limit_penalty_backoff() {
+        let client = crate::test_utils::create_test_client().await;
+        client.set_backoff_penalty_for_test(true, Ordering::Relaxed);
+        let run = run_until_parked_in_backoff(&client).await;
+
+        client.reconnect_immediately().await;
+        client.reconnect_immediately().await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            client.reconnect_errors(Ordering::Relaxed),
+            CAPPED_BACKOFF_ATTEMPTS + 1,
+            "a penalised backoff must neither be released nor reset"
+        );
+        assert!(
+            client.backoff_penalty_pending(Ordering::Relaxed),
+            "the penalty survives the request"
+        );
+
+        let _ = client.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("run() must still return on a terminal shutdown")
+            .expect("the run task must not panic");
+    }
+
+    /// The penalty check and the reset are one transition: a penalty, whether
+    /// from a 429 or from a manual `reconnect()` racing the request, keeps its
+    /// attempt instead of being zeroed between a separate check and reset.
+    #[tokio::test]
+    async fn the_immediate_release_checks_the_penalty_and_resets_under_one_lock() {
+        let client = crate::test_utils::create_test_client().await;
+
+        client.set_reconnect_errors_for_test(CAPPED_BACKOFF_ATTEMPTS, Ordering::Relaxed);
+        client.set_backoff_penalty_for_test(true, Ordering::Relaxed);
+        assert!(!client.release_unpenalized_backoff());
+        assert_eq!(
+            client.reconnect_errors(Ordering::Relaxed),
+            CAPPED_BACKOFF_ATTEMPTS,
+            "a penalised backoff keeps its attempt"
+        );
+
+        client.set_backoff_penalty_for_test(false, Ordering::Relaxed);
+        assert!(client.release_unpenalized_backoff());
+        assert_eq!(client.reconnect_errors(Ordering::Relaxed), 0);
+    }
+
+    /// The counterpart guard for the arm above: it must answer only
+    /// `reconnect_immediately()`. A plain session-state hint fires on every
+    /// teardown, so a backoff that woke on it would never wait at all.
+    #[tokio::test]
+    async fn a_session_state_hint_does_not_release_the_backoff_as_an_immediate_reconnect() {
+        let client = crate::test_utils::create_test_client().await;
+        let run = run_until_parked_in_backoff(&client).await;
+
+        client.notify_session_state();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            client.reconnect_errors(Ordering::Relaxed),
+            CAPPED_BACKOFF_ATTEMPTS + 1,
+            "a session-state hint must not release the reconnect backoff"
         );
 
         let _ = client.shutdown().await;

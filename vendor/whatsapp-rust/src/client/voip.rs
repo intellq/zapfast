@@ -1116,7 +1116,7 @@ pub enum CallError {
 }
 
 impl Voip<'_> {
-    /// Reject an incoming call. Fire-and-forget - no server response is expected.
+    /// Reject an incoming call. Fire-and-forget — no server response is expected.
     pub async fn reject(&self, incoming: &IncomingCall) -> Result<(), CallError> {
         self.reject_call_inner(
             incoming.action.call_id(),
@@ -1132,7 +1132,7 @@ impl Voip<'_> {
     /// `peer` is the outer `<call to>` target, while `call_creator` is the
     /// action's `call-creator` attribute; preserve them separately because
     /// they may differ for companion-device signaling.
-    /// Fire-and-forget - no server response is expected.
+    /// Fire-and-forget — no server response is expected.
     pub async fn reject_call(
         &self,
         call_id: &str,

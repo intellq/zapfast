@@ -457,10 +457,9 @@ impl Client {
             .build()
     }
 
-    /// Acknowledge a received message so the server drops it from the offline
-    /// queue: a delivery receipt when applicable (incl. the `type="sender"`
-    /// receipt for own-account self-fanouts), else a transport ack. status is
-    /// acked by the `should_ack` gate, newsletters/empty ids need nothing here.
+    /// Respond with a delivery receipt when applicable (including the
+    /// `type="sender"` receipt for own-account self-fanouts), else a transport
+    /// ACK. Status responses are owned here; newsletters/empty ids need nothing.
     pub(crate) fn ack_received_message(self: &Arc<Self>, info: &Arc<MessageInfo>) {
         if self.inbound_journal_enabled()
             && self.inbound_commit_batch.live_retention.defer_receipt(info)
@@ -472,6 +471,12 @@ impl Client {
 
     pub(super) fn ack_received_message_unscoped(self: &Arc<Self>, info: &Arc<MessageInfo>) {
         if info.id.is_empty() || info.source.chat.is_newsletter() {
+            return;
+        }
+        if (info.is_status_stanza || info.source.chat.is_status_broadcast())
+            && info.r#type == Some(wacore::types::message::StanzaMessageType::MediaNotify)
+        {
+            self.spawn_message_ack(info);
             return;
         }
         // WA Web `sendAggregateReceipts`: for a DELIVERY where the chat is NOT
@@ -487,9 +492,7 @@ impl Client {
         // intellq fork: with receipts withheld a message from someone else is only
         // acked to the server; any delivery receipt, `inactive` included,
         // shows the sender two ticks. Own-account receipts still go out.
-        if self
-            .withhold_receipts
-            .load(Ordering::Acquire)
+        if self.withhold_receipts.load(Ordering::Acquire)
             && info.category != wacore::types::message::MessageCategory::Peer
             && !info.source.is_self_fanout()
         {
@@ -498,7 +501,7 @@ impl Client {
         }
         if Self::should_send_delivery_receipt(info) {
             self.spawn_delivery_receipt(info);
-        } else if !info.source.chat.is_status_broadcast() {
+        } else {
             self.spawn_message_ack(info);
         }
     }

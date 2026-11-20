@@ -443,7 +443,7 @@ impl Future for BotHandle {
 }
 
 /// `Bot::run` polls the client's main run loop on the caller's task, so the
-/// instrumented runtime never sees that future - without this, the most
+/// instrumented runtime never sees that future — without this, the most
 /// CPU-relevant work of a session would be missing from the hook on the
 /// common `bot.run().await` launch path. `Bot::spawn` needs no equivalent:
 /// it routes the same loop through `Runtime::spawn`.
@@ -505,7 +505,7 @@ pub struct Bot {
     raw_handlers: Vec<Arc<dyn EventHandler>>,
     pair_code_options: Option<PairCodeOptions>,
     /// Kept alongside the instrumented runtime: `Bot::run` polls the main run
-    /// loop on the caller's task, so it must meter that future itself -
+    /// loop on the caller's task, so it must meter that future itself —
     /// `Runtime::spawn` never sees it (`Bot::spawn` does go through it).
     task_instrument: Option<Arc<dyn wacore::stats::TaskInstrument>>,
 }
@@ -634,7 +634,7 @@ impl Bot {
                     // The request never happens, so `pair_with_code` never runs
                     // and never dispatches for it. Reported here instead: to a
                     // consumer waiting on a code this is the same fact as any
-                    // other failure - none is coming - and leaving this one path
+                    // other failure — none is coming — and leaving this one path
                     // silent would put the indefinite wait back.
                     client_for_pair.core.event_bus.dispatch(Event::PairingCodeError(
                         crate::types::events::PairingCodeError::builder()
@@ -658,7 +658,7 @@ impl Bot {
                     Err(e) => {
                         // Only logged here: `pair_with_code` already dispatched
                         // `Event::PairingCodeError`, which is what a consumer
-                        // observes - this task is detached, so returning the
+                        // observes — this task is detached, so returning the
                         // error is not an option.
                         warn!(target: "Bot/PairCode", "Failed to request pair code (server rejection: {:?})", e.rejection());
                     }
@@ -855,7 +855,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// Reach for it when one client has to reach several builders and cloning
     /// is not on the table. [`with_http_client`](Self::with_http_client) carries
-    /// no `Clone` bound, so a non-`Clone` client is perfectly welcome there -
+    /// no `Clone` bound, so a non-`Clone` client is perfectly welcome there —
     /// but by value it moves into one builder and no further. A client already
     /// erased to `Arc<dyn HttpClient>`, because the host chooses it at runtime,
     /// needs this setter for a second reason: nothing implements
@@ -871,7 +871,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// Sharing by either route is worth it because the *default* is per-bot:
     /// every builder calls its own `UreqHttpClient::new()`, and each retains a
-    /// connection pool once it has transferred media - ~36 KiB of live heap per
+    /// connection pool once it has transferred media — ~36 KiB of live heap per
     /// bot over plain HTTP and more over TLS, paid again for every session in
     /// the process. (An idle session pays nothing: the version fetch sends
     /// `Connection: close`, so it pools nothing.)
@@ -892,7 +892,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///   default agent retains 3 idle connections and 2 per host, which one bot
     ///   fills and a fleet contends over: 8 concurrent workers sharing the
     ///   default agent reused 79% of their connections where a client each
-    ///   reused 95%. Size the pool for the fleet - build a `ureq::Agent` with
+    ///   reused 95%. Size the pool for the fleet — build a `ureq::Agent` with
     ///   **both** `max_idle_connections` and `max_idle_connections_per_host` at
     ///   the intended concurrency, and pass `UreqHttpClient::with_agent(agent)`.
     ///   Both, because a fleet's media requests converge on the same CDN
@@ -902,7 +902,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// - **Sessions stop being isolated at the TLS layer.** Media URLs carry
     ///   their auth per request and the client sends no cookies, so a shared
     ///   connection carries nothing between sessions that the shared source IP
-    ///   does not already carry - except TLS session resumption, which lets a
+    ///   does not already carry — except TLS session resumption, which lets a
     ///   server link two sessions even across a source-IP change. That is why
     ///   sharing is opt-in rather than the default, and it is the reason to
     ///   weigh before opting in for the memory alone.
@@ -941,7 +941,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// Runtime-agnostic: the hook wraps whatever runtime the client uses, so
     /// every task spawned through the `Runtime` trait is covered, and
-    /// [`Bot::run`] meters the main run loop itself - the read loop reports
+    /// [`Bot::run`] meters the main run loop itself — the read loop reports
     /// on either launch path. The VoIP **call driver** is covered too, and so is
     /// the native relay transport's own socket and timer work
     /// (`voip-relay-native`): `RelayMediaChannelFactory` is constructed with the
@@ -952,7 +952,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// [`CpuMeter`](wacore::stats::CpuMeter) for per-session CPU accounting
     /// (keep a clone to read snapshots), or a custom hook to scope
     /// allocator-attribution or platform samplers to this client's work.
-    /// Default: no hook - the runtime is used untouched.
+    /// Default: no hook — the runtime is used untouched.
     ///
     /// Occupies the same single-instrument slot as
     /// [`with_alloc_meter`](Self::with_alloc_meter) (last setter wins): calling
@@ -987,7 +987,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// Sugar over [`with_task_instrument`](Self::with_task_instrument): it
     /// occupies the single instrument slot (so it's mutually exclusive with a
-    /// `CpuMeter` or another hook - last setter wins). The host still installs a
+    /// `CpuMeter` or another hook — last setter wins). The host still installs a
     /// `#[global_allocator]` that calls [`AllocMeter::on_alloc`] /
     /// [`AllocMeter::on_dealloc`]; see `examples/alloc_tracking.rs`.
     ///
@@ -1070,7 +1070,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// [`Event::Messages`] batches (one per commit during an offline drain,
     /// single-message on live traffic) are fanned out here in arrival order,
-    /// awaiting each handler before the next - per-message bots keep their
+    /// awaiting each handler before the next — per-message bots keep their
     /// ergonomics and gain in-batch ordering.
     ///
     /// The handler is CALLED for every message in the batch up front and the
@@ -1086,7 +1086,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.on_event_for(&[EventKind::Messages], move |event, client| {
             // Futures are built before the async block: `MessageContext` is
             // not `Send` on wasm32 (the Client's trait objects aren't), so it
-            // must never be held across an await - only the handler futures
+            // must never be held across an await — only the handler futures
             // (which the `Fut: Send` bound covers) may cross one.
             let futures: Vec<Fut> = event
                 .messages()
@@ -1149,8 +1149,8 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// Branch on `err.rejection` rather than the message.
     /// [`PairCodeRejection::is_throttled`](crate::pair_code::PairCodeRejection::is_throttled)
-    /// is the case to slow down for - re-requesting on the original schedule
-    /// spends more of the budget the server just refused - and `err.backoff`
+    /// is the case to slow down for — re-requesting on the original schedule
+    /// spends more of the budget the server just refused — and `err.backoff`
     /// carries the server's own delay when it named one.
     pub fn on_pair_code_error<F, Fut>(self, handler: F) -> Self
     where
@@ -1468,7 +1468,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// The request runs in a detached task, so a failure cannot be returned to
     /// the caller: it arrives as `Event::PairingCodeError` instead (see
     /// [`BotBuilder::on_pair_code_error`]). Subscribe to it if the consumer must
-    /// distinguish "still waiting for the user" from "no code is coming" - a
+    /// distinguish "still waiting for the user" from "no code is coming" — a
     /// rate-limited request is otherwise indistinguishable from the former.
     ///
     /// # Example
@@ -1477,7 +1477,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///
     /// // Platform identity is derived from `DeviceProps` configured via
     /// // `Bot::builder().with_device_props(...)`. Explicit overrides below
-    /// // are optional - omit them to let derivation do the right thing.
+    /// // are optional — omit them to let derivation do the right thing.
     /// let bot = Bot::builder()
     ///     .with_backend(backend)
     ///     .with_pair_code(PairCodeOptions {
@@ -1614,7 +1614,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     }
 }
 
-// ── build() - only available when all 4 required fields are Provided ─────
+// ── build() — only available when all 4 required fields are Provided ─────
 
 impl BotBuilder<Provided, Provided, Provided, Provided> {
     /// Boxed barrier: see [`Bot::run`]. Building the client wires every cache
@@ -1856,7 +1856,7 @@ mod tests {
         ))
     }
 
-    /// `EventDelivery::Ordered` delivers events to a callback in arrival order -
+    /// `EventDelivery::Ordered` delivers events to a callback in arrival order —
     /// the ordered consumer contract the concurrent default can't promise.
     #[tokio::test]
     async fn ordered_delivery_preserves_arrival_order() {
@@ -1951,7 +1951,7 @@ mod tests {
         let _ = release_tx.send(()).await; // unpark so the drainer can exit cleanly
     }
 
-    /// A panicking callback must not kill the single ordered drainer - later
+    /// A panicking callback must not kill the single ordered drainer — later
     /// events still get delivered. The panic fires while *creating* the future
     /// (before the async block), the case a poll-only guard would miss.
     #[tokio::test]
@@ -2040,7 +2040,7 @@ mod tests {
     /// The whole point of `with_http_client_arc`: two bots end up pointing at
     /// one client, not at two clones of one. `with_http_client` would wrap the
     /// `Arc` in a second `Arc` per bot, giving each its own connection pool
-    /// again - which is the per-session cost this setter exists to collapse.
+    /// again — which is the per-session cost this setter exists to collapse.
     #[tokio::test]
     async fn shared_http_client_is_one_client_across_bots() {
         let http: Arc<dyn HttpClient> = Arc::new(MockHttpClient);

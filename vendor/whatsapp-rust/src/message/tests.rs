@@ -443,7 +443,7 @@ async fn test_process_session_enc_batch_handles_session_not_found_gracefully() {
 
 /// Two undecryptable payloads sharing one `(chat, id)` must accumulate
 /// `undecryptable` across the batch (monotonic OR) and dispatch exactly one
-/// `UndecryptableMessage` event - the single-flight dedup that the accumulator
+/// `UndecryptableMessage` event — the single-flight dedup that the accumulator
 /// exists to protect, exercised through the batch path with multiple payloads.
 #[tokio::test]
 async fn batch_accumulates_undecryptable_and_dispatches_once() {
@@ -517,7 +517,7 @@ async fn batch_accumulates_undecryptable_and_dispatches_once() {
 }
 
 /// P1: An empty session record (exists but no current/previous state) should be
-/// treated the same as SessionNotFound - the retry receipt gets error code 1 (NoSession)
+/// treated the same as SessionNotFound — the retry receipt gets error code 1 (NoSession)
 /// and includes keys early, instead of producing an unhelpful InvalidMessage error.
 #[tokio::test]
 async fn test_empty_session_record_treated_as_session_not_found() {
@@ -735,6 +735,2692 @@ struct AlicePeer {
     sender_keys: MemSenderKeyStore,
 }
 
+#[tokio::test]
+async fn group_status_skmsg_reaches_application_with_status_context_and_receipt() {
+    use wacore::iq::abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT;
+    let (client, transport) = capturing_client("group_status_skmsg").await;
+    client
+        .ab_props()
+        .apply_props(
+            false,
+            [(STATUS_INFRA_1_1_SESSION_SPLIT.code, "3".into())].into_iter(),
+        )
+        .await;
+    let recorder = Arc::new(EventRecorder::default());
+    client
+        .core
+        .event_bus
+        .subscribe_handler(recorder.clone())
+        .detach();
+    let mut peer = AlicePeer::new("100000000000002@lid").await;
+    let group: Jid = "120363000000000001@g.us".parse().unwrap();
+    let skdm = peer.create_group_skdm(&group).await;
+    let distribution = wacore::libsignal::protocol::SenderKeyDistributionMessage::try_from(
+        skdm.axolotl_sender_key_distribution_message
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    let name = make_sender_key_name(&group, &peer.jid.to_protocol_address());
+    let mut adapter = client.signal_adapter();
+    wacore::libsignal::protocol::process_sender_key_distribution_message(
+        &name,
+        &distribution,
+        &mut adapter.sender_key_store,
+    )
+    .await
+    .unwrap();
+    drop(adapter);
+    let mut proto = wa::Message::default();
+    proto.conversation = Some("synthetic group status".into());
+    let ciphertext = peer
+        .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&proto))
+        .await;
+    const ID: &str = "GROUP-STATUS-SKMSG";
+    client
+        .process_node(node_to_arc(
+            NodeBuilder::new("status")
+                .attr("from", group.clone())
+                .attr("participant", peer.jid.clone())
+                .attr("type", "media")
+                .attr("id", ID)
+                .attr("t", wacore::time::now_secs().to_string())
+                .children([NodeBuilder::new("enc")
+                    .attr("type", "skmsg")
+                    .attr("v", "2")
+                    .bytes(ciphertext)
+                    .build()])
+                .build(),
+        ))
+        .await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(event) = recorder
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|event| matches!(&***event, Event::Messages(_)))
+                .cloned()
+            {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("group status must reach the application");
+    let Event::Messages(batch) = &*event else {
+        unreachable!()
+    };
+    let info = &batch.messages[0].info;
+    assert_eq!(info.source.chat, group);
+    assert_eq!(info.source.sender, peer.jid);
+    assert!(info.is_status_stanza);
+    assert!(info.meta_info.as_deref().unwrap().is_group_status);
+    assert_eq!(
+        batch.messages[0].message.conversation.as_deref(),
+        Some("synthetic group status")
+    );
+    assert_exactly_one_confirmation(&transport, ID).await;
+    assert_eq!(delivery_receipts_for(&transport.sent(), ID), 1);
+    let frames = transport.sent();
+    let receipt = frames
+        .iter()
+        .enumerate()
+        .find_map(|(index, frame)| {
+            let bytes = decode_frame(index, frame)?;
+            let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).ok()?;
+            (node.tag.as_ref() == "receipt"
+                && node.attrs().optional_string("id").as_deref() == Some(ID))
+            .then(|| node.attrs().optional_string("class").map(|v| v.to_string()))
+        })
+        .flatten();
+    assert_eq!(receipt.as_deref(), Some("status"));
+}
+
+#[tokio::test]
+async fn confirmations_include_status_acks_but_exclude_nacks() {
+    let (client, transport) = capturing_client("confirmation_classes").await;
+    const ID: &str = "CONFIRMATION-CLASSES";
+    for (tag, class, error) in [
+        ("ack", "status", None),
+        ("ack", "message", None),
+        ("ack", "status", Some("491")),
+        ("ack", "receipt", None),
+        ("receipt", "status", None),
+    ] {
+        let mut node = NodeBuilder::new(tag).attr("id", ID).attr("class", class);
+        if let Some(error) = error {
+            node = node.attr("error", error);
+        }
+        client.send_node(node.build()).await.unwrap();
+    }
+    assert_eq!(transport.sent_count(), 5);
+    assert_eq!(confirmations_for(&transport.sent(), ID), 3);
+}
+
+#[cfg(feature = "instance-clock")]
+#[tokio::test]
+async fn status_expiring_while_waiting_for_sender_key_lock_is_terminal() {
+    use crate::{ClockedRuntime, VirtualClock};
+    let now = 1_700_100_000i64;
+    for (failure, is_status_stanza) in [
+        ("missing_key", true),
+        ("invalid_ciphertext", true),
+        ("missing_key", false),
+        ("invalid_ciphertext", false),
+    ] {
+        let clock = Arc::new(VirtualClock::new(now * 1000, wacore::time::Instant::ZERO).unwrap());
+        let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+        let persistence = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let (client, _) = capturing_client_configured("expiry_boundary", |builder| {
+            builder
+                .with_runtime(ClockedRuntime::new(
+                    Arc::new(crate::TokioRuntime),
+                    clock.clone(),
+                ))
+                .with_persistence_manager(persistence)
+        })
+        .await;
+        let group = Jid::status_broadcast();
+        let mut peer = AlicePeer::new("100000000000022@lid").await;
+        peer.create_group_skdm(&group).await;
+        let ciphertext = if failure == "missing_key" {
+            encrypt_group_text(&mut peer, &group, "sender key absent").await
+        } else {
+            vec![0]
+        };
+        let mut info = (*group_message_info("EXPIRY-BOUNDARY", &group, &peer.jid, false)).clone();
+        info.is_status_stanza = is_status_stanza;
+        info.timestamp = chrono::DateTime::from_timestamp(now - 86400, 0).unwrap();
+        let info = Arc::new(info);
+        let adapter = client.signal_adapter();
+        let name = make_sender_key_name(&group, &peer.jid.to_protocol_address());
+        let lock = adapter.sender_key_store.sender_key_lock(&name).await;
+        let guard = lock.lock().await;
+        let payloads = [skmsg_payload_from_bytes(ciphertext)];
+        let mut processing = Box::pin(
+            client
+                .clone()
+                .group_expiry_outcome_for_test(&payloads, &info),
+        );
+        assert!(futures::poll!(processing.as_mut()).is_pending());
+        clock.advance(std::time::Duration::from_secs(1)).unwrap();
+        drop(guard);
+        assert!(
+            processing.await,
+            "{failure} skipped at expiry must be terminal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_processing_failure_respects_envelope_nack_guard() {
+    for (tag, from, kind, hide, error) in [
+        (
+            "status",
+            "120363000000000001@g.us",
+            "media",
+            false,
+            Some("487"),
+        ),
+        ("status", "120363000000000001@g.us", "media", true, None),
+        ("status", "120363000000000001@g.us", "reaction", false, None),
+        (
+            "status",
+            "120363000000000001@g.us",
+            "reaction",
+            true,
+            Some("487"),
+        ),
+        ("message", "status@broadcast", "media", false, Some("487")),
+        ("message", "status@broadcast", "media", true, None),
+        ("message", "status@broadcast", "reaction", false, None),
+        ("message", "status@broadcast", "reaction", true, Some("487")),
+    ] {
+        let (client, transport) = capturing_client("status_nack_guard").await;
+        client
+            .ab_props()
+            .apply_props(false, std::iter::empty())
+            .await;
+        let mut enc = NodeBuilder::new("enc")
+            .attr("type", "msg")
+            .attr("v", "2")
+            .bytes(vec![1, 2, 3]);
+        if hide {
+            enc = enc.attr("decrypt-fail", "hide");
+        }
+        client
+            .process_node(node_to_arc(
+                NodeBuilder::new(tag)
+                    .attr("from", from)
+                    .attr("participant", "100000000000002@lid")
+                    .attr("id", "STATUS-NACK-GUARD")
+                    .attr("type", kind)
+                    .attr("t", wacore::time::now_secs().to_string())
+                    .children([enc.build()])
+                    .build(),
+            ))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while transport.sent_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1);
+        let bytes = decode_frame(0, &frames[0]).unwrap();
+        let ack = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+        assert_eq!(ack.tag.as_ref(), "ack");
+        assert_eq!(
+            ack.attrs().optional_string("class").as_deref(),
+            Some(if tag == "status" { "status" } else { "message" })
+        );
+        assert_eq!(ack.attrs().optional_string("error").as_deref(), error);
+    }
+}
+
+async fn props_request_id(transport: &crate::transport::mock::CapturingMockTransport) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            for (index, frame) in transport.sent().iter().enumerate() {
+                let Some(bytes) = decode_frame(index, frame) else {
+                    continue;
+                };
+                let Ok(node) = wacore_binary::marshal::unmarshal_packed_ref(&bytes) else {
+                    continue;
+                };
+                if node.tag.as_ref() == "iq" && node.get_optional_child("props").is_some() {
+                    return node.attrs().optional_string("id").unwrap().to_string();
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cold status must fetch props before choosing its Signal address")
+}
+
+#[tokio::test]
+async fn status_envelope_requires_binary_content_for_every_enc_before_decrypting() {
+    for malformed_first in [false, true] {
+        let (client, transport) = capturing_client("status_missing_binary").await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let mut peer = joined_group_sender(&client, "100000000000024@lid", &group).await;
+        let mut proto = wa::Message::default();
+        proto.image_message.get_or_insert_default().caption =
+            Some("synthetic encrypted status media".into());
+        let ciphertext = peer
+            .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&proto))
+            .await;
+        let enc = |bytes: Vec<u8>| {
+            NodeBuilder::new("enc")
+                .attr("type", "skmsg")
+                .attr("v", "2")
+                .bytes(bytes)
+                .build()
+        };
+        let stanza = |children: Vec<wacore_binary::Node>| {
+            node_to_arc(
+                NodeBuilder::new("status")
+                    .attr("from", group.clone())
+                    .attr("participant", peer.jid.clone())
+                    .attr("type", "media")
+                    .attr("id", "STATUS-MISSING-BINARY")
+                    .attr("t", wacore::time::now_secs().to_string())
+                    .children(children)
+                    .build(),
+            )
+        };
+        let mut children = vec![
+            enc(ciphertext.clone()),
+            NodeBuilder::new("enc").attr("type", "skmsg").build(),
+        ];
+        if malformed_first {
+            children.reverse();
+        }
+        assert!(
+            client
+                .classify_incoming_message(&stanza(children))
+                .await
+                .is_none()
+        );
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1);
+        let bytes = decode_frame(0, &frames[0]).unwrap();
+        let nack = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+        assert_eq!(
+            nack.attrs().optional_string("class").as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            nack.attrs().optional_string("error").as_deref(),
+            Some("487")
+        );
+        assert!(events.try_recv().is_err());
+
+        // An explicitly empty binary is present: Web accepts its envelope and
+        // leaves the ciphertext failure to per-slot processing.
+        let empty_binary = stanza(vec![enc(ciphertext.clone()), enc(vec![])]);
+        assert!(
+            client
+                .classify_incoming_message(&empty_binary)
+                .await
+                .is_some()
+        );
+
+        // Rejecting the malformed envelope must not consume the usable sibling's ratchet.
+        client
+            .clone()
+            .process_node(stanza(vec![enc(ciphertext)]))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let Some(message) = event
+                    .messages()
+                    .find(|message| message.info.id == "STATUS-MISSING-BINARY")
+                {
+                    assert_eq!(
+                        message.message.image_message.caption.as_deref(),
+                        Some("synthetic encrypted status media")
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("valid replay must still decrypt the original skmsg");
+        assert!(
+            !client.ab_props().is_seeded(),
+            "skmsg does not need status session props"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_status_reaction_fetches_props_before_selecting_a_session() {
+    use wacore::iq::abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT;
+    for (value, fetch_enabled) in [(Some("1"), true), (None, true), (None, false)] {
+        let split = value == Some("1");
+        let (client, transport) = capturing_client_configured("cold_status_props", |builder| {
+            builder.with_ab_props_fetch(fetch_enabled)
+        })
+        .await;
+        client.set_driver_running_for_test(true, Ordering::Release);
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+        assert!(!client.ab_props().is_seeded());
+        if !fetch_enabled {
+            // A manually supplied full catalog may omit the optional flag;
+            // this is known-default state, unlike an uninitialized catalog.
+            client
+                .ab_props()
+                .apply_props(false, std::iter::empty())
+                .await;
+        }
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let mut peer = AlicePeer::new("100000000000023@lid").await;
+        let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+        let ordinary_receiver = receiver.to_protocol_address();
+        let receiver_address = if split {
+            wacore::types::jid::status_session_address(&ordinary_receiver).unwrap()
+        } else {
+            ordinary_receiver
+        };
+        peer.install_bob_session(&receiver_address, &bundle).await;
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some(group.to_string());
+        key.id = Some("SYNTHETIC-COLD-STATUS".into());
+        key.participant = Some("100000000000099@lid".into());
+        key.from_me = Some(false);
+        let mut reaction = wa::message::ReactionMessage::default();
+        reaction.key = buffa::MessageField::some(key);
+        reaction.text = Some("\u{1f44d}".into());
+        let mut proto = wa::Message::default();
+        proto.reaction_message = buffa::MessageField::some(reaction);
+        for index in 0..2 {
+            if index == 1 {
+                peer.sessions
+                    .0
+                    .get_mut(&receiver_address)
+                    .unwrap()
+                    .session_state_mut()
+                    .unwrap()
+                    .clear_unacknowledged_pre_key_message();
+            }
+            let ciphertext = peer
+                .encrypt(&receiver_address, &MessageUtils::encode_and_pad(&proto))
+                .await;
+            let enc = enc_payload_from_ciphertext(&ciphertext);
+            assert_eq!(
+                enc.enc_type,
+                if index == 0 {
+                    EncType::PreKeyMessage
+                } else {
+                    EncType::Message
+                }
+            );
+            let id = format!("COLD-STATUS-REACTION-{index}");
+            let node = node_to_arc(
+                NodeBuilder::new("status")
+                    .attr("from", group.clone())
+                    .attr("participant", peer.jid.clone())
+                    .attr("type", "reaction")
+                    .attr("id", id.as_str())
+                    .attr("t", wacore::time::now_secs().to_string())
+                    .children([
+                        NodeBuilder::new("meta")
+                            .attr("session_scope", "status")
+                            .attr("target_id", "SYNTHETIC-COLD-STATUS")
+                            .build(),
+                        NodeBuilder::new("enc")
+                            .attr("type", enc.enc_type.as_wire_str())
+                            .attr("v", "2")
+                            .bytes(enc.ciphertext.to_vec())
+                            .build(),
+                    ])
+                    .build(),
+            );
+            let classified = client.classify_incoming_message(&node).await.unwrap();
+            let processing = tokio::spawn(client.clone().process_classified_message(
+                classified,
+                client.connection_generation.load(Ordering::Acquire),
+            ));
+            if index == 0 && fetch_enabled {
+                let request = props_request_id(&transport).await;
+                let adapter = client.signal_adapter();
+                let ordinary = peer.jid.to_protocol_address();
+                assert!(
+                    adapter
+                        .session_store
+                        .load_session(&ordinary)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    adapter
+                        .session_store
+                        .load_session(
+                            &wacore::types::jid::status_session_address(&ordinary).unwrap()
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let props = value
+                    .into_iter()
+                    .map(|value| {
+                        NodeBuilder::new("prop")
+                            .attr("config_code", STATUS_INFRA_1_1_SESSION_SPLIT.code)
+                            .attr("config_value", value)
+                            .build()
+                    })
+                    .collect::<Vec<_>>();
+                client
+                    .clone()
+                    .process_node(node_to_arc(
+                        NodeBuilder::new("iq")
+                            .attr("from", "s.whatsapp.net")
+                            .attr("type", "result")
+                            .attr("id", request)
+                            .children([NodeBuilder::new("props")
+                                .attr("hash", "synthetic-props")
+                                .attr("delta_update", "false")
+                                .children(props)
+                                .build()])
+                            .build(),
+                    ))
+                    .await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), processing)
+                .await
+                .unwrap()
+                .unwrap();
+            let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if let Some(message) = event.messages().find(|message| message.info.id == id) {
+                        assert_eq!(
+                            message.message.reaction_message.text.as_deref(),
+                            Some("\u{1f44d}")
+                        );
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(delivered.is_ok(), "reaction must reach the application");
+            let ordinary = peer.jid.to_protocol_address();
+            let adapter = client.signal_adapter();
+            assert_eq!(
+                adapter
+                    .session_store
+                    .load_session(&ordinary)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                !split
+            );
+            assert_eq!(
+                adapter
+                    .session_store
+                    .load_session(&wacore::types::jid::status_session_address(&ordinary).unwrap())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                split
+            );
+        }
+        assert!(client.ab_props().is_seeded());
+    }
+}
+
+#[tokio::test]
+async fn classic_status_waits_for_props_before_any_ack() {
+    use wacore::iq::abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT;
+    let (client, transport) = capturing_client("classic_status_cold_props").await;
+    client.set_driver_running_for_test(true, Ordering::Release);
+    let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+    let mut peer = AlicePeer::new("100000000000026@lid").await;
+    let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+    let address =
+        wacore::types::jid::status_session_address(&receiver.to_protocol_address()).unwrap();
+    peer.install_bob_session(&address, &bundle).await;
+    let mut proto = wa::Message::default();
+    proto.conversation = Some("synthetic classic status".into());
+    let ciphertext = peer
+        .encrypt(&address, &MessageUtils::encode_and_pad(&proto))
+        .await;
+    let payload = enc_payload_from_ciphertext(&ciphertext);
+    let id = "CLASSIC-STATUS-COLD-PROPS";
+    client
+        .clone()
+        .process_node(node_to_arc(
+            NodeBuilder::new("message")
+                .attr("from", Jid::status_broadcast())
+                .attr("participant", peer.jid.clone())
+                .attr("id", id)
+                .attr("type", "text")
+                .attr("t", wacore::time::now_secs().to_string())
+                .children([
+                    NodeBuilder::new("meta")
+                        .attr("session_scope", "status")
+                        .build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", payload.enc_type.as_wire_str())
+                        .attr("v", "2")
+                        .bytes(payload.ciphertext.to_vec())
+                        .build(),
+                ])
+                .build(),
+        ))
+        .await;
+    let request = props_request_id(&transport).await;
+    assert_eq!(
+        confirmations_for(&transport.sent(), id),
+        0,
+        "unknown status session must not be acknowledged on enqueue"
+    );
+    client
+        .clone()
+        .process_node(node_to_arc(
+            NodeBuilder::new("iq")
+                .attr("from", "s.whatsapp.net")
+                .attr("type", "result")
+                .attr("id", request)
+                .children([NodeBuilder::new("props")
+                    .attr("hash", "synthetic-props")
+                    .attr("delta_update", "false")
+                    .children([NodeBuilder::new("prop")
+                        .attr("config_code", STATUS_INFRA_1_1_SESSION_SPLIT.code)
+                        .attr("config_value", "1")
+                        .build()])
+                    .build()])
+                .build(),
+        ))
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while message_texts_for_id(&events, id).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("classic status must reach the application after props resolve");
+    assert_exactly_one_confirmation(&transport, id).await;
+    assert_eq!(delivery_receipts_for(&transport.sent(), id), 1);
+    assert_eq!(message_acks_for(&transport.sent(), id), 0);
+}
+
+#[tokio::test]
+async fn classic_empty_status_receives_one_parsing_nack() {
+    check_classic_status_fanout("empty").await;
+}
+
+#[tokio::test]
+async fn classic_status_for_other_device_receives_one_parsing_nack() {
+    check_classic_status_fanout("other_device").await;
+}
+
+#[tokio::test]
+async fn classic_status_for_local_device_is_decrypted() {
+    check_classic_status_fanout("local_device").await;
+}
+
+#[tokio::test]
+async fn classic_mixed_status_fanout_decrypts_only_local_copy() {
+    check_classic_status_fanout("mixed_devices").await;
+}
+
+#[tokio::test]
+async fn classic_unavailable_status_keeps_its_success_ack() {
+    check_classic_status_fanout("unavailable").await;
+}
+
+async fn check_classic_status_fanout(shape: &str) {
+    let (client, transport) = capturing_client("classic_status_fanout").await;
+    client
+        .ab_props()
+        .apply_props(false, std::iter::empty())
+        .await;
+    let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+    let mut peer = AlicePeer::new("100000000000028@lid").await;
+    let (bundle, _) = bobs_prekey_bundle(&client).await;
+    let receiver = client.pn().unwrap();
+    peer.install_bob_session(&receiver.to_protocol_address(), &bundle)
+        .await;
+    let mut proto = wa::Message::default();
+    proto.conversation = Some("synthetic local status fanout".into());
+    let ciphertext = peer
+        .encrypt(
+            &receiver.to_protocol_address(),
+            &MessageUtils::encode_and_pad(&proto),
+        )
+        .await;
+    let payload = enc_payload_from_ciphertext(&ciphertext);
+    let for_us = matches!(shape, "local_device" | "mixed_devices");
+    let mut destinations = Vec::new();
+    let mut other = receiver.clone();
+    other.device += 1;
+    for (recipient, include) in [
+        (other, matches!(shape, "other_device" | "mixed_devices")),
+        (receiver, for_us),
+    ] {
+        if !include {
+            continue;
+        }
+        destinations.push(
+            NodeBuilder::new("to")
+                .attr("jid", recipient)
+                .children([NodeBuilder::new("enc")
+                    .attr("type", payload.enc_type.as_wire_str())
+                    .attr("v", "2")
+                    .bytes(payload.ciphertext.to_vec())
+                    .build()])
+                .build(),
+        );
+    }
+    let id = "CLASSIC-STATUS-FANOUT";
+    let mut stanza = NodeBuilder::new("message")
+        .attr("from", Jid::status_broadcast())
+        .attr("participant", peer.jid.clone())
+        .attr("id", id)
+        .attr("type", "text")
+        .attr("t", wacore::time::now_secs().to_string());
+    if shape == "unavailable" {
+        stanza = stanza.children([NodeBuilder::new("unavailable")
+            .attr("type", "view_once")
+            .build()]);
+    } else if !destinations.is_empty() {
+        stanza = stanza.children([NodeBuilder::new("participants")
+            .children(destinations)
+            .build()]);
+    }
+    client
+        .clone()
+        .process_node(node_to_arc(stanza.build()))
+        .await;
+    if for_us {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let Some(message) = event.messages().find(|message| message.info.id == id) {
+                    assert_eq!(
+                        message.message.conversation.as_deref(),
+                        Some("synthetic local status fanout")
+                    );
+                    assert!(!message.info.is_status_stanza);
+                    assert!(message.info.source.chat.is_status_broadcast());
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("locally addressed ciphertext must reach the application");
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while transport.sent_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("classic status must receive a terminal response");
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    let frames = transport.sent();
+    assert_eq!(frames.len(), 1, "shape={shape}");
+    let bytes = decode_frame(0, &frames[0]).unwrap();
+    let response = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+    assert_eq!(response.attrs().optional_string("id").as_deref(), Some(id));
+    assert_eq!(
+        response.attrs().optional_jid("to"),
+        Some(Jid::status_broadcast())
+    );
+    let ordinary = peer.jid.to_protocol_address();
+    let scoped = wacore::types::jid::status_session_address(&ordinary).unwrap();
+    let adapter = client.signal_adapter();
+    if for_us {
+        assert_eq!(response.tag.as_ref(), "receipt");
+        assert_eq!(
+            response.attrs().optional_string("class").as_deref(),
+            Some("status")
+        );
+        assert!(
+            adapter
+                .session_store
+                .load_session(&ordinary)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    } else {
+        assert_eq!(response.tag.as_ref(), "ack");
+        assert_eq!(
+            response.attrs().optional_string("class").as_deref(),
+            Some("message")
+        );
+        assert_eq!(
+            response.attrs().optional_string("error").as_deref(),
+            if shape == "unavailable" {
+                None
+            } else {
+                Some("487")
+            }
+        );
+        assert!(message_texts_for_id(&events, id).is_empty());
+        assert!(
+            adapter
+                .session_store
+                .load_session(&ordinary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adapter
+                .identity_store
+                .get_identity(&ordinary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        adapter
+            .session_store
+            .load_session(&scoped)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        adapter
+            .identity_store
+            .get_identity(&scoped)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn initial_props_fetch_coalesces_concurrent_receivers() {
+    let (client, transport) = capturing_client("initial_props_singleflight").await;
+    client.set_driver_running_for_test(true, Ordering::Release);
+    let first = {
+        let client = client.clone();
+        tokio::spawn(async move { client.fetch_initial_props().await })
+    };
+    let second = {
+        let client = client.clone();
+        tokio::spawn(async move { client.fetch_initial_props().await })
+    };
+    let request = props_request_id(&transport).await;
+    client
+        .clone()
+        .process_node(node_to_arc(
+            NodeBuilder::new("iq")
+                .attr("from", "s.whatsapp.net")
+                .attr("type", "result")
+                .attr("id", request)
+                .children([NodeBuilder::new("props")
+                    .attr("hash", "synthetic-props")
+                    .attr("delta_update", "false")
+                    .build()])
+                .build(),
+        ))
+        .await;
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert!(client.ab_props().is_seeded());
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "waiting receivers reuse the first full catalog"
+    );
+}
+
+#[tokio::test]
+async fn unknown_status_session_props_never_mutate_sessions_or_ack() {
+    for (fetch_enabled, retry_count) in [(false, 0), (true, 0), (true, MAX_DECRYPT_RETRIES)] {
+        let (client, transport) = capturing_client_configured("unknown_status_props", |builder| {
+            builder.with_ab_props_fetch(fetch_enabled)
+        })
+        .await;
+        client.set_driver_running_for_test(true, Ordering::Release);
+        let mut peer = AlicePeer::new("100000000000025@lid").await;
+        let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+        let receiver_address =
+            wacore::types::jid::status_session_address(&receiver.to_protocol_address()).unwrap();
+        peer.install_bob_session(&receiver_address, &bundle).await;
+        let ciphertext = peer
+            .encrypt(
+                &receiver_address,
+                &MessageUtils::encode_and_pad(&wa::Message::default()),
+            )
+            .await;
+        let enc = enc_payload_from_ciphertext(&ciphertext);
+        let id = "UNKNOWN-STATUS-PROPS";
+        let node = node_to_arc(
+            NodeBuilder::new("status")
+                .attr("from", "120363000000000001@g.us")
+                .attr("participant", peer.jid.clone())
+                .attr("type", "reaction")
+                .attr("id", id)
+                .attr("t", wacore::time::now_secs().to_string())
+                .children([
+                    NodeBuilder::new("meta")
+                        .attr("session_scope", "status")
+                        .attr("target_id", "SYNTHETIC-STATUS")
+                        .build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", enc.enc_type.as_wire_str())
+                        .attr("v", "2")
+                        .attr("count", retry_count.to_string())
+                        .bytes(enc.ciphertext.to_vec())
+                        .build(),
+                ])
+                .build(),
+        );
+        let classified = client.classify_incoming_message(&node).await.unwrap();
+        // PDO is an independent recovery path with its own native suite.
+        // Model an already completed request so this fixture can await the
+        // retry task without needing an authenticated primary phone.
+        client
+            .pdo_requested
+            .insert(
+                wacore::types::message::SenderMessageId::new(
+                    classified.info.source.chat.clone(),
+                    classified.info.id.clone(),
+                    classified.info.source.sender.clone(),
+                ),
+                crate::pdo::PdoRequestMemo::sent_for_test(
+                    &classified.info,
+                    "SYNTHETIC-PRIOR-PDO".into(),
+                    false,
+                ),
+            )
+            .await;
+        let processing = tokio::spawn(client.clone().process_classified_message(
+            classified,
+            client.connection_generation.load(Ordering::Acquire),
+        ));
+        if fetch_enabled {
+            let request = props_request_id(&transport).await;
+            client
+                .clone()
+                .process_node(node_to_arc(
+                    NodeBuilder::new("iq")
+                        .attr("from", "s.whatsapp.net")
+                        .attr("type", "error")
+                        .attr("id", request)
+                        .children([NodeBuilder::new("error").attr("code", "500").build()])
+                        .build(),
+                ))
+                .await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), processing)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let ordinary = peer.jid.to_protocol_address();
+        let scoped = wacore::types::jid::status_session_address(&ordinary).unwrap();
+        let adapter = client.signal_adapter();
+        assert!(
+            adapter
+                .session_store
+                .load_session(&ordinary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adapter
+                .session_store
+                .load_session(&scoped)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!client.ab_props().is_seeded());
+        assert_eq!(confirmations_for(&transport.sent(), id), 0);
+        assert!(
+            adapter
+                .identity_store
+                .get_identity(&ordinary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adapter
+                .identity_store
+                .get_identity(&scoped)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let retries = retry_counts_for(&transport.sent(), id);
+        assert_eq!(retries.len(), usize::from(retry_count == 0));
+    }
+}
+
+#[tokio::test]
+async fn status_backfill_and_retry_have_distinct_single_responses() {
+    for mode in ["backfill", "retry", "expired"] {
+        let unavailable = mode == "backfill";
+        let expired = mode == "expired";
+        let (client, transport) = capturing_client("status_backfill_retry").await;
+        let _ = bobs_prekey_bundle(&client).await;
+        let mut peer = AlicePeer::new("100000000000002@lid").await;
+        let group: Jid = if expired {
+            Jid::status_broadcast()
+        } else {
+            "120363000000000001@g.us".parse().unwrap()
+        };
+        let payload = if unavailable {
+            NodeBuilder::new("unavailable")
+                .attr("type", "view_once")
+                .build()
+        } else {
+            // A real ciphertext with no installed receiver-side sender key.
+            let _ = peer.create_group_skdm(&group).await;
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("synthetic retry status".into());
+            let encrypted = peer
+                .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&proto))
+                .await;
+            NodeBuilder::new("enc")
+                .attr("type", "skmsg")
+                .attr("v", "2")
+                .bytes(encrypted)
+                .build()
+        };
+        const ID: &str = "STATUS-BACKFILL-RETRY";
+        client
+            .process_node(node_to_arc(
+                NodeBuilder::new("status")
+                    .attr("from", group)
+                    .attr("participant", peer.jid)
+                    .attr("id", ID)
+                    .attr("type", "media")
+                    .attr(
+                        "t",
+                        if expired {
+                            wacore::time::now_secs() - 25 * 3600
+                        } else {
+                            wacore::time::now_secs()
+                        }
+                        .to_string(),
+                    )
+                    .children([payload])
+                    .build(),
+            ))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while transport.sent_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("status result must produce a response");
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        let responses: Vec<_> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, frame)| {
+                let bytes = decode_frame(index, frame)?;
+                let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).ok()?;
+                (node.attrs().optional_string("id").as_deref() == Some(ID)).then(|| {
+                    (
+                        node.tag.to_string(),
+                        node.attrs().optional_string("type").map(|v| v.to_string()),
+                        node.attrs().optional_string("class").map(|v| v.to_string()),
+                        node.attrs().optional_string("error").map(|v| v.to_string()),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(responses.len(), 1);
+        if unavailable || expired {
+            assert_eq!(
+                responses[0],
+                (
+                    "ack".into(),
+                    Some("media".into()),
+                    Some("status".into()),
+                    None
+                )
+            );
+        } else {
+            assert_eq!(
+                responses[0],
+                ("receipt".into(), Some("retry".into()), None, None)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_status_mixed_group_payloads_wait_for_durable_commit() {
+    check_status_mixed_group_payloads_commit(true, false, 0).await;
+}
+
+#[tokio::test]
+async fn unexpired_status_mixed_group_payloads_wait_for_durable_commit() {
+    check_status_mixed_group_payloads_commit(false, false, 0).await;
+}
+
+#[tokio::test]
+async fn status_session_sibling_and_terminal_group_failure_wait_for_durable_commit() {
+    check_status_mixed_group_payloads_commit(false, true, 0).await;
+}
+
+#[tokio::test]
+async fn capped_status_group_recovery_waits_for_durable_commit() {
+    check_status_mixed_group_payloads_commit(false, false, MAX_DECRYPT_RETRIES).await;
+}
+
+async fn check_status_mixed_group_payloads_commit(
+    expired: bool,
+    session_sibling: bool,
+    initial_retry_count: u8,
+) {
+    #[derive(Default)]
+    struct Hook {
+        content: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            batch: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            self.content.lock().unwrap().extend(
+                batch
+                    .iter()
+                    .map(|item| item.message.conversation.clone().unwrap_or_default()),
+            );
+            Ok(())
+        }
+    }
+    for failure in ["missing_key", "invalid_ciphertext", "invalid_plaintext"] {
+        if session_sibling && failure != "invalid_ciphertext" {
+            continue;
+        }
+        let requires_recovery = !expired && failure != "invalid_plaintext";
+        for (failure_first, is_status_stanza, can_nack) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let (client, transport) = capturing_client("expired_status_mixed").await;
+            let hook = Arc::new(Hook::default());
+            client
+                .inbound_durability_hook
+                .set(hook.clone())
+                .ok()
+                .unwrap();
+            client.enter_drain_mode_for_tests();
+            let group = Jid::status_broadcast();
+            let mut alice = joined_group_sender(&client, "100000000000012@lid", &group).await;
+            let useful = if session_sibling {
+                client
+                    .ab_props()
+                    .apply_props(false, std::iter::empty())
+                    .await;
+                let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+                let address = receiver.to_protocol_address();
+                alice.install_bob_session(&address, &bundle).await;
+                let mut message = wa::Message::default();
+                message.conversation = Some("save before responding".into());
+                enc_payload_from_ciphertext(
+                    &alice
+                        .encrypt(&address, &MessageUtils::encode_and_pad(&message))
+                        .await,
+                )
+            } else {
+                skmsg_payload_from_bytes(
+                    encrypt_group_text(&mut alice, &group, "save before responding").await,
+                )
+            };
+            let bad = if failure == "missing_key" {
+                let mut stranger = AlicePeer::new("100000000000012@lid").await;
+                stranger.create_group_skdm(&group).await;
+                encrypt_group_text(&mut stranger, &group, "unknown sender key").await
+            } else if failure == "invalid_plaintext" {
+                alice.encrypt_group_message(&group, &[0, 1]).await
+            } else {
+                vec![0]
+            };
+            let mut payloads = vec![useful, skmsg_payload_from_bytes(bad)];
+            if failure_first {
+                payloads.reverse();
+            }
+            for (index, payload) in payloads.iter_mut().enumerate() {
+                payload.enc_index = index;
+            }
+            let replay: Vec<_> = payloads
+                .iter()
+                .map(|p| (p.ciphertext.to_vec(), p.enc_type))
+                .collect();
+            let (sessions, groups) = payloads.into_iter().partition(|p| p.enc_type.is_session());
+            let mut info =
+                (*group_message_info("EXPIRED_MIXED_COMMIT", &group, &alice.jid, false)).clone();
+            info.is_status_stanza = is_status_stanza;
+            info.meta_info
+                .get_or_insert_with(Default::default)
+                .status_can_nack = can_nack;
+            info.timestamp =
+                chrono::Utc::now() - chrono::Duration::hours(if expired { 25 } else { 0 });
+            let info = Arc::new(info);
+            let key = client
+                .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+                .await;
+            client.preseed_retry_count(&key, initial_retry_count).await;
+            process_group_classified_with_sessions(
+                &client,
+                info.clone(),
+                &alice.jid,
+                sessions,
+                groups,
+            )
+            .await;
+            crate::test_utils::wait_for_outbound_tasks(&client).await;
+            assert_eq!(
+                transport.sent_count(),
+                0,
+                "pending commit must withhold the stanza response"
+            );
+            client
+                .inbound_commit_batch
+                .fail_commits
+                .store(true, Ordering::Release);
+            assert!(
+                !client
+                    .flush_inbound_commits_under_permit(true, None, None)
+                    .await
+            );
+            crate::test_utils::wait_for_outbound_tasks(&client).await;
+            assert_eq!(
+                transport.sent_count(),
+                0,
+                "failed commit must withhold the stanza response"
+            );
+            assert!(hook.content.lock().unwrap().is_empty());
+            client
+                .inbound_commit_batch
+                .fail_commits
+                .store(false, Ordering::Release);
+            assert!(
+                client
+                    .flush_inbound_commits_under_permit(true, None, None)
+                    .await
+            );
+            if requires_recovery {
+                // Recovery also runs the existing first-attempt PDO, which
+                // waits for offline sync. The useful content is now durable;
+                // finish the drain before exercising its recovery redelivery.
+                client.enter_live_mode_for_tests();
+            }
+            assert_eq!(&*hook.content.lock().unwrap(), &["save before responding"]);
+            if failure == "invalid_plaintext" || requires_recovery {
+                crate::test_utils::wait_for_outbound_tasks(&client).await;
+                assert_eq!(
+                    transport.sent_count(),
+                    0,
+                    "a rejected sibling blocks this arrival's receipt"
+                );
+                let payloads: (Vec<EncPayload>, Vec<EncPayload>) = replay
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (bytes, enc_type))| {
+                        let mut payload = skmsg_payload_from_bytes(bytes);
+                        payload.enc_type = enc_type;
+                        payload.enc_index = index;
+                        payload
+                    })
+                    .partition(|p| p.enc_type.is_session());
+                process_group_classified_with_sessions(
+                    &client,
+                    Arc::new((*info).clone()),
+                    &alice.jid,
+                    payloads.0,
+                    payloads.1,
+                )
+                .await;
+            }
+            if requires_recovery && initial_retry_count < MAX_DECRYPT_RETRIES {
+                crate::test_utils::wait_for_outbound_tasks(&client).await;
+                assert_eq!(transport.sent_count(), 1);
+                let frame = decode_frame(0, &transport.sent()[0]).unwrap();
+                let node = wacore_binary::marshal::unmarshal_packed_ref(&frame).unwrap();
+                assert_eq!(node.tag.as_ref(), "receipt");
+                assert_eq!(
+                    node.attrs().optional_string("type").as_deref(),
+                    Some("retry")
+                );
+                assert_eq!(
+                    node.attrs().optional_string("id").as_deref(),
+                    Some(info.id.as_str())
+                );
+                assert!(node.get_attr("error").is_none());
+                assert_eq!(confirmations_for(&transport.sent(), &info.id), 0);
+            } else {
+                assert_exactly_one_confirmation(&transport, &info.id).await;
+            }
+            assert_eq!(&*hook.content.lock().unwrap(), &["save before responding"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_group_signal_failures_request_recovery_once_per_arrival() {
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            panic!("undecryptable siblings must not reach the durability hook")
+        }
+    }
+    for journal in [false, true] {
+        for raw_status in [false, true] {
+            for reverse in [false, true] {
+                for initial_count in [0, MAX_DECRYPT_RETRIES - 1, MAX_DECRYPT_RETRIES] {
+                    let (client, transport) = capturing_client("single_status_recovery").await;
+                    if journal {
+                        client
+                            .inbound_durability_hook
+                            .set(Arc::new(Hook))
+                            .ok()
+                            .unwrap();
+                    }
+                    // Fifth retries include keys. Provision a real synthetic ADV
+                    // certificate rather than bypassing the production preflight.
+                    let snapshot = client.persistence_manager.get_device_snapshot();
+                    let certificate = wacore::adv::test_util::signed_identity(
+                        crate::test_utils::adv_test_account(),
+                        &snapshot.core.identity_key,
+                        b"\x18\x01",
+                        &[6, 0],
+                        Some(&[6, 1]),
+                        true,
+                    );
+                    client
+                        .persistence_manager
+                        .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+                            certificate,
+                        )))
+                        .await;
+                    let group = Jid::status_broadcast();
+                    let peer = joined_group_sender(&client, "100000000000044@lid", &group).await;
+                    let mut stranger = AlicePeer::new("100000000000044@lid").await;
+                    stranger.create_group_skdm(&group).await;
+                    let foreign = encrypt_group_text(&mut stranger, &group, "unknown chain").await;
+                    let mut payloads = vec![
+                        skmsg_payload_from_bytes(vec![0]),
+                        skmsg_payload_from_bytes(foreign),
+                    ];
+                    if reverse {
+                        payloads.reverse();
+                    }
+                    for (index, payload) in payloads.iter_mut().enumerate() {
+                        payload.enc_index = index;
+                    }
+                    let mut info =
+                        (*group_message_info("ONE-STATUS-RECOVERY", &group, &peer.jid, false))
+                            .clone();
+                    info.is_status_stanza = raw_status;
+                    info.timestamp = chrono::Utc::now();
+                    let info = Arc::new(info);
+                    let key = client
+                        .make_retry_cache_key(&group, &info.id, &peer.jid)
+                        .await;
+                    client.preseed_retry_count(&key, initial_count).await;
+                    process_group_classified_with_sessions(
+                        &client,
+                        info.clone(),
+                        &peer.jid,
+                        Vec::new(),
+                        payloads,
+                    )
+                    .await;
+                    crate::test_utils::wait_for_outbound_tasks(&client).await;
+                    assert!(client.pending_device_sync.take_all().is_empty());
+                    let frames = transport.sent();
+                    assert_eq!(
+                        frames.len(),
+                        1,
+                        "journal={journal}, raw={raw_status}, reverse={reverse}, initial={initial_count}"
+                    );
+                    let bytes = decode_frame(0, &frames[0]).unwrap();
+                    let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+                    if initial_count < MAX_DECRYPT_RETRIES {
+                        assert_eq!(node.tag.as_ref(), "receipt");
+                        assert_eq!(
+                            node.attrs().optional_string("type").as_deref(),
+                            Some("retry")
+                        );
+                        let retry = node.get_optional_child("retry").expect("retry details");
+                        assert_eq!(
+                            retry.attrs().optional_string("count").as_deref(),
+                            Some((initial_count + 1).to_string().as_str())
+                        );
+                    } else {
+                        assert_eq!(node.tag.as_ref(), "ack");
+                        assert!(node.get_attr("error").is_none());
+                    }
+                    let count = client.message_retry_counts.get(&key).await.unwrap().0;
+                    assert_eq!(count, (initial_count + 1).min(MAX_DECRYPT_RETRIES));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_unknown_companion_refresh_survives_later_signal_failure() {
+    for raw_status in [false, true] {
+        for reverse in [false, true] {
+            let (client, transport) = capturing_client("status_unknown_companion_refresh").await;
+            let group = Jid::status_broadcast();
+            let peer = joined_group_sender(&client, "100000000000045:1@lid", &group).await;
+            assert!(!client.is_from_known_device(&peer.jid).await);
+            let mut stranger = AlicePeer::new("100000000000045:1@lid").await;
+            stranger.create_group_skdm(&group).await;
+            let foreign = encrypt_group_text(&mut stranger, &group, "unknown chain").await;
+            let mut payloads = vec![
+                skmsg_payload_from_bytes(foreign),
+                skmsg_payload_from_bytes(vec![0]),
+            ];
+            if reverse {
+                payloads.reverse();
+            }
+            for (index, payload) in payloads.iter_mut().enumerate() {
+                payload.enc_index = index;
+            }
+            let mut info =
+                (*group_message_info("UNKNOWN-STATUS-COMPANION", &group, &peer.jid, false)).clone();
+            info.is_status_stanza = raw_status;
+            info.is_offline = true;
+            info.timestamp = chrono::Utc::now();
+            let info = Arc::new(info);
+            process_group_classified_with_sessions(&client, info, &peer.jid, Vec::new(), payloads)
+                .await;
+            assert_eq!(
+                client.pending_device_sync.take_all(),
+                vec![peer.jid.to_non_ad()],
+                "raw={raw_status}, reverse={reverse}"
+            );
+            crate::test_utils::wait_for_outbound_tasks(&client).await;
+            assert_eq!(
+                transport.sent_count(),
+                1,
+                "device refresh must not duplicate recovery"
+            );
+            let bytes = decode_frame(0, &transport.sent()[0]).unwrap();
+            let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+            assert_eq!(node.tag.as_ref(), "receipt");
+            let retry = node.get_optional_child("retry").unwrap();
+            assert_eq!(retry.attrs().optional_string("count").as_deref(), Some("1"));
+            let expected_reason =
+                reverse.then(|| (RetryReason::UnknownCompanionNoPrekey as u8).to_string());
+            assert_eq!(
+                retry.attrs().optional_string("error").as_deref(),
+                expected_reason.as_deref()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_skdm_session_does_not_respond_before_group_recovery() {
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            panic!("protocol-only session and failed group ciphertext have no consumer content")
+        }
+    }
+    for journal in [false, true] {
+        for raw_status in [false, true] {
+            for missing_key in [false, true] {
+                let (client, transport) = capturing_client("status_skdm_group_recovery").await;
+                if journal {
+                    client
+                        .inbound_durability_hook
+                        .set(Arc::new(Hook))
+                        .ok()
+                        .unwrap();
+                }
+                client
+                    .ab_props()
+                    .apply_props(false, std::iter::empty())
+                    .await;
+                let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+                let address = receiver.to_protocol_address();
+                let group = Jid::status_broadcast();
+                let mut peer = AlicePeer::new("100000000000046@lid").await;
+                peer.install_bob_session(&address, &bundle).await;
+                let mut message = wa::Message::default();
+                message.sender_key_distribution_message =
+                    buffa::MessageField::some(peer.create_group_skdm(&group).await);
+                let session = peer
+                    .encrypt(&address, &MessageUtils::encode_and_pad(&message))
+                    .await;
+                let group_bytes = if missing_key {
+                    let mut stranger = AlicePeer::new("100000000000046@lid").await;
+                    stranger.create_group_skdm(&group).await;
+                    encrypt_group_text(&mut stranger, &group, "unknown chain").await
+                } else {
+                    vec![0]
+                };
+                let mut group_payload = skmsg_payload_from_bytes(group_bytes);
+                group_payload.enc_index = 1;
+                let mut info =
+                    (*group_message_info("SKDM-STATUS-RECOVERY", &group, &peer.jid, false)).clone();
+                info.is_status_stanza = raw_status;
+                info.timestamp = chrono::Utc::now();
+                let info = Arc::new(info);
+                process_group_classified_with_sessions(
+                    &client,
+                    info.clone(),
+                    &peer.jid,
+                    vec![enc_payload_from_ciphertext(&session)],
+                    vec![group_payload],
+                )
+                .await;
+                crate::test_utils::wait_for_outbound_tasks(&client).await;
+                let frames = transport.sent();
+                assert_eq!(
+                    frames.len(),
+                    1,
+                    "journal={journal}, raw={raw_status}, missing_key={missing_key}"
+                );
+                let bytes = decode_frame(0, &frames[0]).unwrap();
+                let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+                assert_eq!(node.tag.as_ref(), "receipt");
+                assert_eq!(
+                    node.attrs().optional_string("type").as_deref(),
+                    Some("retry")
+                );
+                assert_eq!(confirmations_for(&frames, &info.id), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn skdm_only_sender_key_status_is_acknowledged_once() {
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            panic!("SKDM-only content must not reach the consumer hook")
+        }
+    }
+    for journal in [false, true] {
+        for is_status_stanza in [false, true] {
+            let (client, transport) = capturing_client("skdm_sender_key_status").await;
+            if journal {
+                client
+                    .inbound_durability_hook
+                    .set(Arc::new(Hook))
+                    .ok()
+                    .unwrap();
+            }
+            let group = Jid::status_broadcast();
+            let mut peer = joined_group_sender(&client, "100000000000038@lid", &group).await;
+            let mut message = wa::Message::default();
+            message.sender_key_distribution_message =
+                buffa::MessageField::some(peer.create_group_skdm(&group).await);
+            let ciphertext = peer
+                .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&message))
+                .await;
+            let mut info = (*group_message_info("SKDM-STATUS", &group, &peer.jid, false)).clone();
+            info.is_status_stanza = is_status_stanza;
+            process_group_classified_with_sessions(
+                &client,
+                Arc::new(info),
+                &peer.jid,
+                vec![],
+                vec![skmsg_payload_from_bytes(ciphertext)],
+            )
+            .await;
+            assert_exactly_one_confirmation(&transport, "SKDM-STATUS").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ignored_expired_group_failure_preserves_skdm_only_status_response() {
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            panic!("protocol-only and ignored ciphertext must not reach the consumer hook")
+        }
+    }
+    for journal in [false, true] {
+        for (raw_status, chat) in [
+            (false, "status@broadcast"),
+            (true, "status@broadcast"),
+            (true, "120363000000000047@g.us"),
+        ] {
+            for failure_first in [false, true] {
+                for missing_key in [false, true] {
+                    let (client, transport) = capturing_client("expired_skdm_group_sibling").await;
+                    if journal {
+                        client
+                            .inbound_durability_hook
+                            .set(Arc::new(Hook))
+                            .ok()
+                            .unwrap();
+                    }
+                    let group: Jid = chat.parse().unwrap();
+                    let mut peer =
+                        joined_group_sender(&client, "100000000000047@lid", &group).await;
+                    let mut message = wa::Message::default();
+                    message.sender_key_distribution_message =
+                        buffa::MessageField::some(peer.create_group_skdm(&group).await);
+                    let good = peer
+                        .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&message))
+                        .await;
+                    let bad = if missing_key {
+                        let mut stranger = AlicePeer::new("100000000000047@lid").await;
+                        stranger.create_group_skdm(&group).await;
+                        encrypt_group_text(&mut stranger, &group, "unknown chain").await
+                    } else {
+                        vec![0]
+                    };
+                    let mut payloads = vec![
+                        skmsg_payload_from_bytes(good),
+                        skmsg_payload_from_bytes(bad),
+                    ];
+                    if failure_first {
+                        payloads.reverse();
+                    }
+                    for (index, payload) in payloads.iter_mut().enumerate() {
+                        payload.enc_index = index;
+                    }
+                    let mut info =
+                        (*group_message_info("EXPIRED-SKDM-SIBLING", &group, &peer.jid, false))
+                            .clone();
+                    info.is_status_stanza = raw_status;
+                    info.timestamp = chrono::Utc::now() - chrono::Duration::hours(25);
+                    let info = Arc::new(info);
+                    let key = client
+                        .make_retry_cache_key(&group, &info.id, &peer.jid)
+                        .await;
+                    process_group_classified_with_sessions(
+                        &client,
+                        info.clone(),
+                        &peer.jid,
+                        Vec::new(),
+                        payloads,
+                    )
+                    .await;
+                    crate::test_utils::wait_for_outbound_tasks(&client).await;
+                    let frames = transport.sent();
+                    assert_eq!(
+                        frames.len(),
+                        1,
+                        "journal={journal}, raw={raw_status}, chat={chat}, failure_first={failure_first}, missing_key={missing_key}"
+                    );
+                    let bytes = decode_frame(0, &frames[0]).unwrap();
+                    let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+                    assert_eq!(node.tag.as_ref(), "receipt");
+                    assert!(node.get_attr("error").is_none());
+                    if group.is_status_broadcast() {
+                        assert!(node.attrs().optional_string("type").is_none());
+                        assert_eq!(confirmations_for(&frames, &info.id), 1);
+                        assert!(
+                            client.message_retry_counts.get(&key).await.is_none(),
+                            "ignored expired ciphertext must not spend a retry attempt"
+                        );
+                    } else {
+                        // Age alone does not expire raw group statuses. Their
+                        // Signal failures must keep the existing recovery path.
+                        assert_eq!(
+                            node.attrs().optional_string("type").as_deref(),
+                            Some("retry")
+                        );
+                        assert_eq!(confirmations_for(&frames, &info.id), 0);
+                        assert_eq!(
+                            client
+                                .message_retry_counts
+                                .get(&key)
+                                .await
+                                .map(|(count, _)| count),
+                            Some(1)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn skdm_only_sibling_does_not_hide_status_plaintext_failure() {
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            panic!("protocol-only and malformed payloads must not reach the consumer hook")
+        }
+    }
+    for journal in [false, true] {
+        for is_status_stanza in [false, true] {
+            for can_nack in [false, true] {
+                for failure_first in [false, true] {
+                    let (client, transport) = capturing_client("skdm_bad_status_sibling").await;
+                    if journal {
+                        client
+                            .inbound_durability_hook
+                            .set(Arc::new(Hook))
+                            .ok()
+                            .unwrap();
+                    }
+                    let group = Jid::status_broadcast();
+                    let mut peer =
+                        joined_group_sender(&client, "100000000000039@lid", &group).await;
+                    let mut message = wa::Message::default();
+                    message.sender_key_distribution_message =
+                        buffa::MessageField::some(peer.create_group_skdm(&group).await);
+                    let good = peer
+                        .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&message))
+                        .await;
+                    let bad = peer.encrypt_group_message(&group, &[5]).await;
+                    let mut payloads = vec![
+                        skmsg_payload_from_bytes(good),
+                        skmsg_payload_from_bytes(bad),
+                    ];
+                    if failure_first {
+                        payloads.reverse();
+                    }
+                    for (index, payload) in payloads.iter_mut().enumerate() {
+                        payload.enc_index = index;
+                    }
+                    let mut info =
+                        (*group_message_info("SKDM-BAD-SIBLING", &group, &peer.jid, false)).clone();
+                    info.is_status_stanza = is_status_stanza;
+                    info.meta_info
+                        .get_or_insert_with(Default::default)
+                        .status_can_nack = can_nack;
+                    process_group_classified_with_sessions(
+                        &client,
+                        Arc::new(info),
+                        &peer.jid,
+                        vec![],
+                        payloads,
+                    )
+                    .await;
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while transport.sent_count() == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("a protocol-only sibling cannot swallow the failure response");
+                    crate::test_utils::wait_for_outbound_tasks(&client).await;
+                    let frames = transport.sent();
+                    assert_eq!(frames.len(), 1);
+                    let bytes = decode_frame(0, &frames[0]).unwrap();
+                    let response = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+                    assert_eq!(response.tag.as_ref(), "ack");
+                    assert_eq!(
+                        response.attrs().optional_string("error").as_deref(),
+                        can_nack.then_some("491")
+                    );
+                    assert_eq!(
+                        response.attrs().optional_string("class").as_deref(),
+                        Some(if is_status_stanza {
+                            "status"
+                        } else {
+                            "message"
+                        })
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unusable_status_plaintext_sends_one_guarded_terminal_response() {
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            panic!("unusable plaintext must not reach the durability hook")
+        }
+    }
+    for (journal, tag) in [
+        (false, "status"),
+        (true, "status"),
+        (false, "message"),
+        (true, "message"),
+    ] {
+        for can_nack in [false, true] {
+            for (malformed, expired_sibling, invalid_ciphertext) in [
+                (vec![5], false, false),
+                (vec![0, 1], false, false),
+                (vec![0, 1], true, false),
+                (vec![0], false, true),
+            ] {
+                let (client, transport) = capturing_client("unusable_status_plaintext").await;
+                let _ = bobs_prekey_bundle(&client).await;
+                if journal {
+                    client
+                        .inbound_durability_hook
+                        .set(Arc::new(Hook))
+                        .ok()
+                        .unwrap();
+                }
+                let group: Jid = if expired_sibling || tag == "message" {
+                    Jid::status_broadcast()
+                } else {
+                    "120363000000000001@g.us".parse().unwrap()
+                };
+                let mut peer = joined_group_sender(&client, "100000000000002@lid", &group).await;
+                let ciphertext = if invalid_ciphertext {
+                    malformed
+                } else {
+                    peer.encrypt_group_message(&group, &malformed).await
+                };
+                let mut children = vec![
+                    NodeBuilder::new("enc")
+                        .attr("type", "skmsg")
+                        .attr("v", "2")
+                        .bytes(ciphertext)
+                        .build(),
+                ];
+                if expired_sibling {
+                    children.push(
+                        NodeBuilder::new("enc")
+                            .attr("type", "skmsg")
+                            .attr("v", "2")
+                            .bytes(vec![0])
+                            .build(),
+                    );
+                }
+                client
+                    .clone()
+                    .process_node(node_to_arc(
+                        NodeBuilder::new(tag)
+                            .attr("from", group)
+                            .attr("participant", peer.jid)
+                            .attr("id", "STATUS-UNUSABLE")
+                            .attr("type", if can_nack { "text" } else { "reaction" })
+                            .attr(
+                                "t",
+                                (wacore::time::now_secs()
+                                    - if expired_sibling { 25 * 3600 } else { 0 })
+                                .to_string(),
+                            )
+                            .children(children)
+                            .build(),
+                    ))
+                    .await;
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while transport.sent_count() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("unusable status must receive a terminal response");
+                crate::test_utils::wait_for_outbound_tasks(&client).await;
+                let frames = transport.sent();
+                assert_eq!(frames.len(), 1);
+                let bytes = decode_frame(0, &frames[0]).unwrap();
+                let response = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+                if invalid_ciphertext {
+                    assert_eq!(response.tag.as_ref(), "receipt");
+                    assert_eq!(
+                        response.attrs().optional_string("type").as_deref(),
+                        Some("retry")
+                    );
+                    assert!(response.get_attr("error").is_none());
+                    continue;
+                }
+                assert_eq!(response.tag.as_ref(), "ack");
+                assert_eq!(
+                    response.attrs().optional_string("class").as_deref(),
+                    Some(if tag == "status" { "status" } else { "message" })
+                );
+                assert_eq!(
+                    response.attrs().optional_string("error").as_deref(),
+                    can_nack.then_some("491")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_status_outcomes_send_one_final_ack() {
+    for (mode, is_status_stanza) in [
+        ("own_success", true),
+        ("retry_cap", true),
+        ("retry_suppressed", true),
+        ("own_success", false),
+        ("retry_cap", false),
+        ("retry_suppressed", false),
+    ] {
+        let (client, transport) = capturing_client_configured("status_terminal", |builder| {
+            if mode == "retry_suppressed" {
+                builder.with_decrypt_failure_admission(FixedDecryptFailureAdmission {
+                    verdict: false,
+                    calls: std::sync::Mutex::new(Vec::new()),
+                })
+            } else {
+                builder
+            }
+        })
+        .await;
+        let info = Arc::new(MessageInfo {
+            id: "STATUS-TERMINAL".into(),
+            is_status_stanza,
+            r#type: Some(wacore::types::message::StanzaMessageType::Media),
+            source: wacore::types::message::MessageSource {
+                chat: Jid::status_broadcast(),
+                sender: Jid::pn("15550000002"),
+                is_group: true,
+                is_from_me: mode == "own_success",
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        if mode == "own_success" {
+            client.ack_received_message_unscoped(&info);
+        } else {
+            if mode == "retry_cap" {
+                let key = client
+                    .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+                    .await;
+                client.preseed_retry_count(&key, MAX_DECRYPT_RETRIES).await;
+            }
+            client
+                .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+                .await;
+        }
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1, "mode={mode}");
+        let bytes = decode_frame(0, &frames[0]).unwrap();
+        let ack = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+        assert_eq!(ack.tag.as_ref(), "ack");
+        assert_eq!(
+            ack.attrs().optional_string("class").as_deref(),
+            Some(if is_status_stanza {
+                "status"
+            } else {
+                "message"
+            })
+        );
+        assert!(ack.get_attr("error").is_none());
+    }
+}
+
+#[tokio::test]
+async fn status_parser_rejects_invalid_envelopes_before_decryption() {
+    for (kind, sender, participant, payload, expected) in [
+        ("future", "15550000002@s.whatsapp.net", None, true, "490"),
+        ("media", "15550000002@s.whatsapp.net", None, false, "487"),
+        ("media", "120363000000000001@g.us", None, true, "487"),
+        (
+            "media",
+            "120363000000000001@g.us",
+            Some("120363000000000002@g.us"),
+            true,
+            "487",
+        ),
+        ("media", "s.whatsapp.net", None, true, "487"),
+    ] {
+        let (client, transport) = capturing_client("status_invalid_envelope").await;
+        let mut node = NodeBuilder::new("status")
+            .attr("from", sender)
+            .attr("type", kind)
+            .attr("id", "STATUS-INVALID")
+            .attr("t", wacore::time::now_secs().to_string());
+        if let Some(participant) = participant {
+            node = node.attr("participant", participant);
+        }
+        if payload {
+            node = node.children([NodeBuilder::new("enc")
+                .attr("type", "msg")
+                .attr("v", "2")
+                .bytes(vec![1, 2, 3])
+                .build()]);
+        }
+        client.process_node(node_to_arc(node.build())).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while transport.sent_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1);
+        let bytes = decode_frame(0, &frames[0]).unwrap();
+        let nack = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+        assert_eq!(
+            nack.attrs().optional_string("class").as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            nack.attrs().optional_string("error").as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_status_rejects_sender_key_context_without_advancing_it() {
+    for sender in ["15550000041@s.whatsapp.net", "100000000000041@lid"] {
+        let (client, transport) = capturing_client("direct_status_sender_key").await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+        let chat: Jid = sender.parse().unwrap();
+        // The crypto store accepts opaque sender-key names. Its caller must
+        // reject this non-multicast wire context even with decryptable bytes.
+        let mut peer = joined_group_sender(&client, sender, &chat).await;
+        let ciphertext = encrypt_group_text(&mut peer, &chat, "invalid sender-key context").await;
+        let node = node_to_arc(
+            NodeBuilder::new("status")
+                .attr("from", chat.clone())
+                .attr("id", "DIRECT-SKMSG")
+                .attr("type", "text")
+                .attr("t", wacore::time::now_secs().to_string())
+                .children([NodeBuilder::new("enc")
+                    .attr("type", "skmsg")
+                    .attr("v", "2")
+                    .bytes(ciphertext.clone())
+                    .build()])
+                .build(),
+        );
+        let classified = client.classify_incoming_message(&node).await.unwrap();
+        client
+            .clone()
+            .process_classified_message(
+                classified,
+                client.connection_generation.load(Ordering::Acquire),
+            )
+            .await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1);
+        let bytes = decode_frame(0, &frames[0]).unwrap();
+        let response = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+        assert_eq!(response.tag.as_ref(), "ack");
+        assert_eq!(
+            response.attrs().optional_string("error").as_deref(),
+            Some("487")
+        );
+        assert_eq!(
+            response.attrs().optional_string("class").as_deref(),
+            Some("status")
+        );
+        assert_eq!(message_events_for_id(&events, "DIRECT-SKMSG"), (0, 0));
+        assert!(!client.ab_props().is_seeded());
+        let mut adapter = client.signal_adapter();
+        let key = make_sender_key_name(&chat, &peer.jid.to_protocol_address());
+        assert!(
+            group_decrypt_shared(ciphertext.into(), &mut adapter.sender_key_store, &key)
+                .await
+                .is_ok(),
+            "rejecting an invalid context must leave its stored ratchet untouched"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_status_keeps_session_content_durable_before_rejecting_skmsg_context() {
+    struct Hook(std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            batch: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                batch[0].message.conversation.as_deref(),
+                Some("preserve direct sibling")
+            );
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (client, transport) = capturing_client("direct_status_mixed_context").await;
+    let hook = Arc::new(Hook(std::sync::atomic::AtomicUsize::new(0)));
+    client
+        .inbound_durability_hook
+        .set(hook.clone())
+        .ok()
+        .unwrap();
+    client
+        .ab_props()
+        .apply_props(false, std::iter::empty())
+        .await;
+    client.enter_drain_mode_for_tests();
+    let mut peer = AlicePeer::new("15550000042@s.whatsapp.net").await;
+    let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+    let address = receiver.to_protocol_address();
+    peer.install_bob_session(&address, &bundle).await;
+    let mut message = wa::Message::default();
+    message.conversation = Some("preserve direct sibling".into());
+    let encrypted = peer
+        .encrypt(&address, &MessageUtils::encode_and_pad(&message))
+        .await;
+    let payload = enc_payload_from_ciphertext(&encrypted);
+    let node = node_to_arc(
+        NodeBuilder::new("status")
+            .attr("from", peer.jid.clone())
+            .attr("id", "DIRECT-MIXED-CONTEXT")
+            .attr("type", "text")
+            .attr("t", wacore::time::now_secs().to_string())
+            .children([
+                NodeBuilder::new("enc")
+                    .attr("type", payload.enc_type.as_wire_str())
+                    .attr("v", "2")
+                    .bytes(payload.ciphertext.to_vec())
+                    .build(),
+                NodeBuilder::new("enc")
+                    .attr("type", "skmsg")
+                    .attr("v", "2")
+                    .bytes(vec![0])
+                    .build(),
+            ])
+            .build(),
+    );
+    let classified = client.classify_incoming_message(&node).await.unwrap();
+    client
+        .clone()
+        .process_classified_message(
+            classified,
+            client.connection_generation.load(Ordering::Acquire),
+        )
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(transport.sent_count(), 0);
+    client
+        .inbound_commit_batch
+        .fail_commits
+        .store(true, Ordering::Release);
+    assert!(
+        !client
+            .flush_inbound_commits_under_permit(true, None, None)
+            .await
+    );
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(transport.sent_count(), 0);
+    assert_eq!(hook.0.load(Ordering::SeqCst), 0);
+    client
+        .inbound_commit_batch
+        .fail_commits
+        .store(false, Ordering::Release);
+    assert!(
+        client
+            .flush_inbound_commits_under_permit(true, None, None)
+            .await
+    );
+    assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+    client.enter_live_mode_for_tests();
+    let classified = client.classify_incoming_message(&node).await.unwrap();
+    client
+        .clone()
+        .process_classified_message(
+            classified,
+            client.connection_generation.load(Ordering::Acquire),
+        )
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    let frames = transport.sent();
+    assert_eq!(frames.len(), 1);
+    let bytes = decode_frame(0, &frames[0]).unwrap();
+    let response = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+    assert_eq!(response.tag.as_ref(), "ack");
+    assert_eq!(
+        response.attrs().optional_string("error").as_deref(),
+        Some("487")
+    );
+    assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn hosted_status_broadcast_is_rejected_before_props_or_signal() {
+    for sender in ["15550000031:99@hosted", "100000000000031:99@hosted.lid"] {
+        for (tag, from) in [
+            ("message", "status@broadcast"),
+            ("status", "status@broadcast"),
+            ("status", "120363000000000001@g.us"),
+        ] {
+            let (client, transport) = capturing_client("hosted_status_guard").await;
+            let node = node_to_arc(
+                NodeBuilder::new(tag)
+                    .attr("from", from)
+                    .attr("participant", sender)
+                    .attr("id", "HOSTED-STATUS-GUARD")
+                    .attr("type", "text")
+                    .attr("t", wacore::time::now_secs().to_string())
+                    .children([NodeBuilder::new("enc")
+                        .attr("type", "msg")
+                        .attr("v", "2")
+                        .bytes(vec![0])
+                        .build()])
+                    .build(),
+            );
+            assert!(
+                client.classify_incoming_message(&node).await.is_none(),
+                "Web rejects a hosted status participant before processing"
+            );
+            crate::test_utils::wait_for_outbound_tasks(&client).await;
+            let sent = transport.sent();
+            assert_eq!(sent.len(), 1);
+            let bytes = decode_frame(0, &sent[0]).unwrap();
+            let response = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+            assert_eq!(
+                response.attrs().optional_string("error").as_deref(),
+                Some("493")
+            );
+            assert!(!client.ab_props().is_seeded());
+            let sender: Jid = sender.parse().unwrap();
+            assert!(
+                client
+                    .signal_adapter()
+                    .session_store
+                    .load_session(&sender.to_protocol_address())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn hosted_group_status_context_uses_ordinary_session_without_props() {
+    for sender in ["15550000032:99@hosted", "100000000000032:99@hosted.lid"] {
+        let (client, _) = capturing_client("hosted_status_context").await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+        let mut peer = AlicePeer::new(sender).await;
+        crate::test_utils::seed_adv_primary(&client, &peer.jid).await;
+        let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+        let receiver = receiver.to_protocol_address();
+        peer.install_bob_session(&receiver, &bundle).await;
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("synthetic hosted status context".into());
+        let ciphertext = peer
+            .encrypt(&receiver, &MessageUtils::encode_and_pad(&proto))
+            .await;
+        let payload = enc_payload_from_ciphertext(&ciphertext);
+        client
+            .clone()
+            .process_node(node_to_arc(
+                NodeBuilder::new("message")
+                    .attr("from", peer.jid.clone())
+                    .attr("id", "HOSTED-STATUS-CONTEXT")
+                    .attr("type", "text")
+                    .attr("t", wacore::time::now_secs().to_string())
+                    .children([
+                        NodeBuilder::new("enc")
+                            .attr("type", payload.enc_type.as_wire_str())
+                            .attr("v", "2")
+                            .bytes(payload.ciphertext.to_vec())
+                            .build(),
+                        NodeBuilder::new("device-identity")
+                            .bytes(peer.adv_certificate())
+                            .build(),
+                        NodeBuilder::new("meta")
+                            .attr("is_group_status", "true")
+                            .attr("session_scope", "status")
+                            .build(),
+                    ])
+                    .build(),
+            ))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let Some(message) = event
+                    .messages()
+                    .find(|m| m.info.id == "HOSTED-STATUS-CONTEXT")
+                {
+                    assert_eq!(
+                        message.message.conversation.as_deref(),
+                        Some("synthetic hosted status context")
+                    );
+                    assert!(message.info.meta().is_group_status);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("hosted context has no props-dependent namespace decision");
+        assert!(!client.ab_props().is_seeded());
+        assert!(
+            client
+                .signal_adapter()
+                .session_store
+                .load_session(&peer.jid.to_protocol_address())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            wacore::types::jid::status_session_address(&peer.jid.to_protocol_address()).is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_status_ratchet_survives_pn_to_lid_discovery() {
+    use wacore::iq::abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT;
+    use wacore::types::LearningSource;
+    let (client, transport) = capturing_client("status_lid_discovery").await;
+    client
+        .ab_props()
+        .apply_props(
+            false,
+            [(STATUS_INFRA_1_1_SESSION_SPLIT.code, "3".into())].into_iter(),
+        )
+        .await;
+    let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+    let mut peer = AlicePeer::new("15550000028@s.whatsapp.net").await;
+    let lid: Jid = "100000000000028@lid".parse().unwrap();
+    let pn = peer.jid.clone();
+    let pn_address = pn.to_protocol_address();
+    let lid_address = lid.to_protocol_address();
+    let pn_scoped = wacore::types::jid::status_session_address(&pn_address).unwrap();
+    let lid_scoped = wacore::types::jid::status_session_address(&lid_address).unwrap();
+    let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+    let receiver =
+        wacore::types::jid::status_session_address(&receiver.to_protocol_address()).unwrap();
+    peer.install_bob_session(&receiver, &bundle).await;
+    for (index, id) in ["STATUS-BEFORE-MAPPING", "STATUS-AFTER-MAPPING"]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            client
+                .add_lid_pn_mapping(&lid.user, &pn.user, LearningSource::PeerPnMessage)
+                .await
+                .unwrap();
+            assert!(
+                client
+                    .signal_adapter()
+                    .session_store
+                    .load_session(&lid_scoped)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "mapping publication must migrate the scoped ratchet"
+            );
+            assert!(
+                client
+                    .signal_adapter()
+                    .session_store
+                    .load_session(&pn_scoped)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            peer.sessions
+                .0
+                .get_mut(&receiver)
+                .unwrap()
+                .session_state_mut()
+                .unwrap()
+                .clear_unacknowledged_pre_key_message();
+        }
+        let mut proto = wa::Message::default();
+        proto.conversation = Some(id.into());
+        let encrypted = peer
+            .encrypt(&receiver, &MessageUtils::encode_and_pad(&proto))
+            .await;
+        let payload = enc_payload_from_ciphertext(&encrypted);
+        client
+            .clone()
+            .process_node(node_to_arc(
+                NodeBuilder::new("status")
+                    .attr("from", Jid::status_broadcast())
+                    .attr(
+                        "participant",
+                        if index == 0 { pn.clone() } else { lid.clone() },
+                    )
+                    .attr("id", id)
+                    .attr("type", "text")
+                    .attr("t", wacore::time::now_secs().to_string())
+                    .children([NodeBuilder::new("enc")
+                        .attr("type", payload.enc_type.as_wire_str())
+                        .attr("v", "2")
+                        .bytes(payload.ciphertext.to_vec())
+                        .build()])
+                    .build(),
+            ))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let Some(message) = event.messages().find(|message| message.info.id == id) {
+                    assert_eq!(message.message.conversation.as_deref(), Some(id));
+                    assert!(message.info.is_status_stanza);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("scoped ciphertext must reach the application before and after discovery");
+        assert_exactly_one_confirmation(&transport, id).await;
+    }
+    let adapter = client.signal_adapter();
+    assert!(
+        adapter
+            .identity_store
+            .get_identity(&pn_scoped)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        adapter
+            .identity_store
+            .get_identity(&lid_scoped)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for ordinary in [&pn_address, &lid_address] {
+        assert!(
+            adapter
+                .session_store
+                .load_session(ordinary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adapter
+                .identity_store
+                .get_identity(ordinary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_session_pkmsg_decrypt_uses_only_selected_namespace() {
+    use wacore::iq::abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT;
+    for companion in [false, true] {
+        for (from, state, scope, split) in [
+            ("status@broadcast", 1, Some("status"), true),
+            ("status@broadcast", 0, Some("status"), false),
+            ("status@broadcast", 1, None, false),
+            ("status@broadcast", 3, None, true),
+            ("120363000000000001@g.us", 1, Some("status"), true),
+            ("120363000000000001@g.us", 3, None, false),
+            ("15550000002@s.whatsapp.net", 3, Some("status"), false),
+        ] {
+            let (client, transport) = capturing_client("status_session_crypto").await;
+            let recorder = Arc::new(EventRecorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            client
+                .ab_props()
+                .apply_props(
+                    false,
+                    [(
+                        STATUS_INFRA_1_1_SESSION_SPLIT.code,
+                        state.to_string().into(),
+                    )]
+                    .into_iter(),
+                )
+                .await;
+            let mut peer = AlicePeer::new(if companion {
+                "15550000002:2@s.whatsapp.net"
+            } else {
+                "15550000002@s.whatsapp.net"
+            })
+            .await;
+            if companion {
+                crate::test_utils::seed_adv_primary(&client, &peer.jid).await;
+            }
+            let from_jid = if from == "15550000002@s.whatsapp.net" {
+                peer.jid.clone()
+            } else {
+                from.parse().unwrap()
+            };
+            let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+            let ordinary_receiver = receiver.to_protocol_address();
+            let receiver_address = if split {
+                ProtocolAddress::new(
+                    &format!("{}_status", ordinary_receiver.name()),
+                    ordinary_receiver.device_id(),
+                )
+            } else {
+                ordinary_receiver
+            };
+            peer.install_bob_session(&receiver_address, &bundle).await;
+            let is_reaction = from.ends_with("@g.us") && scope == Some("status");
+            for (index, id) in ["STATUS-SESSION-PREKEY", "STATUS-SESSION-MESSAGE"]
+                .into_iter()
+                .enumerate()
+            {
+                if id == "STATUS-SESSION-MESSAGE" && !companion {
+                    peer.sessions
+                        .0
+                        .get_mut(&receiver_address)
+                        .unwrap()
+                        .session_state_mut()
+                        .unwrap()
+                        .clear_unacknowledged_pre_key_message();
+                }
+                let mut proto = wa::Message::default();
+                if is_reaction {
+                    let mut key = wa::MessageKey::default();
+                    key.remote_jid = Some(from.into());
+                    key.id = Some("SYNTHETIC-STATUS-POST".into());
+                    key.participant = Some(peer.jid.to_non_ad().to_string());
+                    key.from_me = Some(false);
+                    let mut reaction = wa::message::ReactionMessage::default();
+                    reaction.key = buffa::MessageField::some(key);
+                    reaction.text = Some("\u{1f44d}".into());
+                    proto.reaction_message = buffa::MessageField::some(reaction);
+                } else {
+                    proto.conversation = Some("synthetic status session".into());
+                }
+                let ciphertext = peer
+                    .encrypt(&receiver_address, &MessageUtils::encode_and_pad(&proto))
+                    .await;
+                let enc = enc_payload_from_ciphertext(&ciphertext);
+                let mut children = vec![
+                    NodeBuilder::new("enc")
+                        .attr("type", enc.enc_type.as_wire_str())
+                        .attr("v", "2")
+                        .bytes(enc.ciphertext.to_vec())
+                        .build(),
+                ];
+                if companion && index == 0 {
+                    children.push(
+                        NodeBuilder::new("device-identity")
+                            .bytes(peer.adv_certificate())
+                            .build(),
+                    );
+                }
+                if let Some(scope) = scope {
+                    let mut meta = NodeBuilder::new("meta").attr("session_scope", scope);
+                    if is_reaction {
+                        meta = meta.attr("target_id", "SYNTHETIC-STATUS-POST");
+                    }
+                    children.push(meta.build());
+                }
+                let parked_session = if companion && split && index == 0 {
+                    let selected =
+                        wacore::types::jid::status_session_address(&peer.jid.to_protocol_address())
+                            .unwrap();
+                    Some(
+                        client
+                            .session_lock_for(selected.as_str())
+                            .await
+                            .lock_arc()
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                client
+                    .clone()
+                    .process_node(node_to_arc(
+                        NodeBuilder::new("status")
+                            .attr("from", from_jid.clone())
+                            .attr("participant", peer.jid.clone())
+                            .attr("id", id)
+                            .attr("type", if is_reaction { "reaction" } else { "text" })
+                            .attr("t", wacore::time::now_secs().to_string())
+                            .children(children)
+                            .build(),
+                    ))
+                    .await;
+                if parked_session.is_some() {
+                    let primary = client
+                        .session_lock_for(peer.jid.with_device(0).to_protocol_address().as_str())
+                        .await;
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while primary.try_lock().is_some() { tokio::task::yield_now().await; }
+                    }).await.expect("preflight must acquire its account fence before waiting for the scoped device");
+                    client
+                        .ab_props()
+                        .apply_props(
+                            false,
+                            [(STATUS_INFRA_1_1_SESSION_SPLIT.code, "0".into())].into_iter(),
+                        )
+                        .await;
+                }
+                drop(parked_session);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let count = recorder
+                            .events
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|event| matches!(&***event, Event::Messages(_)))
+                            .count();
+                        if count == index + 1 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("dispatcher must deliver the decrypted status");
+                client
+                    .ab_props()
+                    .apply_props(
+                        false,
+                        [(
+                            STATUS_INFRA_1_1_SESSION_SPLIT.code,
+                            state.to_string().into(),
+                        )]
+                        .into_iter(),
+                    )
+                    .await;
+                assert_exactly_one_confirmation(&transport, id).await;
+            }
+            let ordinary = peer.jid.to_protocol_address();
+            assert_eq!(
+                recorder
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| matches!(&***event, Event::Messages(_)))
+                    .count(),
+                2,
+                "both pkmsg and msg must authenticate and deliver through the selected session"
+            );
+            let scoped =
+                ProtocolAddress::new(&format!("{}_status", ordinary.name()), ordinary.device_id());
+            let backend = client
+                .persistence_manager
+                .get_device_snapshot()
+                .backend
+                .clone();
+            assert_eq!(
+                client
+                    .signal_cache
+                    .get_session(&ordinary, &*backend)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                !split
+            );
+            assert_eq!(
+                client
+                    .signal_cache
+                    .get_session(&scoped, &*backend)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                split
+            );
+        }
+    }
+}
+
 impl AlicePeer {
     async fn new(jid_str: &str) -> Self {
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
@@ -760,11 +3446,23 @@ impl AlicePeer {
             *self.identity.kp.identity_key().public_key(),
             self.identity.kp.private_key().clone(),
         );
+        let mut hosted_details = wa::ADVDeviceIdentity::default();
+        hosted_details.key_index = Some(1);
+        hosted_details.device_type = Some(wa::ADVEncryptionType::HOSTED);
+        let hosted_details = hosted_details.encode_to_vec();
         wacore::adv::test_util::signed_identity(
             crate::test_utils::adv_test_account(),
             &device,
-            b"\x18\x01",
-            &[6, 0],
+            if self.jid.is_hosted() {
+                &hosted_details
+            } else {
+                b"\x18\x01"
+            },
+            if self.jid.is_hosted() {
+                &[6, 5]
+            } else {
+                &[6, 0]
+            },
             Some(if self.jid.is_hosted() {
                 &[6, 6]
             } else {
@@ -856,7 +3554,7 @@ impl AlicePeer {
     }
 }
 
-/// Ensure the test `Client` has an identity (`pn`/`lid`) provisioned -
+/// Ensure the test `Client` has an identity (`pn`/`lid`) provisioned —
 /// `create_test_client_with_name` returns an unpaired client by default
 /// so `device_snapshot.lid` / `.pn` are both `None`.
 async fn ensure_bob_paired(client: &Arc<Client>) {
@@ -879,7 +3577,7 @@ async fn ensure_bob_paired(client: &Arc<Client>) {
 /// Read Bob's currently provisioned identity / signed prekey from the test
 /// client and build a `PreKeyBundle` that Alice can use to initialize
 /// her side of the session. Mirrors how the real `RetryReceiptJob` ships
-/// keys back to the sender - assembled through the same
+/// keys back to the sender — assembled through the same
 /// `SignalProtocolStoreAdapter` traits production uses.
 async fn bobs_prekey_bundle(client: &Arc<Client>) -> (PreKeyBundle, Jid) {
     bobs_prekey_bundle_with_spk_id(client, 1).await
@@ -1209,6 +3907,86 @@ async fn test_badmac_migrates_pn_session_when_lid_shadow_exists() {
     assert!(!pn_after, "PN session should be consumed by migration");
 }
 
+/// A regular companion message can discover its primary trust only when
+/// migration moves the existing PN account into the cold LID namespace.
+#[tokio::test]
+async fn companion_migration_keeps_cold_alias_primary_bootstrap_decryptable() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let client =
+        crate::test_utils::create_test_client_with_name("companion_cold_lid_primary").await;
+    let phone = Jid::pn_device("12025550130", 7);
+    let lid = Jid::lid_device("100000000000130", 7);
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            lid.user.to_string(),
+            phone.user.to_string(),
+            LearningSource::PeerLidMessage,
+        ))
+        .await;
+    crate::test_utils::seed_adv_primary(&client, &phone).await;
+    let (bundle, bob) = bobs_prekey_bundle(&client).await;
+    let address = bob.to_protocol_address();
+    let mut alice = AlicePeer::new(&phone.to_string()).await;
+    alice.install_bob_session(&address, &bundle).await;
+    let prekey = alice.encrypt_text(&address, "establish under PN").await;
+    assert!(submit_and_check_session(&client, &phone, &prekey).await.0);
+    if let Some(record) = alice.sessions.0.get_mut(&address)
+        && let Some(state) = record.session_state_mut()
+    {
+        state.clear_unacknowledged_pre_key_message();
+    }
+    assert!(
+        client
+            .cached_adv_account_identity(&lid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let regular = alice
+        .encrypt_text(&address, "migrate with account fence")
+        .await;
+    let CiphertextMessage::SignalMessage(message) = regular else {
+        panic!("regular Signal message expected")
+    };
+    let node = NodeBuilder::new("enc")
+        .attr("type", "msg")
+        .bytes(message.serialized().to_vec())
+        .build();
+    let payloads = vec![EncPayload::from_node_ref(&node.as_node_ref(), 0).unwrap()];
+    let info = Arc::new(MessageInfo {
+        id: "COLD_ALIAS_ACCOUNT_FENCE".into(),
+        source: crate::types::message::MessageSource {
+            chat: lid.to_non_ad(),
+            sender: lid.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client
+            .clone()
+            .process_session_enc_batch_account_fenced(payloads, &info, &lid),
+    )
+    .await
+    .unwrap();
+    assert!(
+        outcome.decrypted,
+        "cold primary migration must not be treated as rotation"
+    );
+    assert!(!outcome.undecryptable);
+    assert_eq!(
+        client.cached_adv_account_identity(&lid).await.unwrap(),
+        Some(
+            *crate::test_utils::adv_test_account()
+                .public_key
+                .public_key_bytes()
+        )
+    );
+    client.signal_shutdown_sync();
+}
+
 #[tokio::test]
 async fn migration_plaintext_failure_nacks_without_signal_retry() {
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
@@ -1302,7 +4080,7 @@ async fn migration_plaintext_failure_nacks_without_signal_retry() {
 
 /// Smoking-gun regression: a `BadMac` on the inbound path must NOT delete
 /// the session. Pre-fix, `src/message.rs:1100` called
-/// `signal_cache.delete_session(...)` here - this test would fail with
+/// `signal_cache.delete_session(...)` here — this test would fail with
 /// `still=false`. WA Web's `RetryReceiptJob` keeps the session untouched
 /// (see `docs/captured-js/WAWeb/Send/RetryReceiptJob.js`).
 #[tokio::test]
@@ -1362,7 +4140,7 @@ async fn test_badmac_preserves_session() {
 
     // Second message: tamper the trailing MAC byte of a real SignalMessage.
     // The format is `[version][protobuf body][8-byte MAC]`, so the last byte
-    // is squarely inside the MAC region - parse succeeds, MAC verification
+    // is squarely inside the MAC region — parse succeeds, MAC verification
     // fails -> libsignal returns BadMac.
     let msg2 = alice.encrypt_text(&bob_addr, "world").await;
     let mut bytes = match &msg2 {
@@ -1451,19 +4229,19 @@ async fn await_retry_receipt(
 
 // NOTE: the `InvalidMessage` arm of the `matches!()` block in
 // `process_session_enc_batch` is exercised by `test_badmac_preserves_session`
-// too - libsignal returns `BadMac` whenever *any* candidate state derives a
+// too — libsignal returns `BadMac` whenever *any* candidate state derives a
 // message key (which is what a random-ratchet `SignalMessage::new(...)`
 // ends up doing as well), so a separate "InvalidMessage" regression test
 // would be indistinguishable from the BadMac one. Reaching the
 // `InvalidMessage` constructor specifically would require crafting a
 // SignalMessage that *parses* but where no state derives any message
-// key - empirically impractical without major libsignal-side scaffolding.
+// key — empirically impractical without major libsignal-side scaffolding.
 
 /// Integration test: reproduces the production loop observed in
 /// `k8awqjsgww2lnkt89urp3de1-191402150615-...`. After a BadMac the bot
 /// used to delete the session; when the sender then sent a fresh pkmsg
 /// (post-retry-receipt), `process_prekey_bundle` ran on an empty record
-/// and `previous_sessions[0]` stayed empty - any in-flight messages on
+/// and `previous_sessions[0]` stayed empty — any in-flight messages on
 /// the OLD ratchet failed permanently. With the fix the old session
 /// survives the BadMac, the pkmsg's `promote_state` archives it, and
 /// the archived state lives in `previous_sessions[0]` exactly as WA Web
@@ -1473,7 +4251,7 @@ async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
     let client = crate::test_utils::create_test_client_with_name("prod_archive").await;
     let mut alice = AlicePeer::new("3333333333333@s.whatsapp.net").await;
 
-    // X3DH round 1 - Alice initiates with Bob's bundle, sends pkmsg.
+    // X3DH round 1 — Alice initiates with Bob's bundle, sends pkmsg.
     let (bundle_v1, _) = bobs_prekey_bundle(&client).await;
     let bob_addr = {
         let snapshot = client.persistence_manager.get_device_snapshot();
@@ -1564,7 +4342,7 @@ async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
         .expect("has_session");
     assert!(preserved, "BadMac must preserve session");
 
-    // X3DH round 2 - Alice rebuilds her side from a fresh Bob bundle
+    // X3DH round 2 — Alice rebuilds her side from a fresh Bob bundle
     // (simulates the bot re-issuing prekeys via a retry receipt) and
     // sends another pkmsg. Bob's `process_prekey_bundle` must archive
     // session_v1 into previous_sessions[0].
@@ -2447,6 +5225,100 @@ async fn test_second_message_with_only_skmsg_decrypts() {
 
     // Should NOT skip skmsg - before the fix this would incorrectly skip
     client.clone().handle_incoming_message(message_node).await;
+}
+
+#[tokio::test]
+async fn migration_provider_failure_keeps_a_local_retry_reason_and_recovers() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use crate::test_utils::crypto::CountingCrypto;
+    use wacore::runtime::CryptoRuntime;
+
+    for opening in [
+        RetryReason::NoSession,
+        RetryReason::BadMac,
+        RetryReason::InvalidKeyId,
+    ] {
+        let provider = Arc::new(CountingCrypto::default());
+        let runtime = Arc::new(CryptoRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            provider.clone(),
+        ));
+        let (client, _) = capturing_client_configured("migration_provider_retry", |builder| {
+            builder.with_runtime_arc(runtime)
+        })
+        .await;
+        let pn: Jid = "15550001009@s.whatsapp.net".parse().unwrap();
+        let lid: Jid = "100000000000009@lid".parse().unwrap();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                lid.user.to_string(),
+                pn.user.to_string(),
+                LearningSource::PeerLidMessage,
+            ))
+            .await;
+        let (bundle, bob) = bobs_prekey_bundle(&client).await;
+        let address = bob.to_protocol_address();
+        let mut alice = AlicePeer::new(&pn.to_string()).await;
+        alice.install_bob_session(&address, &bundle).await;
+        let first = alice.encrypt_text(&address, "establish PN session").await;
+        assert!(submit_and_check_session(&client, &pn, &first).await.0);
+        client.flush_signal_cache().await.unwrap();
+
+        if opening != RetryReason::InvalidKeyId {
+            alice
+                .sessions
+                .0
+                .get_mut(&address)
+                .unwrap()
+                .session_state_mut()
+                .unwrap()
+                .clear_unacknowledged_pre_key_message();
+        }
+        if opening == RetryReason::BadMac {
+            let mut shadow = alice.clone();
+            shadow.sessions = MemSessionStore::default();
+            let (bundle, _) = bobs_prekey_bundle(&client).await;
+            shadow.install_bob_session(&address, &bundle).await;
+            let first = shadow.encrypt_text(&address, "establish LID shadow").await;
+            assert!(submit_and_check_session(&client, &lid, &first).await.0);
+        }
+        let packet = alice.encrypt_text(&address, "recover the PN session").await;
+        let info = Arc::new(create_test_message_info(
+            &lid.to_string(),
+            "MIGRATION_PROVIDER",
+            &lid.to_string(),
+        ));
+        provider.fail_decrypt.store(true, Ordering::Relaxed);
+        let decrypts = provider.decrypts.load(Ordering::Relaxed);
+        let outcome = client
+            .clone()
+            .process_session_enc_batch(
+                vec![enc_payload_from_ciphertext(&packet)],
+                &info,
+                &lid,
+                DecryptFailMode::Show,
+            )
+            .await;
+        assert!(!outcome.decrypted);
+        assert_eq!(provider.decrypts.load(Ordering::Relaxed) - decrypts, 1);
+        await_retry_receipt(&client, &info, 1, RetryReason::UnknownError).await;
+        provider.fail_decrypt.store(false, Ordering::Relaxed);
+        let outcome = client
+            .clone()
+            .process_session_enc_batch(
+                vec![enc_payload_from_ciphertext(&packet)],
+                &info,
+                &lid,
+                DecryptFailMode::Show,
+            )
+            .await;
+        assert!(
+            outcome.decrypted,
+            "the same packet must recover without a new session"
+        );
+        client.signal_shutdown_sync();
+    }
 }
 
 /// Test case for UntrustedIdentity error handling and recovery
@@ -3630,6 +6502,7 @@ fn create_test_message_info(chat: &str, msg_id: &str, sender: &str) -> MessageIn
     let sender_jid: Jid = sender.parse().expect("valid sender JID");
 
     MessageInfo {
+        is_status_stanza: false,
         id: msg_id.into(),
         server_id: 0,
         newsletter_server_id: None,
@@ -4167,7 +7040,7 @@ fn test_status_broadcast_jid_detection() {
 ///
 /// WA Web applies canDecryptNext uniformly: if pkmsg fails with a retriable error,
 /// skmsg is skipped regardless of chat type (group, status, 1:1). No exception for
-/// status broadcasts - the retry receipt for the pkmsg will cause the sender to
+/// status broadcasts — the retry receipt for the pkmsg will cause the sender to
 /// resend the entire message including SKDM.
 #[test]
 fn test_should_process_skmsg_logic_matches_wa_web() {
@@ -4820,7 +7693,7 @@ async fn test_revoked_message_still_retries() {
     );
     info.edit = EditAttribute::SenderRevoke;
 
-    // WA Web retries revoked messages the same as any other - the revoke
+    // WA Web retries revoked messages the same as any other — the revoke
     // protocol message contains the target ID needed to process the deletion
     let info = Arc::new(info);
     client.spawn_retry_receipt(&info, RetryReason::NoSession);
@@ -5094,7 +7967,7 @@ async fn test_old_behavior_drops_tasks_on_generation_swap() {
         tokio::task::yield_now().await;
     }
 
-    // Swap semaphore - triggers the bug
+    // Swap semaphore — triggers the bug
     {
         let mut guard = semaphore.lock().unwrap();
         *guard = Arc::new(async_lock::Semaphore::new(64));
@@ -5168,7 +8041,7 @@ async fn test_semaphore_generation_swap_does_not_drop_tasks() {
         let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle).await;
         assert!(
             result.is_ok(),
-            "Waiter task timed out - likely silently dropped by generation check"
+            "Waiter task timed out — likely silently dropped by generation check"
         );
         result.unwrap().unwrap();
     }
@@ -5213,7 +8086,7 @@ impl EventRecorder {
     }
 
     /// Count of `UndecryptableMessage` stub events (`is_unavailable=true`)
-    /// carrying the given `UnavailableType` - i.e. the `<unavailable>` branch
+    /// carrying the given `UnavailableType` — i.e. the `<unavailable>` branch
     /// rather than a decrypt failure.
     fn unavailable_count(&self, ty: crate::types::events::UnavailableType) -> usize {
         self.events
@@ -5390,7 +8263,7 @@ async fn test_undecryptable_dedup_is_atomic() {
     );
 }
 
-/// Server resends of the same id must not surface a duplicate event -
+/// Server resends of the same id must not surface a duplicate event —
 /// would otherwise show the user the same failure twice.
 #[tokio::test]
 async fn test_undecryptable_deduped_across_resends() {
@@ -5455,7 +8328,7 @@ const DISPATCH_ANNOUNCEMENT: &str = "Dispatching UndecryptableMessage event.";
 /// that fails to decrypt, with no group content. `process_session_enc_batch`
 /// owns the dispatch here (every session failure routes through
 /// `handle_decrypt_failure`), so the no-group-content branch downstream must
-/// stay silent instead of announcing a dispatch it does not perform - the
+/// stay silent instead of announcing a dispatch it does not perform — the
 /// contradictory pair seen in production. The event still fires exactly once,
 /// which is what keeps the silencing from turning into a dropped failure.
 #[tokio::test]
@@ -5627,7 +8500,7 @@ async fn undecryptable_receive_branch_announces_the_dispatch_it_performs() {
     crate::test_utils::wait_for_outbound_tasks(&client).await;
 }
 
-/// Status posts must flow through PDO - excluding them drops any
+/// Status posts must flow through PDO — excluding them drops any
 /// InvalidPreKeyId status permanently (WA Web recovers them).
 #[tokio::test]
 async fn test_pdo_armed_for_status_broadcast() {
@@ -5774,7 +8647,7 @@ async fn test_pdo_rejects_just_past_14d_boundary() {
 
 /// Server-trusted companions (Android-class `DeviceProps.PlatformType`)
 /// receive `<unavailable>` as a marker alongside `<enc>`. The cipher
-/// must still be decrypted - skipping would discard content the server
+/// must still be decrypted — skipping would discard content the server
 /// specifically released for this companion. Decrypt eventually fails
 /// on the garbage payload, but via the normal decrypt-failure path,
 /// not the `ViewOnce` short-circuit.
@@ -5795,10 +8668,10 @@ async fn test_unavailable_with_enc_skips_unavailable_shortcut() {
     );
 }
 
-/// Untrusted companions (web-class `PlatformType`) get the bare stub -
+/// Untrusted companions (web-class `PlatformType`) get the bare stub —
 /// `<unavailable>` without `<enc>`. That path must still emit a
 /// `ViewOnce` `UndecryptableMessage` so consumers surface the failure.
-/// (The PDO resend is deliberately skipped for view-once - see
+/// (The PDO resend is deliberately skipped for view-once — see
 /// `view_once_stub_acks_without_pdo`.)
 #[tokio::test]
 async fn test_unavailable_without_enc_dispatches_view_once_event() {
@@ -5817,7 +8690,7 @@ async fn test_unavailable_without_enc_dispatches_view_once_event() {
 }
 
 /// View-once media is never shared with companion/linked devices, so a PDO
-/// placeholder-resend to our own phone comes back empty - and that peer
+/// placeholder-resend to our own phone comes back empty — and that peer
 /// round-trip surfaces as a spurious "Finished syncing with WhatsApp on
 /// <device>" notification on the user's phone for every view-once received.
 /// The bare view-once stub must therefore ack the stanza directly (so the
@@ -5982,7 +8855,7 @@ async fn plain_unavailable_stub_classifies_as_unknown() {
 }
 
 /// The event struct has no "recovery pending" flag, so consumers cannot
-/// wait for a PDO outcome before surfacing failure - adding a field
+/// wait for a PDO outcome before surfacing failure — adding a field
 /// here forces a conscious UX decision.
 #[test]
 fn test_undecryptable_event_has_no_pending_pdo_hint() {
@@ -6377,9 +9250,9 @@ async fn explicit_retry_sends_only_the_retry_receipt() {
             continue;
         };
         if receipt.tag.as_ref() != "receipt"
-            || !receipt
+            || receipt
                 .get_attr("id")
-                .is_some_and(|value| value.as_str() == "EXPLICIT-RETRY")
+                .is_none_or(|value| value.as_str() != "EXPLICIT-RETRY")
         {
             continue;
         }
@@ -7293,16 +10166,14 @@ async fn decrypt_peer_message_after(
                 let buf = decode_frame(index, frame)?;
                 let node = wacore_binary::marshal::unmarshal_packed_ref(&buf).ok()?;
                 if node.tag.as_ref() != "message"
-                    || !node
-                        .get_attr("to")
-                        .is_some_and(|value| value.as_str() == to)
+                    || node.get_attr("to").is_none_or(|value| value.as_str() != to)
                 {
                     return None;
                 }
                 let enc = node.get_optional_child_by_tag(&["enc"])?;
-                if !enc
+                if enc
                     .get_attr("type")
-                    .is_some_and(|value| value.as_str() == "msg")
+                    .is_none_or(|value| value.as_str() != "msg")
                 {
                     return None;
                 }
@@ -7370,7 +10241,7 @@ struct SentReceipt {
     typ: Option<String>,
     recipient: Option<String>,
     participant: Option<String>,
-    /// The `class` attr - WA Web's status marker on a `<receipt>`.
+    /// The `class` attr — WA Web's status marker on a `<receipt>`.
     class_attr: Option<String>,
     /// The attr the marker used to be spelled as, captured so a regression
     /// that emits both cannot pass.
@@ -7487,6 +10358,10 @@ pub(super) fn delivery_receipts_for(frames: &[bytes::Bytes], id: &str) -> usize 
 }
 
 fn message_acks_for(frames: &[bytes::Bytes], id: &str) -> usize {
+    successful_acks_for(frames, id, &["message"])
+}
+
+fn successful_acks_for(frames: &[bytes::Bytes], id: &str, classes: &[&str]) -> usize {
     let mut count = 0;
     for (i, frame) in frames.iter().enumerate() {
         let Some(buf) = decode_frame(i, frame) else {
@@ -7498,7 +10373,7 @@ fn message_acks_for(frames: &[bytes::Bytes], id: &str) -> usize {
         if node.tag.as_ref() == "ack"
             && node
                 .get_attr("class")
-                .is_some_and(|v| v.as_str() == "message")
+                .is_some_and(|v| classes.iter().any(|class| v.as_str() == *class))
             && node.get_attr("error").is_none()
             && node.get_attr("id").is_some_and(|v| v.as_str() == id)
         {
@@ -7530,7 +10405,7 @@ fn sender_receipts_for(frames: &[bytes::Bytes], id: &str) -> usize {
 }
 
 fn confirmations_for(frames: &[bytes::Bytes], id: &str) -> usize {
-    delivery_receipts_for(frames, id) + message_acks_for(frames, id)
+    delivery_receipts_for(frames, id) + successful_acks_for(frames, id, &["message", "status"])
 }
 
 async fn wait_for_confirmations(
@@ -7819,17 +10694,14 @@ async fn decrypt_failure_sends_retry_before_ack() {
     );
 }
 
-/// status@broadcast is already acked by the `should_ack` gate post-dispatch,
-/// so the decrypt-failure path must NOT emit a second transport ack
-/// (whatsmeow/WA Web send exactly one per message). The retry receipt still
-/// goes out.
+/// Web's sent retry receipt owns the status response, without an enqueue ACK.
 #[tokio::test]
-async fn status_broadcast_decrypt_failure_acks_to_chat() {
+async fn status_broadcast_decrypt_failure_retries_to_chat_without_extra_ack() {
     let (client, transport) = capturing_client("status_fail_ack").await;
     let info = Arc::new(MessageInfo {
         id: "STATUSMSGID".into(),
         source: crate::types::message::MessageSource {
-            sender: "236395184570386@lid".parse().expect("sender"),
+            sender: "100000000000027@lid".parse().expect("sender"),
             chat: "status@broadcast".parse().expect("status chat"),
             is_group: true,
             ..Default::default()
@@ -7841,20 +10713,239 @@ async fn status_broadcast_decrypt_failure_acks_to_chat() {
         .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
         .await;
 
-    // status failures are acked from the flushed task (not just the detached
-    // should_ack gate), so the ack survives a disconnect mid-flush.
-    let mut found = None;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    let frames = transport.sent();
+    assert_eq!(frames.len(), 1);
+    let counts = retry_counts_for(&frames, &info.id);
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts[0].0, "1");
+    assert!(find_message_ack(&frames).is_none());
+    let bytes = decode_frame(0, &frames[0]).unwrap();
+    let retry = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+    assert_eq!(
+        retry.attrs().optional_jid("to"),
+        Some(Jid::status_broadcast())
+    );
+}
+
+/// Runs a companion pkmsg through `process_classified_message` with the given
+/// certificate and sender-echoed retry count, and returns the wire frames once
+/// the stanza has been acked.
+async fn run_unverifiable_companion_adv(
+    test_id: &str,
+    certificate: Option<Vec<u8>>,
+    max_sender_retry_count: u8,
+) -> Vec<bytes::Bytes> {
+    let (client, transport) = capturing_client(test_id).await;
+    // Retries after the first carry `<keys>`, which need our own ADV account.
+    client
+        .persistence_manager
+        .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+    let mut companion = AlicePeer::new("777000000000082:3@lid").await;
+    crate::test_utils::seed_adv_primary(&client, &companion.jid).await;
+    companion
+        .install_bob_session(&receiver.to_protocol_address(), &bundle)
+        .await;
+    let ciphertext = companion
+        .encrypt_text(&receiver.to_protocol_address(), "unverifiable")
+        .await;
+    let payload = enc_payload_from_ciphertext(&ciphertext);
+    assert_eq!(payload.enc_type.as_wire_str(), "pkmsg");
+    let info = Arc::new(MessageInfo {
+        id: "ADV-FAIL".into(),
+        source: crate::types::message::MessageSource {
+            sender: companion.jid.clone(),
+            chat: companion.jid.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    client
+        .clone()
+        .process_classified_message(
+            ClassifiedMessage {
+                device_identity: certificate.map(bytes::Bytes::from),
+                info,
+                sender_encryption_jid: companion.jid.clone(),
+                session_payloads: vec![payload],
+                group_payloads: vec![],
+                bot_payloads: vec![],
+                max_sender_retry_count,
+                decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
+            },
+            client.connection_generation.load(Ordering::Acquire),
+        )
+        .await;
+
     for _ in 0..80 {
-        if let Some(a) = find_message_ack(&transport.sent()) {
-            found = Some(a);
+        if find_message_ack(&transport.sent()).is_some() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let (to, _) = found.expect("status failure must emit a flushed transport ack");
+    transport.sent()
+}
+
+/// `(count, error)` of each `<retry>` in the retry receipts for `id`.
+fn retry_counts_for(frames: &[bytes::Bytes], id: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+        let Some(buf) = decode_frame(i, frame) else {
+            continue;
+        };
+        let Ok(node) = wacore_binary::marshal::unmarshal_packed_ref(&buf) else {
+            continue;
+        };
+        if node.tag.as_ref() == "receipt"
+            && node.get_attr("id").is_some_and(|v| v.as_str() == id)
+            && node.get_attr("type").is_some_and(|v| v.as_str() == "retry")
+            && let Some(retry) = node.get_optional_child("retry")
+        {
+            let attr = |name| {
+                retry
+                    .get_attr(name)
+                    .map(|v| v.as_str().to_string())
+                    .unwrap_or_default()
+            };
+            out.push((attr("count"), attr("error")));
+        }
+    }
+    out
+}
+
+/// Regression: a companion pkmsg whose ADV identity cannot be verified was
+/// dropped with no response, so the server kept it queued, redelivered it on
+/// every reconnect and eventually closed the stream with `<stream:error><ack/>`.
+/// WA Web (`WAWebMsgProcessingDecryptApi`) answers with an AdvFailure retry.
+#[tokio::test]
+async fn unverifiable_companion_adv_requests_retry_and_acks() {
+    let adv_failure = (RetryReason::AdvFailure as u8).to_string();
+
+    let missing = run_unverifiable_companion_adv("adv_missing", None, 0).await;
     assert_eq!(
-        to, "status@broadcast",
-        "status ack `to` must be the status chat"
+        retry_counts_for(&missing, "ADV-FAIL"),
+        vec![("1".to_string(), adv_failure.clone())],
+        "a missing certificate must request one AdvFailure retry"
+    );
+    assert!(
+        find_message_ack(&missing).is_some(),
+        "the stanza must be acked"
+    );
+
+    // Signed by the test account, but for another device's identity key.
+    let other = AlicePeer::new("777000000000083:4@lid").await;
+    let invalid =
+        run_unverifiable_companion_adv("adv_invalid", Some(other.adv_certificate()), 0).await;
+    assert_eq!(
+        retry_counts_for(&invalid, "ADV-FAIL"),
+        vec![("1".to_string(), adv_failure.clone())],
+        "a certificate for another identity must request one AdvFailure retry"
+    );
+    assert!(
+        find_message_ack(&invalid).is_some(),
+        "the stanza must be acked"
+    );
+}
+
+/// The sender-echoed `<enc count>` must reach the retry cache before the ADV
+/// retry, or an empty cache (restart, eviction) restarts the cap at 1.
+#[tokio::test]
+async fn unverifiable_companion_adv_honors_sender_retry_count() {
+    let continued = run_unverifiable_companion_adv("adv_count_3", None, 3).await;
+    assert_eq!(
+        retry_counts_for(&continued, "ADV-FAIL"),
+        vec![("4".to_string(), (RetryReason::AdvFailure as u8).to_string())],
+        "the retry must continue from the sender's count"
+    );
+    assert!(find_message_ack(&continued).is_some());
+
+    let exhausted =
+        run_unverifiable_companion_adv("adv_count_max", None, MAX_DECRYPT_RETRIES).await;
+    assert!(
+        retry_counts_for(&exhausted, "ADV-FAIL").is_empty(),
+        "an exhausted budget must not request another retry"
+    );
+    assert!(
+        find_message_ack(&exhausted).is_some(),
+        "an exhausted budget must still ack the stanza"
+    );
+}
+
+/// Only the pkmsg whose ADV identity failed was judged; every other `<enc>` in
+/// the stanza, a second pkmsg included, was abandoned without an attempt.
+#[tokio::test]
+async fn unverifiable_companion_adv_reports_only_the_failing_enc() {
+    let (client, _transport) = capturing_client("adv_report_encs").await;
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let (bundle, receiver) = bobs_prekey_bundle(&client).await;
+    let mut companion = AlicePeer::new("777000000000084:5@lid").await;
+    crate::test_utils::seed_adv_primary(&client, &companion.jid).await;
+    companion
+        .install_bob_session(&receiver.to_protocol_address(), &bundle)
+        .await;
+    let first = companion
+        .encrypt_text(&receiver.to_protocol_address(), "first")
+        .await;
+    let second = companion
+        .encrypt_text(&receiver.to_protocol_address(), "second")
+        .await;
+    let second = enc_payload_from_ciphertext(&second);
+    assert_eq!(second.enc_type.as_wire_str(), "pkmsg");
+
+    client
+        .clone()
+        .process_classified_message(
+            ClassifiedMessage {
+                device_identity: None,
+                info: dm_info("ADV-ENCS", &companion.jid),
+                sender_encryption_jid: companion.jid.clone(),
+                session_payloads: vec![
+                    enc_payload_from_ciphertext(&first),
+                    enc_payload_at("pkmsg", second.ciphertext.to_vec(), 1),
+                ],
+                group_payloads: vec![enc_payload_at("skmsg", vec![7u8; 16], 2)],
+                bot_payloads: vec![],
+                max_sender_retry_count: 0,
+                decrypt_fail_mode: DecryptFailMode::Show,
+                ack_recipient: None,
+            },
+            client.connection_generation.load(Ordering::Acquire),
+        )
+        .await;
+
+    let mut failures = Vec::new();
+    for _ in 0..40 {
+        failures = recorder.failures();
+        if failures.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        failures,
+        vec![
+            (
+                0,
+                Some("pkmsg".to_string()),
+                EncDecryptFailureReason::UntrustedIdentity
+            ),
+            (
+                1,
+                Some("pkmsg".to_string()),
+                EncDecryptFailureReason::NotAttempted
+            ),
+            (
+                2,
+                Some("skmsg".to_string()),
+                EncDecryptFailureReason::NotAttempted
+            ),
+        ]
     );
 }
 
@@ -8484,7 +11575,7 @@ async fn bad_session_plaintext_skips_skmsg_sibling_after_nack() {
 }
 
 /// Happy path: a group skmsg with an established sender key decrypts through
-/// process_group_enc_batch - now under the sender-key chain lock - and surfaces
+/// process_group_enc_batch — now under the sender-key chain lock — and surfaces
 /// its content. The added lock must not block the normal decrypt.
 #[tokio::test]
 async fn group_skmsg_decrypts_under_sender_key_lock() {
@@ -8684,7 +11775,7 @@ async fn public_group_decrypt_waits_for_sender_key_lock() {
 
 /// Bad path: a group skmsg whose sender key was never distributed hits
 /// NoSenderKeyState inside process_group_enc_batch (still under the lock) and
-/// takes the retry path - one undecryptable event, no user content.
+/// takes the retry path — one undecryptable event, no user content.
 #[tokio::test]
 async fn group_skmsg_without_sender_key_takes_retry_path() {
     use wacore::messages::MessageUtils;
@@ -8842,10 +11933,20 @@ async fn session_content_group_message_acknowledged_once_without_fallback() {
 
 #[tokio::test]
 async fn status_skdm_only_session_uses_one_status_receipt() {
+    for expired_sibling in [false, true] {
+        check_status_skdm_only_session_receipt(expired_sibling).await;
+    }
+}
+
+async fn check_status_skdm_only_session_receipt(expired_sibling: bool) {
     use wacore::messages::MessageUtils;
     use wacore::types::events::ChannelEventHandler;
 
     let (client, transport) = capturing_client("status_skdm_only_ack").await;
+    client
+        .ab_props()
+        .apply_props(false, std::iter::empty())
+        .await;
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
@@ -8863,14 +11964,22 @@ async fn status_skdm_only_session_uses_one_status_receipt() {
     });
     let session_ct = alice.encrypt(&bob_addr, &plaintext).await;
     let id = "STATUS_SKDM_ONLY";
-    let info = group_message_info(id, &status, &alice.jid, false);
+    let mut info = (*group_message_info(id, &status, &alice.jid, false)).clone();
+    info.is_status_stanza = true;
+    info.timestamp =
+        chrono::Utc::now() - chrono::Duration::hours(if expired_sibling { 25 } else { 0 });
+    let info = Arc::new(info);
 
     process_group_classified(
         &client,
         info,
         &alice.jid,
         enc_payload_from_ciphertext(&session_ct),
-        vec![],
+        if expired_sibling {
+            vec![skmsg_payload_from_bytes(vec![0])]
+        } else {
+            vec![]
+        },
     )
     .await;
 
@@ -9335,7 +12444,7 @@ async fn fan_out_encs_are_numbered_after_the_direct_ones() {
     // A fan-out stanza carries a copy per device under `<participants>`, and
     // only this device's is ours to decrypt. The client enumerates direct
     // children first and those second, so the index is a position in that
-    // concatenation and not a child index - which is exactly what a consumer
+    // concatenation and not a child index — which is exactly what a consumer
     // resolving it back to a node has to reproduce.
     let (client, _transport) = capturing_client("enc_index_fanout").await;
     let own = client.pn().expect("test client has a PN");
@@ -9391,7 +12500,7 @@ async fn fan_out_encs_are_numbered_after_the_direct_ones() {
             .map(|payload| payload.enc_index)
             .collect::<Vec<_>>(),
         [1],
-        "ours under <participants> comes next - another device's is not counted"
+        "ours under <participants> comes next — another device's is not counted"
     );
 }
 
@@ -9399,7 +12508,7 @@ async fn fan_out_encs_are_numbered_after_the_direct_ones() {
 async fn enc_index_is_the_position_in_the_stanza_not_in_its_bucket() {
     // The common group shape: a pkmsg carrying the sender key, then the skmsg
     // it unlocks. They land in different buckets, so anything that counted
-    // within a bucket would call both of them enc 0 - and a consumer
+    // within a bucket would call both of them enc 0 — and a consumer
     // correlating a forwarded payload back to its `<enc>` would attribute the
     // wrong ciphertext. An enc that yields no payload at all still consumes its
     // position, because the stanza's own numbering does not skip it.
@@ -9785,9 +12894,9 @@ async fn known_enc_type_with_empty_content_is_transport_acked() {
     assert_eq!(to, "5511777776666@s.whatsapp.net");
 }
 
-/// status is covered by should_ack; the fallback must not double-ack it.
+/// The status pipeline owns the unsupported-payload fallback too.
 #[tokio::test]
-async fn unknown_only_enc_on_status_skips_fallback_ack() {
+async fn unknown_only_status_enc_has_one_owned_fallback_ack() {
     let (client, transport) = capturing_client("msmsg_status_skip").await;
     let node = NodeBuilder::new("message")
         .attr("from", "status@broadcast")
@@ -9800,20 +12909,12 @@ async fn unknown_only_enc_on_status_skips_fallback_ack() {
             .build()])
         .build();
     let owned = node_to_arc(node);
-    let classified = client.classify_incoming_message(&owned).await;
-    assert!(classified.is_none());
-
-    // Give any rogue spawned task time to land on the wire.
-    for _ in 0..16 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        if find_message_ack(&transport.sent()).is_some() {
-            break;
-        }
-    }
-    assert!(
-        find_message_ack(&transport.sent()).is_none(),
-        "status@broadcast must not get a fallback transport ack from classify"
-    );
+    client.clone().process_node(owned).await;
+    assert_exactly_one_confirmation(&transport, "MSMSG_STATUS").await;
+    let frames = transport.sent();
+    assert_eq!(frames.len(), 1);
+    let (to, _) = find_message_ack(&frames).expect("classic fallback uses class=message");
+    assert_eq!(to, "status@broadcast");
 }
 
 /// One recognized enc + one unknown must still go through the normal path.
@@ -10540,7 +13641,7 @@ async fn app_state_key_share_survives_a_closed_flush_scope() {
 }
 
 /// Security regression: the primary's `lid_migration_mapping_sync_message`
-/// must be honoured only from self - a peer could otherwise poison the
+/// must be honoured only from self — a peer could otherwise poison the
 /// LID-PN cache and flip the account to LID wire addressing.
 #[tokio::test]
 async fn lid_migration_mapping_sync_honored_only_from_self() {
@@ -11068,7 +14169,7 @@ async fn run_secret_edit_with_window(test_id: &str, parent_ts: i64, edit_offset:
 
 #[tokio::test]
 async fn secret_edit_within_window_is_applied() {
-    // Authored 10 min after the parent - inside the 20 min (1200s) window.
+    // Authored 10 min after the parent — inside the 20 min (1200s) window.
     assert!(
         run_secret_edit_with_window("secret_edit_in_window", 1_700_000_000, 600).await,
         "an in-window edit must dispatch as a legacy edit"
@@ -11077,7 +14178,7 @@ async fn secret_edit_within_window_is_applied() {
 
 #[tokio::test]
 async fn secret_edit_outside_window_is_dropped() {
-    // Authored 30 min after the parent - past the 1200s window, like WA Web's
+    // Authored 30 min after the parent — past the 1200s window, like WA Web's
     // ProcessEditProtocolMsgs, so we drop it (raw envelope surfaces instead).
     assert!(
         !run_secret_edit_with_window("secret_edit_out_window", 1_700_000_000, 1800).await,
@@ -12887,7 +15988,7 @@ async fn maybe_capture_inbound_msg_secret_persists_for_group_with_bot_mention() 
     );
 }
 
-/// Forwarded message with a secret must NOT be cached - matches WA Web's
+/// Forwarded message with a secret must NOT be cached — matches WA Web's
 /// `x.isForwarded !== true` guard. A planted forward shouldn't poison
 /// the cache.
 #[tokio::test]
@@ -13203,7 +16304,7 @@ async fn bot_reply_in_group_acks_with_bare_ack_not_receipt() {
 }
 
 /// Regression: a 1:1 bot chat (chat IS the bot) keeps the normal delivery
-/// `<receipt>` - WA Web's `v` gate is false when chat.isBot().
+/// `<receipt>` — WA Web's `v` gate is false when chat.isBot().
 #[tokio::test]
 async fn bot_dm_reply_keeps_delivery_receipt() {
     let (client, transport) = capturing_client("bot_dm_receipt").await;
@@ -13271,7 +16372,7 @@ async fn maybe_capture_inbound_msg_secret_skips_when_secret_absent() {
 }
 
 /// A stanza carrying BOTH a valid msmsg AND an unknown sibling enc must
-/// still dispatch the msmsg - the unknown-only fallback ack must not
+/// still dispatch the msmsg — the unknown-only fallback ack must not
 /// short-circuit when `bot_payloads` is non-empty.
 #[tokio::test]
 async fn mixed_msmsg_and_unknown_enc_still_decrypts_msmsg() {
@@ -14372,7 +17473,24 @@ async fn bench_session_decrypt_throughput() {
 /// classification in `group_decrypt_retry_reason`.
 #[test]
 fn test_group_decrypt_retry_reason_classification() {
+    use wacore::libsignal::crypto::CryptoProviderError;
     use wacore::libsignal::protocol::CiphertextMessageType;
+
+    assert_eq!(
+        group_decrypt_retry_reason(&SignalProtocolError::Crypto(
+            CryptoProviderError::BackendFailed
+        )),
+        Some(RetryReason::UnknownError)
+    );
+    for error in [
+        CryptoProviderError::BadInput,
+        CryptoProviderError::AuthFailed,
+    ] {
+        assert_eq!(
+            group_decrypt_retry_reason(&SignalProtocolError::Crypto(error)),
+            None
+        );
+    }
 
     // Recoverable sender-key errors -> retry receipt.
     assert_eq!(
@@ -14408,6 +17526,151 @@ fn test_group_decrypt_retry_reason_classification() {
         group_decrypt_retry_reason(&SignalProtocolError::InvalidProtobufEncoding),
         None
     );
+}
+
+#[tokio::test]
+async fn local_provider_failures_retry_both_receive_paths_and_allow_the_same_ciphertext() {
+    use crate::test_utils::crypto::CountingCrypto;
+    use wacore::libsignal::protocol::{SenderKeyStore as _, SessionStore as _};
+    use wacore::runtime::CryptoRuntime;
+    for group in [false, true] {
+        for cbc in [false, true] {
+            let provider = Arc::new(CountingCrypto::default());
+            let runtime = Arc::new(CryptoRuntime::new(
+                Arc::new(crate::TokioRuntime),
+                provider.clone(),
+            ));
+            let (client, transport) =
+                capturing_client_configured("provider_receive_retry", |builder| {
+                    builder.with_runtime_arc(runtime)
+                })
+                .await;
+            let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+            client.core.event_bus.subscribe_handler(handler).detach();
+            let mut alice = AlicePeer::new("100000000000072@lid").await;
+            let chat: Jid = if group {
+                "120363000000000072@g.us".parse().unwrap()
+            } else {
+                alice.jid.clone()
+            };
+            let session;
+            let ciphertext;
+            if group {
+                let skdm = alice.create_group_skdm(&chat).await;
+                client
+                    .handle_sender_key_distribution_message(
+                        &chat,
+                        &alice.jid,
+                        "PROVIDER_SKDM",
+                        &skdm.axolotl_sender_key_distribution_message.unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                ciphertext =
+                    encrypt_group_text(&mut alice, &chat, "recovered provider plaintext").await;
+                session = None;
+            } else {
+                let (bundle, bob) = bobs_prekey_bundle(&client).await;
+                let address = bob.to_protocol_address();
+                alice.install_bob_session(&address, &bundle).await;
+                session = Some(
+                    alice
+                        .encrypt_text(&address, "recovered provider plaintext")
+                        .await,
+                );
+                ciphertext = Vec::new();
+            }
+            let info = Arc::new(create_test_message_info(
+                &chat.to_string(),
+                "PROVIDER_RETRY",
+                &alice.jid.to_string(),
+            ));
+            let name = make_sender_key_name(&chat, &alice.jid.to_protocol_address());
+            let before = if group {
+                client
+                    .signal_adapter()
+                    .sender_key_store
+                    .load_sender_key(&name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .serialize()
+                    .unwrap()
+            } else {
+                Vec::new()
+            };
+            for failing in [true, false] {
+                provider.fail_mac.store(failing && !cbc, Ordering::Relaxed);
+                provider
+                    .fail_decrypt
+                    .store(failing && cbc, Ordering::Relaxed);
+                let session_payloads = session
+                    .as_ref()
+                    .map(enc_payload_from_ciphertext)
+                    .into_iter()
+                    .collect();
+                let group_payloads = if group {
+                    vec![skmsg_payload_from_bytes(ciphertext.clone())]
+                } else {
+                    vec![]
+                };
+                process_group_classified_with_sessions(
+                    &client,
+                    info.clone(),
+                    &alice.jid,
+                    session_payloads,
+                    group_payloads,
+                )
+                .await;
+                if failing {
+                    if group {
+                        assert_eq!(
+                            client
+                                .signal_adapter()
+                                .sender_key_store
+                                .load_sender_key(&name)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .serialize()
+                                .unwrap(),
+                            before
+                        );
+                    } else {
+                        assert!(
+                            client
+                                .signal_adapter()
+                                .session_store
+                                .load_session(&alice.jid.to_protocol_address())
+                                .await
+                                .unwrap()
+                                .is_none_or(|record| record.session_state().is_none())
+                        );
+                    }
+                    await_retry_receipt(&client, &info, 1, RetryReason::UnknownError).await;
+                    crate::test_utils::wait_for_outbound_tasks(&client).await;
+                    let frames = transport.sent();
+                    for (index, frame) in frames.iter().enumerate() {
+                        let Some(bytes) = decode_frame(index, frame) else {
+                            continue;
+                        };
+                        let node = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+                        assert!(
+                            !(node.tag.as_ref() == "ack"
+                                && node
+                                    .get_attr("id")
+                                    .is_some_and(|v| v.as_str() == info.id.as_str())
+                                && node.get_attr("error").is_some()),
+                            "a local provider outage must not send a terminal NACK"
+                        );
+                    }
+                } else {
+                    assert_eq!(message_events_for_id(&events, &info.id).0, 1);
+                }
+            }
+            client.signal_shutdown_sync();
+        }
+    }
 }
 
 /// F4: a PreKeySignalMessage naming a signed prekey we've rotated past
@@ -14489,14 +17752,9 @@ async fn extra_frame_appears(
     .is_ok()
 }
 
-/// Production regression: the server delivers E2EE status updates as a
-/// top-level `<status>` stanza (WA Web `handleMessagingStanza` rewrites the tag
-/// to `message` under the `status_e2ee_recv_over_status_stanza` abprop). With
-/// the tag unhandled the client never acks, so the server redelivers the same
-/// id on every reconnect and then closes the stream with
-/// `<stream:error><ack class="status"/></stream:error>`.
+/// An unknown encrypted-payload type is rejected by the status parser.
 #[tokio::test]
-async fn status_stanza_gets_transport_ack() {
+async fn unrecognized_status_enc_gets_status_class_nack() {
     let (client, transport) = capturing_client("status_stanza_ack").await;
 
     let status = NodeBuilder::new("status")
@@ -14507,7 +17765,7 @@ async fn status_stanza_gets_transport_ack() {
         .attr("t", wacore::time::now_secs().to_string())
         .children([NodeBuilder::new("enc")
             .attr("v", "2")
-            .attr("type", "skmsg")
+            .attr("type", "unknown")
             .bytes(vec![1, 2, 3])
             .build()])
         .build();
@@ -14531,6 +17789,7 @@ async fn status_stanza_gets_transport_ack() {
     let ack =
         wacore_binary::marshal::unmarshal_packed_ref(&bytes).expect("ack frame should decode");
     assert_eq!(ack.tag.as_ref(), "ack");
+    assert_eq!(ack.attrs().optional_string("error").as_deref(), Some("487"));
     assert!(
         ack.get_attr("class")
             .is_some_and(|v| v.as_str() == "status"),
@@ -14613,6 +17872,148 @@ async fn status_stanza_is_routed_to_the_message_pipeline() {
         "the message must keep its status@broadcast routing"
     );
     assert_eq!(undecryptable.info.id, "ACSTATUSSTANZA2");
+}
+
+/// Missing payload and malformed ciphertext are processing failures, not an
+/// opaque payload that can be accepted by an unconditional transport ACK.
+#[tokio::test]
+async fn non_broadcast_status_failures_are_processed_and_nacked() {
+    use wacore::iq::abprops::web::STATUS_E2EE_RECV_OVER_STATUS_STANZA;
+
+    for (from, offline, encrypted, flag) in [
+        ("15550000002@s.whatsapp.net", false, false, false),
+        ("100000000000002@lid", true, false, true),
+        ("15550000002@s.whatsapp.net", true, true, false),
+        ("100000000000002@lid", false, true, true),
+        ("120363000000000001@g.us", true, true, true),
+    ] {
+        let (client, transport) = capturing_client("contact_status_plain_ack").await;
+        client
+            .ab_props()
+            .watch(STATUS_E2EE_RECV_OVER_STATUS_STANZA)
+            .await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(
+                    STATUS_E2EE_RECV_OVER_STATUS_STANZA.code,
+                    if flag { "1" } else { "0" }.into(),
+                )]
+                .into_iter(),
+            )
+            .await;
+        // Inspect the explicitly watched fixture's applied snapshot, rather
+        // than making this test assertion look like a production cache gate.
+        assert_eq!(
+            client
+                .ab_props()
+                .snapshot()
+                .await
+                .get_bool(STATUS_E2EE_RECV_OVER_STATUS_STANZA),
+            Some(flag)
+        );
+        let recorder = Arc::new(EventRecorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let mut status = NodeBuilder::new("status")
+            .attr("from", from)
+            .attr("id", "CONTACT-STATUS-1")
+            .attr("type", "media")
+            .attr("t", wacore::time::now_secs().to_string());
+        if offline {
+            status = status.attr("offline", "true");
+        }
+        if from.ends_with("@g.us") {
+            status = status.attr("participant", "100000000000002@lid");
+        }
+        if encrypted {
+            status = status.children([NodeBuilder::new("enc")
+                .attr("v", "2")
+                .attr("type", "msg")
+                .bytes(vec![1, 2, 3])
+                .build()]);
+        }
+        client
+            .process_node(crate::test_utils::node_to_owned_ref(&status.build()))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while transport.sent_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("status processing must produce a response");
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1, "exactly one acknowledgement");
+        let frame = &frames[0];
+        let bytes = decode_frame(0, frame).expect("ack frame should decrypt");
+        let ack = wacore_binary::marshal::unmarshal_packed_ref(&bytes).unwrap();
+        assert_eq!(ack.tag.as_ref(), "ack");
+        assert_eq!(
+            ack.attrs().optional_string("class").as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            ack.attrs().optional_string("id").as_deref(),
+            Some("CONTACT-STATUS-1")
+        );
+        assert_eq!(ack.attrs().optional_string("to").as_deref(), Some(from));
+        assert_eq!(
+            ack.attrs().optional_string("type").as_deref(),
+            Some("media")
+        );
+        assert_eq!(
+            ack.attrs().optional_string("participant").as_deref(),
+            from.ends_with("@g.us").then_some("100000000000002@lid")
+        );
+        assert_eq!(ack.attrs().optional_string("error").as_deref(), Some("487"));
+        assert!(client.chat_lanes.entry_count() > 0);
+        assert!(
+            recorder
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| !matches!(&**event, Event::Messages(_)))
+        );
+        assert_eq!(
+            recorder
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(&**event, Event::UndecryptableMessage(_))),
+            encrypted
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_stanza_without_addressing_is_not_acked() {
+    let (client, transport) = capturing_client("status_missing_address").await;
+    for node in [
+        NodeBuilder::new("status")
+            .attr("from", "15550000002@s.whatsapp.net")
+            .build(),
+        NodeBuilder::new("status")
+            .attr("id", "STATUS-MISSING-FROM")
+            .build(),
+    ] {
+        client
+            .process_node(crate::test_utils::node_to_owned_ref(&node))
+            .await;
+    }
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        transport.sent_count(),
+        0,
+        "status ACKs need both id and from"
+    );
 }
 
 /// WA Web nacks every stanza it does not recognize
@@ -14713,7 +18114,7 @@ async fn unrecognized_stanza_without_id_is_not_nacked() {
 }
 
 /// A `<status>` from a newsletter is not the status@broadcast shape, so it
-/// keeps the router path; unhandled, it must be nacked exactly once - never a
+/// keeps the router path; unhandled, it must be nacked exactly once — never a
 /// plain ack alongside the nack.
 #[tokio::test]
 async fn newsletter_status_stanza_is_nacked_once() {
@@ -14759,8 +18160,8 @@ use wacore::messages::MessageUtils;
 /// A payload this build cannot decode, but which unpads cleanly.
 ///
 /// Field 1 of `Message` is `conversation`, a string. Declaring it as a varint
-/// makes the decode fail on a wire-type mismatch - the shape a protobuf change
-/// takes - while the bytes stay perfectly good.
+/// makes the decode fail on a wire-type mismatch — the shape a protobuf change
+/// takes — while the bytes stay perfectly good.
 fn undecodable_payload() -> Vec<u8> {
     MessageUtils::pad_message_v2(vec![0x08, 0x01])
 }
@@ -14846,7 +18247,7 @@ async fn a_lease_forwards_the_payload_before_it_is_decoded() {
 #[tokio::test]
 async fn a_payload_that_fails_to_decode_is_still_forwarded() {
     // The reason this event exists. A payload the client cannot decode is
-    // logged and dropped, and the ratchet has already advanced - so the same
+    // logged and dropped, and the ratchet has already advanced — so the same
     // ciphertext will never decrypt again and those bytes are gone for good.
     use wacore::types::events::{ChannelEventHandler, Event, EventInterest, EventKind};
     let client = create_test_client_for_retry_with_id("dp-undecodable").await;
@@ -15102,7 +18503,7 @@ async fn classification_reports_every_enc_it_sets_aside() {
 }
 
 /// A stanza whose every `<enc>` is unusable is transport-acked and classified
-/// away - and must still report each one. This is the path where nothing
+/// away — and must still report each one. This is the path where nothing
 /// downstream ever sees the stanza again.
 #[tokio::test]
 async fn an_all_unusable_stanza_still_reports_each_enc() {
@@ -15164,7 +18565,7 @@ async fn an_all_unusable_stanza_still_reports_each_enc() {
 }
 
 /// An envelope that does not parse never reaches a cipher, and is reported as
-/// such - distinct from the ciphertext that parses and then fails.
+/// such — distinct from the ciphertext that parses and then fails.
 #[tokio::test]
 async fn a_session_envelope_that_does_not_parse_reports_malformed_ciphertext() {
     let client = create_test_client_for_retry_with_id("enc_fail_envelope").await;
@@ -15556,7 +18957,7 @@ async fn a_bot_enc_without_its_secret_reports_no_message_secret() {
 
 /// Fan-out: one stanza, several `<enc>`, some decrypting and some not. Each
 /// event must name the node it belongs to, and the numbering must be the one
-/// `DecryptedPayload` uses - two numberings across this pair of events would be
+/// `DecryptedPayload` uses — two numberings across this pair of events would be
 /// worse than having no failure event at all.
 #[tokio::test]
 async fn a_mixed_stanza_numbers_successes_and_failures_the_same_way() {
@@ -15804,7 +19205,7 @@ async fn a_group_envelope_that_does_not_parse_reports_malformed_ciphertext() {
 }
 
 /// A bot payload too short to hold its GCM tag is rejected on shape, before any
-/// key is derived. It must not be reported as a failed authentication - that
+/// key is derived. It must not be reported as a failed authentication — that
 /// would let malformed wire data count against the peer's session health.
 #[tokio::test]
 async fn a_bot_envelope_too_short_for_its_tag_is_not_reported_as_bad_mac() {
@@ -15913,7 +19314,7 @@ async fn a_rotated_out_signed_prekey_reports_unknown_prekey() {
 ///
 /// The bail happens after classification, so its failures are already out. If
 /// the queued payloads stayed silent, a mixed stanza would report the malformed
-/// index and nothing for the decryptable siblings - the one shape the event
+/// index and nothing for the decryptable siblings — the one shape the event
 /// promises not to produce. The stanza is unacked and comes back; the event
 /// repeats with it.
 #[tokio::test]
@@ -15973,7 +19374,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
 ///
 /// `should_process_skmsg_after_session` already lets a batch through when its
 /// session `<enc>` were duplicates and nothing else, so the only way a duplicate
-/// reaches the skip branch is beside an `<enc>` that really failed - and that
+/// reaches the skip branch is beside an `<enc>` that really failed — and that
 /// failure skipped this `skmsg` on the first delivery too. There is no earlier
 /// success for the redelivery to stand in for, so the skipped index is reported
 /// and the duplicate itself still is not.
@@ -16105,21 +19506,21 @@ fn a_backend_error_is_storage_not_a_signal_failure() {
         signal_error_reason(&SignalProtocolError::InvalidSenderKeySession),
         EncDecryptFailureReason::StorageFailure,
         "a sender-key record that loaded without usable state is our row, not the \
-         peer's ciphertext - libsignal only raises this while reading it",
+         peer's ciphertext — libsignal only raises this while reading it",
     );
     assert_eq!(
         signal_error_reason(&SignalProtocolError::InvalidSessionStructure(
-            "cannot decrypt without remote identity key"
+            "cannot decrypt without remote identity key".into()
         )),
         EncDecryptFailureReason::StorageFailure,
         "a session record that decoded without usable state is our row too",
     );
     assert_eq!(
         signal_error_reason(&SignalProtocolError::InvalidSessionStructure(
-            "receiver chain is closed"
+            "receiver chain is closed".into()
         )),
         EncDecryptFailureReason::SignalError,
-        "but a chain we closed is a fact about the message - libsignal's \
+        "but a chain we closed is a fact about the message — libsignal's \
          `is_stored_session_corruption` draws that line and this must honour it",
     );
     assert_eq!(
@@ -16131,8 +19532,8 @@ fn a_backend_error_is_storage_not_a_signal_failure() {
 
 /// A row we stored that no longer converts back into a record must not be
 /// reported as a malformed ciphertext. The conversion raises
-/// `InvalidProtobufEncoding` - the same variant a peer's malformed envelope
-/// raises - so the store boundary is the only place that still knows the bytes
+/// `InvalidProtobufEncoding` — the same variant a peer's malformed envelope
+/// raises — so the store boundary is the only place that still knows the bytes
 /// were ours.
 #[tokio::test]
 async fn a_corrupt_stored_prekey_is_not_blamed_on_the_peer() {
@@ -16221,7 +19622,7 @@ fn a_migrated_session_reports_the_retry_failure_not_the_one_that_opened_it() {
     let address: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
     assert_eq!(
         session_error_reason(&SignalProtocolError::SessionNotFound(
-            address.to_protocol_address()
+            address.to_protocol_address().into()
         )),
         EncDecryptFailureReason::NoSession,
         "and the error that opened the migration still maps to itself",
@@ -16290,7 +19691,7 @@ fn a_stored_bot_secret_that_will_not_derive_is_storage_not_a_missing_secret() {
 }
 
 /// `KeyAgreementFailed` is libsignal saying our active crypto provider failed,
-/// not a verdict on the sender's bytes - which were never judged. Counting it
+/// not a verdict on the sender's bytes — which were never judged. Counting it
 /// against the peer is the same mistake as counting a failed disk read.
 #[test]
 fn a_local_key_agreement_failure_is_not_the_peers() {
@@ -16302,6 +19703,12 @@ fn a_local_key_agreement_failure_is_not_the_peers() {
             CryptoProviderError::BackendFailed
         )),
         EncDecryptFailureReason::LocalCryptoFailure,
+    );
+    assert_eq!(
+        local_crypto_retry_reason(&SignalProtocolError::KeyAgreementFailed(
+            CryptoProviderError::BackendFailed
+        )),
+        Some(RetryReason::UnknownError)
     );
 }
 
@@ -16367,7 +19774,7 @@ async fn undecryptable_events_are_per_sender_not_per_id() {
 /// namespace mid-flight is seen as a second message.
 ///
 /// Documented rather than fixed. Every attempt to make the key follow the
-/// mapping introduced a way for it to move - the chat migrates too in a 1:1,
+/// mapping introduced a way for it to move — the chat migrates too in a 1:1,
 /// hosted namespaces fall outside the swap, two keys cannot be claimed
 /// atomically, and each entry costs two slots of a bounded cache. A duplicate
 /// placeholder is visible and recoverable; swallowing another sender's message
@@ -16470,7 +19877,7 @@ mod pdo_alias_tests {
 
     /// The gate keeps one claim per message identity for the whole TTL, and the
     /// cache holds them inline in a single table, so the claim's size is what
-    /// the client's resident memory - and every doubling of that table - scales
+    /// the client's resident memory — and every doubling of that table — scales
     /// with. The `client_receive` memory rows read that growth allocation
     /// directly, which is why this is pinned rather than left to drift. The
     /// slot it rides in is pinned beside the cache, in
@@ -16697,7 +20104,7 @@ mod pdo_alias_tests {
     /// keeps a claim in for the whole TTL, plus everything the claims retain
     /// beside it. This is the quantity the `client_receive` memory rows read,
     /// and the bound is the 128-byte slot of the identity-only gate this grew
-    /// out of - payload-aware dedup must not cost more resident memory than
+    /// out of — payload-aware dedup must not cost more resident memory than
     /// the marker it replaced. Measured: 256 B/identity here, against 436 B
     /// when the identity was spelled out in the key.
     #[tokio::test]
@@ -17935,13 +21342,14 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
                 proto
             };
             let skdm = sender.create_group_skdm(&group).await;
+            let failed_ciphertext = sender
+                .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&p))
+                .await;
             let failed = group_skmsg_stanza(
                 &group,
-                &sender.jid.to_non_ad(),
+                &sender.jid,
                 "COUNTERFACTUAL_MESSAGE",
-                sender
-                    .encrypt_group_message(&group, &MessageUtils::encode_and_pad(&p))
-                    .await,
+                failed_ciphertext,
             );
             let mut r1 = p.clone();
             if variant != 0 {
@@ -18157,8 +21565,7 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
             }
             if let Some(expected_chain_id) = rotated_chain_id {
                 let snapshot = client.persistence_manager.get_device_snapshot();
-                let name =
-                    make_sender_key_name(&group, &sender.jid.to_non_ad().to_protocol_address());
+                let name = make_sender_key_name(&group, &sender.jid.to_protocol_address());
                 let record = client
                     .signal_cache
                     .get_sender_key(&name, &*snapshot.backend)
@@ -18188,7 +21595,7 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
                     .clone()
                     .handle_incoming_message(group_skmsg_stanza(
                         &group,
-                        &sender.jid.to_non_ad(),
+                        &sender.jid,
                         "COUNTERFACTUAL_FOLLOWUP",
                         followup,
                     ))
@@ -19406,6 +22813,24 @@ async fn joined_group_sender(client: &Arc<Client>, jid_str: &str, group: &Jid) -
         .await
         .unwrap();
     peer
+}
+
+// Spelling-replay fixtures authorize both wire addresses explicitly. Their
+// durability assertions must not depend on two devices sharing a storage key.
+async fn seed_bare_group_spelling(client: &Arc<Client>, peer: &mut AlicePeer, group: &Jid) {
+    let distribution = peer.create_group_skdm(group).await;
+    client
+        .handle_sender_key_distribution_message(
+            group,
+            &peer.jid.to_non_ad(),
+            "BARE_SPELLING_SKDM",
+            distribution
+                .axolotl_sender_key_distribution_message
+                .as_deref()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
 }
 
 fn group_skmsg_stanza(
@@ -21922,6 +25347,10 @@ async fn raw_pending_fresh_drain_protocol_failure_retains_ratchet_advanced_plain
                 .has_raw_for_message(&info)
         );
         client.flush_signal_cache().await.unwrap();
+        assert!(
+            backend.load_prekey(9001).await.unwrap().is_none(),
+            "a cancelled receive must retain consumption with the committed session"
+        );
         client.enter_drain_mode_for_tests();
         client
             .inbound_commit_batch
@@ -22268,6 +25697,9 @@ async fn cancelled_raw_replay(full_capacity: bool, retry_in_drain: bool, change_
         .unwrap();
     let group: Jid = "120363000000000083@g.us".parse().unwrap();
     let mut alice = joined_group_sender(&client, "100000000000001:75@lid", &group).await;
+    if change_sender {
+        seed_bare_group_spelling(&client, &mut alice, &group).await;
+    }
     let ciphertext = encrypt_group_text(&mut alice, &group, "cancelled raw plaintext").await;
     let first = group_skmsg_stanza(&group, &alice.jid, "RAW_CANCEL_REPLAY", ciphertext.clone());
     client
@@ -22406,8 +25838,7 @@ async fn full_pending_journal_flush_recreation(novel_payload: bool) {
     let mut alice = joined_group_sender(&client, "100000000000001:75@lid", &group).await;
     client.flush_signal_cache().await.unwrap();
     let backend = client.persistence_manager.backend();
-    let sender_key_name =
-        make_sender_key_name(&group, &alice.jid.to_non_ad().to_protocol_address());
+    let sender_key_name = make_sender_key_name(&group, &alice.jid.to_protocol_address());
     let before_iteration = client
         .persistence_manager
         .get_device_snapshot()
@@ -22627,6 +26058,9 @@ async fn group_pending_recreation(change_spelling: Option<bool>, legacy_device_r
     let backend = client.persistence_manager.backend();
     let group: Jid = "120363000000000008@g.us".parse().unwrap();
     let mut alice = joined_group_sender(&client, "100000000000001:75@lid", &group).await;
+    if change_spelling.is_some() {
+        seed_bare_group_spelling(&client, &mut alice, &group).await;
+    }
     let ciphertext = encrypt_group_text(&mut alice, &group, "durable before restart").await;
     let first_sender = if change_spelling == Some(false) {
         alice.jid.to_non_ad()
@@ -23172,6 +26606,13 @@ fn live_admission_refusal_metrics_regression() {
 fn session_store_encoding_does_not_rebuild_skipped_key_arrays() {
     use buffa::{Message as _, MessageField};
     let mut chain = wa::session_structure::Chain::default();
+    let mut ratchet = vec![5];
+    ratchet.extend_from_slice(&[0x11; 32]);
+    chain.sender_ratchet_key = Some(ratchet.clone());
+    let mut chain_key = wa::session_structure::chain::ChainKey::default();
+    chain_key.index = Some(40);
+    chain_key.key = Some(bytes::Bytes::from_static(&[0x22; 32]));
+    chain.chain_key = MessageField::some(chain_key);
     for index in 0..40 {
         let mut key = wa::session_structure::chain::MessageKey::default();
         key.index = Some(index);
@@ -23180,6 +26621,13 @@ fn session_store_encoding_does_not_rebuild_skipped_key_arrays() {
     }
     let mut session = wa::SessionStructure::default();
     session.session_version = Some(3);
+    session.local_identity_public = Some(ratchet.clone());
+    session.remote_identity_public = Some(ratchet);
+    session.root_key = Some(vec![0x33; 32]);
+    session.previous_counter = Some(0);
+    session.local_registration_id = Some(0);
+    session.remote_registration_id = Some(0);
+    session.needs_refresh = Some(false);
     session.receiver_chains.push(chain);
     let mut record = wa::RecordStructure::default();
     record.current_session = MessageField::some(session);
@@ -23725,7 +27173,457 @@ async fn retry_admission_panic_is_not_a_fallback_verdict() {
     client.handle_retry_receipt(&receipt, &node).await.unwrap();
 }
 
-// Fork regression tests: use the real acknowledgement/retry paths and a synthetic wire.
+/// Drive the count threshold through decrypt and stanza completion, before the timer.
+#[tokio::test(start_paused = true)]
+async fn offline_receive_flushes_at_message_capacity_before_timer() {
+    struct Hook(std::sync::Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            items: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(items.iter().map(|item| item.info.id.to_string()));
+            Ok(())
+        }
+    }
+    let client = crate::test_utils::create_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let hook = Arc::new(Hook(Default::default()));
+    client
+        .inbound_durability_hook
+        .set(hook.clone())
+        .ok()
+        .unwrap();
+    let group: Jid = "120363000000000094@g.us".parse().unwrap();
+    let mut sender = joined_group_sender(&client, "100000000000012@lid", &group).await;
+    let start = tokio::time::Instant::now();
+    for index in 0..400 {
+        let ciphertext = encrypt_group_text(&mut sender, &group, "capacity receive fixture").await;
+        let info = group_message_info(&format!("CAPACITY_{index}"), &group, &sender.jid, false);
+        process_group_classified_with_sessions(
+            &client,
+            info,
+            &sender.jid,
+            vec![],
+            vec![skmsg_payload_from_bytes(ciphertext)],
+        )
+        .await;
+        if index < 399 {
+            assert!(hook.0.lock().unwrap().is_empty(), "no early snapshot");
+        }
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    let committed = hook.0.lock().unwrap();
+    assert_eq!(committed.len(), 400);
+    assert_eq!(committed.first().unwrap(), "CAPACITY_0");
+    assert_eq!(committed.last().unwrap(), "CAPACITY_399");
+    assert!(
+        client.inbound_commit_batch.is_active(),
+        "drain has not completed"
+    );
+}
+
+fn identity_recovery_payload(message: &CiphertextMessage, index: usize) -> EncPayload {
+    let (kind, bytes) = match message {
+        CiphertextMessage::SignalMessage(message) => ("msg", message.serialized()),
+        CiphertextMessage::PreKeySignalMessage(message) => ("pkmsg", message.serialized()),
+        _ => panic!("session ciphertext expected"),
+    };
+    let node = NodeBuilder::new("enc")
+        .attr("type", kind)
+        .bytes(bytes.to_vec())
+        .build();
+    EncPayload::from_node_ref(&node.as_node_ref(), index).unwrap()
+}
+
+async fn identity_recovery_peer(client: &Arc<Client>) -> (AlicePeer, ProtocolAddress) {
+    let sender = Jid::pn_device("12025550191", 7);
+    crate::test_utils::seed_adv_primary(client, &sender).await;
+    let (bundle, bob) = bobs_prekey_bundle(client).await;
+    let bob = bob.to_protocol_address();
+    let mut alice = AlicePeer::new(&sender.to_string()).await;
+    alice.install_bob_session(&bob, &bundle).await;
+    let first = alice.encrypt_text(&bob, "establish recovery fixture").await;
+    assert!(submit_and_check_session(client, &sender, &first).await.0);
+    alice
+        .sessions
+        .0
+        .get_mut(&bob)
+        .unwrap()
+        .session_state_mut()
+        .unwrap()
+        .clear_unacknowledged_pre_key_message();
+    client.enter_drain_mode_for_tests();
+    *client.message_processing_semaphore.lock().unwrap() =
+        crate::client::MessagePermitSemaphore::drain(2);
+    (alice, bob)
+}
+
+#[tokio::test]
+async fn untrusted_identity_recovery_releases_account_and_device_locks() {
+    use crate::store::signal_adapter::strict_identity_fixture::Rejection;
+    use futures::FutureExt;
+    let client = crate::test_utils::create_test_client().await;
+    let (mut alice, bob) = identity_recovery_peer(&client).await;
+    let encrypted = alice
+        .encrypt_text(&bob, "recovered under unchanged account")
+        .await;
+    let payloads = vec![identity_recovery_payload(&encrypted, 0)];
+    let info = group_message_info(
+        "IDENTITY_LOCK_RELEASE",
+        &alice.jid.to_non_ad(),
+        &alice.jid,
+        false,
+    );
+    let rejection = Rejection::after_checks(alice.address.clone(), 0);
+    let blocker = client.acquire_message_processing_permit().await;
+    let mut processing = Box::pin(
+        client
+            .clone()
+            .process_session_enc_batch_account_fenced(payloads, &info, &alice.jid),
+    );
+    for _ in 0..1024 {
+        assert!(futures::poll!(processing.as_mut()).is_pending());
+        if rejection.happened() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        rejection.happened(),
+        "libsignal must reject the real encrypted payload"
+    );
+    let account = client
+        .lock_companion_account(&alice.jid)
+        .now_or_never()
+        .expect("account fence must be released before quiescence")
+        .unwrap();
+    let mutex = client.session_lock_for(alice.address.as_str()).await;
+    let device = mutex
+        .lock_arc()
+        .now_or_never()
+        .expect("device lock must be released before quiescence");
+    drop((account, device, blocker));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), processing)
+        .await
+        .unwrap();
+    assert!(outcome.decrypted);
+    assert!(outcome.dispatched);
+    assert!(!outcome.interrupted);
+}
+
+#[tokio::test]
+async fn untrusted_identity_recovery_revalidates_rotated_account() {
+    use crate::store::signal_adapter::strict_identity_fixture::Rejection;
+    use futures::FutureExt;
+    let client = crate::test_utils::create_test_client().await;
+    let (mut alice, bob) = identity_recovery_peer(&client).await;
+    let encrypted = alice.encrypt_text(&bob, "retired account payload").await;
+    let info = group_message_info(
+        "IDENTITY_ACCOUNT_ROTATION",
+        &alice.jid.to_non_ad(),
+        &alice.jid,
+        false,
+    );
+    let rejection = Rejection::after_checks(alice.address.clone(), 0);
+    let blocker = client.acquire_message_processing_permit().await;
+    let mut processing = Box::pin(client.clone().process_session_enc_batch_account_fenced(
+        vec![identity_recovery_payload(&encrypted, 0)],
+        &info,
+        &alice.jid,
+    ));
+    for _ in 0..1024 {
+        assert!(futures::poll!(processing.as_mut()).is_pending());
+        if rejection.happened() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(rejection.happened());
+    let account = client
+        .lock_companion_account(&alice.jid)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    client
+        .signal_cache
+        .put_identity(&alice.jid.with_device(0).to_protocol_address(), &[43; 32])
+        .await;
+    drop((account, blocker));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), processing)
+        .await
+        .unwrap();
+    assert!(
+        outcome.interrupted,
+        "account must be revalidated after reacquiring the fence"
+    );
+    assert!(!outcome.decrypted);
+    assert!(!outcome.dispatched);
+}
+
+#[tokio::test]
+async fn untrusted_identity_reconnect_abandons_group_bot_and_receipts() {
+    use crate::store::signal_adapter::strict_identity_fixture::Rejection;
+    let client = crate::test_utils::create_test_client().await;
+    let (mut alice, bob) = identity_recovery_peer(&client).await;
+    let encrypted = alice.encrypt_text(&bob, "stale session plaintext").await;
+    let info = group_message_info(
+        "IDENTITY_RECONNECT",
+        &Jid::group("120363000000000191"),
+        &alice.jid,
+        false,
+    );
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let rejection = Rejection::after_checks(alice.address.clone(), 0);
+    let blocker = client.acquire_message_processing_permit().await;
+    let mut group = skmsg_payload_from_bytes(vec![1, 2, 3]);
+    group.enc_index = 1;
+    let mut bot = msmsg_payload_from_bytes(vec![1, 2, 3]);
+    bot.enc_index = 2;
+    let mut processing = Box::pin(process_group_classified_with_payloads(
+        &client,
+        info,
+        &alice.jid,
+        vec![identity_recovery_payload(&encrypted, 0)],
+        vec![group],
+        vec![bot],
+    ));
+    for _ in 0..1024 {
+        assert!(futures::poll!(processing.as_mut()).is_pending());
+        if rejection.happened() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(rejection.happened());
+    client.connection_generation.fetch_add(1, Ordering::AcqRel);
+    client.swap_to_drain_semaphore();
+    drop(blocker);
+    tokio::time::timeout(std::time::Duration::from_secs(5), processing)
+        .await
+        .unwrap();
+    assert!(recorder.decrypted.lock().unwrap().is_empty());
+    assert_eq!(
+        recorder.failures(),
+        vec![
+            (0, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
+            (
+                1,
+                Some("skmsg".into()),
+                EncDecryptFailureReason::NotAttempted
+            ),
+            (
+                2,
+                Some("msmsg".into()),
+                EncDecryptFailureReason::NotAttempted
+            ),
+        ]
+    );
+    assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
+}
+
+async fn assert_untrusted_identity_prefix(offline: bool, journal: bool) {
+    use crate::store::signal_adapter::strict_identity_fixture::Rejection;
+    struct Hook;
+    #[async_trait::async_trait]
+    impl crate::InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let (client, transport) = capturing_client("untrusted_prefix_receipts").await;
+    let (mut alice, bob) = identity_recovery_peer(&client).await;
+    if journal {
+        client
+            .inbound_durability_hook
+            .set(Arc::new(Hook))
+            .ok()
+            .unwrap();
+    }
+    if !offline {
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        assert!(client.finish_inbound_commit_drain(generation).await);
+    }
+    assert_eq!(client.inbound_journal_enabled(), journal);
+    let first = alice.encrypt_text(&bob, "visible successful prefix").await;
+    let rejected = alice.encrypt_text(&bob, "retry this payload").await;
+    let remaining = alice
+        .encrypt_text(&bob, "do not attempt this payload")
+        .await;
+    let mut info = group_message_info(
+        "IDENTITY_PREFIX",
+        &Jid::group("120363000000000192"),
+        &alice.jid,
+        false,
+    );
+    Arc::get_mut(&mut info).unwrap().is_offline = offline;
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    let _message_subscription = client.subscribe_handler(collector.clone());
+    let rejection = Rejection::after_checks(alice.address.clone(), 1);
+    process_group_classified_with_payloads(
+        &client,
+        info.clone(),
+        &alice.jid,
+        vec![
+            identity_recovery_payload(&first, 0),
+            identity_recovery_payload(&rejected, 1),
+            identity_recovery_payload(&remaining, 2),
+        ],
+        vec![],
+        vec![],
+    )
+    .await;
+    assert!(rejection.happened());
+    let queued_charge = if journal && offline {
+        let retention = &client.inbound_commit_batch.live_retention;
+        let mut retained = retention.for_message(&info).unwrap();
+        assert_eq!(retained.len(), 1, "only the successful prefix is retained");
+        let replay = retained.pop().unwrap();
+        let charge = replay
+            .retention
+            .as_ref()
+            .expect("prefix owns its admission");
+        assert!(Arc::ptr_eq(
+            charge,
+            &retention.charge_for_origin(replay.origin).unwrap()
+        ));
+        let weak = Arc::downgrade(charge);
+        assert!(matches!(
+            client.commit_or_batch_pending(replay, false).await,
+            InboundCommitState::Deferred(_)
+        ));
+        assert!(
+            weak.upgrade().is_some(),
+            "queued replay keeps its admission charged"
+        );
+        let pressure = retention.occupy_remaining_for_tests();
+        assert!(
+            retention
+                .reserve(raw_pending::StanzaOrigin::new(), 1, 1)
+                .is_err(),
+            "the queued prefix charge participates in bounded admission"
+        );
+        drop(pressure);
+        Some(weak)
+    } else {
+        None
+    };
+    if offline {
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        assert!(
+            client
+                .flush_inbound_commits_quiesced(Some(generation))
+                .await
+        );
+    }
+    assert_eq!(
+        client
+            .outbound_flush
+            .flush(&*client.runtime, std::time::Duration::from_secs(5))
+            .await,
+        crate::flush_scope::DrainOutcome::Completed
+    );
+    assert_eq!(
+        delivery_receipts_for(&transport.sent(), "IDENTITY_PREFIX"),
+        0,
+        "committing a successful prefix must not acknowledge unprocessed payloads"
+    );
+    assert_eq!(*recorder.decrypted.lock().unwrap(), vec![(0, "msg")]);
+    let events = collector.events();
+    let texts: Vec<_> = events
+        .iter()
+        .flat_map(|event| event.messages())
+        .filter_map(|message| message.message.conversation.as_deref())
+        .collect();
+    assert_eq!(texts, vec!["visible successful prefix"]);
+    if let Some(charge) = queued_charge {
+        assert!(
+            charge.upgrade().is_none(),
+            "durable prefix commit releases its admission"
+        );
+    }
+    assert_eq!(
+        recorder.failures(),
+        vec![
+            (1, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
+            (2, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
+        ]
+    );
+    assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
+    process_group_classified_with_payloads(
+        &client,
+        info,
+        &alice.jid,
+        vec![
+            identity_recovery_payload(&first, 0),
+            identity_recovery_payload(&rejected, 1),
+            identity_recovery_payload(&remaining, 2),
+        ],
+        vec![],
+        vec![],
+    )
+    .await;
+    if offline {
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        assert!(
+            client
+                .flush_inbound_commits_quiesced(Some(generation))
+                .await
+        );
+    }
+    assert_eq!(
+        client
+            .outbound_flush
+            .flush(&*client.runtime, std::time::Duration::from_secs(5))
+            .await,
+        crate::flush_scope::DrainOutcome::Completed
+    );
+    assert_eq!(
+        delivery_receipts_for(&transport.sent(), "IDENTITY_PREFIX"),
+        if offline || journal { 1 } else { 2 },
+        "a complete redelivery must authorize the stanza receipt"
+    );
+    let events = collector.events();
+    let texts: Vec<_> = events
+        .iter()
+        .flat_map(|event| event.messages())
+        .filter_map(|message| message.message.conversation.as_deref())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "visible successful prefix",
+            "retry this payload",
+            "do not attempt this payload"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn untrusted_identity_projects_successful_prefix_without_hooks_offline() {
+    assert_untrusted_identity_prefix(true, false).await;
+}
+
+#[tokio::test]
+async fn untrusted_identity_projects_successful_prefix_without_hooks_live() {
+    assert_untrusted_identity_prefix(false, false).await;
+}
+
+#[tokio::test]
+async fn untrusted_identity_journal_prefix_replay_keeps_admission_and_withholds_receipt() {
+    assert_untrusted_identity_prefix(true, true).await;
+}
+
 #[tokio::test]
 async fn anonymous_receipts_live_offline_toggle_and_accounts() {
     let (client, wire) = capturing_client("anonymous_receipts").await;

@@ -3,6 +3,72 @@ use crate::store::persistence_manager::PersistenceManager;
 use crate::store::signal_cache::SignalStoreCache;
 use async_trait::async_trait;
 use std::sync::Arc;
+
+/// A scoped, thread-local trust policy for current-thread crypto fixtures.
+/// Production deliberately trusts identities, so a real libsignal rejection
+/// otherwise cannot exercise receive-side recovery.
+#[cfg(test)]
+pub(crate) mod strict_identity_fixture {
+    use super::ProtocolAddress;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    struct Policy {
+        address: ProtocolAddress,
+        skip: usize,
+        rejected: Rc<Cell<bool>>,
+    }
+
+    thread_local! {
+        static POLICY: RefCell<Option<Policy>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Rejection(Rc<Cell<bool>>);
+
+    impl Rejection {
+        pub(crate) fn after_checks(address: ProtocolAddress, skip: usize) -> Self {
+            let rejected = Rc::new(Cell::new(false));
+            POLICY.with_borrow_mut(|policy| {
+                assert!(policy.is_none());
+                *policy = Some(Policy {
+                    address,
+                    skip,
+                    rejected: rejected.clone(),
+                });
+            });
+            Self(rejected)
+        }
+
+        pub(crate) fn happened(&self) -> bool {
+            self.0.get()
+        }
+    }
+
+    impl Drop for Rejection {
+        fn drop(&mut self) {
+            POLICY.with_borrow_mut(|policy| *policy = None);
+        }
+    }
+
+    pub(super) fn reject(address: &ProtocolAddress) -> bool {
+        POLICY.with_borrow_mut(|policy| {
+            let Some(policy) = policy else {
+                return false;
+            };
+            if policy.address != *address || policy.rejected.get() {
+                return false;
+            }
+            if policy.skip > 0 {
+                policy.skip -= 1;
+                return false;
+            }
+            policy.rejected.set(true);
+            true
+        })
+    }
+}
 use wacore::libsignal::protocol::{
     Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, PreKeyId,
     PreKeyRecord, PreKeyStore, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult,
@@ -30,7 +96,7 @@ where
 /// envelope produces, and by the time it reaches the receive path nothing can
 /// tell the two apart. Only this boundary knows the bytes were ours, and
 /// calling it a malformed ciphertext would blame the peer for our own corrupt
-/// row. The receiving arm is unchanged either way - both land in its catch-all.
+/// row. The receiving arm is unchanged either way — both land in its catch-all.
 fn record_read_err(e: SignalProtocolError) -> SignalProtocolError {
     SignalProtocolError::BackendError("stored record", Box::new(e))
 }
@@ -65,7 +131,11 @@ impl SharedDevice {
 }
 
 #[derive(Clone)]
-pub struct SessionAdapter(SharedDevice);
+pub struct SessionAdapter(
+    SharedDevice,
+    // Cloned fanout stores keep the caller's locks until their task stops.
+    #[allow(dead_code)] Option<Arc<Vec<async_lock::MutexGuardArc<()>>>>,
+);
 #[derive(Clone)]
 pub struct IdentityAdapter(SharedDevice);
 #[derive(Clone)]
@@ -110,12 +180,18 @@ impl SignalProtocolStoreAdapter {
             cache,
         };
         Self {
-            session_store: SessionAdapter(shared.clone()),
+            session_store: SessionAdapter(shared.clone(), None),
             identity_store: IdentityAdapter(shared.clone()),
             pre_key_store: PreKeyAdapter(shared.clone()),
             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
             sender_key_store: SenderKeyAdapter(shared),
         }
+    }
+
+    /// Share session ownership with cloned stores handed to fanout workers.
+    pub(crate) fn with_session_fence(mut self, fence: Vec<async_lock::MutexGuardArc<()>>) -> Self {
+        self.session_store.1 = Some(Arc::new(fence));
+        self
     }
 
     pub fn as_signal_stores(&mut self) -> wacore::send::SignalStores<'_> {
@@ -205,6 +281,26 @@ impl SessionStore for SessionAdapter {
         if let Some(checkout) = checkout {
             self.0.cache.cancel_session_checkout(address, checkout);
         }
+    }
+
+    fn try_store_received_session_from_checkout(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        checkout: Option<SessionCheckoutKey>,
+        had_session: bool,
+        consumed_prekey: Option<PreKeyId>,
+    ) -> SessionCheckoutStoreResult {
+        let Some(checkout) = checkout else {
+            return SessionCheckoutStoreResult::Unhandled(record);
+        };
+        self.0.cache.restore_session_with_consumed_prekey(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey.map(Into::into),
+        )
     }
 
     async fn complete_session_checkout(&mut self) {
@@ -315,6 +411,10 @@ impl IdentityKeyStore for IdentityAdapter {
         _identity: &IdentityKey,
         _direction: Direction,
     ) -> Option<Result<bool, SignalProtocolError>> {
+        #[cfg(test)]
+        if strict_identity_fixture::reject(_address) {
+            return Some(Ok(false));
+        }
         Some(Ok(true))
     }
 
@@ -332,9 +432,13 @@ impl IdentityKeyStore for IdentityAdapter {
         _identity: &IdentityKey,
         _direction: Direction,
     ) -> Result<bool, SignalProtocolError> {
+        #[cfg(test)]
+        if strict_identity_fixture::reject(_address) {
+            return Ok(false);
+        }
         // WAWebProtocolStoreUnifiedApi.isTrustedIdentity always returns true;
         // identity changes surface via save_identity. Avoid acquiring the
-        // device RwLock just to delegate to a stub - the read is acquired N
+        // device RwLock just to delegate to a stub — the read is acquired N
         // times per group send (once per recipient device) and adds
         // contention pressure under any future parallel encrypt path.
         Ok(true)
@@ -371,7 +475,7 @@ impl IdentityKeyStore for IdentityAdapter {
 /// identity (mirrors the previous inline match in `get_identity`).
 ///
 /// Every caller feeds this bytes we stored, so a decode failure is a corrupt
-/// row of ours - `record_read_err` says so rather than letting `BadKeyLength`
+/// row of ours — `record_read_err` says so rather than letting `BadKeyLength`
 /// reach the receive path, where it is indistinguishable from a peer sending a
 /// bad key and would be reported against them.
 fn parse_cached_identity(
@@ -414,9 +518,9 @@ impl PreKeyStore for PreKeyAdapter {
     }
     async fn remove_pre_key(&mut self, prekey_id: PreKeyId) -> Result<(), SignalProtocolError> {
         // Plain immediate-removal primitive. The inbound pkmsg path does NOT route
-        // through here: message_decrypt reports the consumed prekey and the receive
-        // path buffers it via buffer_consumed_prekey so the durable delete is
-        // atomic with the session flush (matching WAWebSignalProtocolStoreUnifiedApi).
+        // through here: the received-session checkout buffers the consumed id
+        // together with its session. Flush persists that session before deleting
+        // the private key, so a crash cannot lose both.
         let device = self.0.device();
         device
             .backend
@@ -428,10 +532,9 @@ impl PreKeyStore for PreKeyAdapter {
 
 impl PreKeyAdapter {
     /// Buffer a consumed one-time prekey for deletion on the next cache flush,
-    /// keyed by the session address whose pkmsg promotion consumed it. Called by
-    /// the inbound receive path after `message_decrypt` reports the consumed
-    /// prekey: the promoted session is still volatile in the cache, so the prekey
-    /// must only be deleted once that session is durably flushed.
+    /// keyed by its session address. Normal inbound decryption records this
+    /// intent in the session checkout instead, avoiding a cancellation window.
+    /// Explicit callers must preserve the same persistence-before-deletion order.
     pub async fn buffer_consumed_prekey(&self, prekey_id: PreKeyId, address: &ProtocolAddress) {
         self.0
             .cache
@@ -550,6 +653,83 @@ mod tests {
     use wacore::store::in_memory::InMemoryBackend;
 
     const PREKEY_ID: u32 = 7777;
+
+    /// Native cancellation cannot preempt a running chunk poll. Its cloned
+    /// store must retain account ownership until the final identity write stops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_fanout_store_clone_keeps_account_fence_until_worker_stops() {
+        use wacore::libsignal::protocol::KeyPair;
+        use wacore::send::{CloneableIdentityStore, CloneableSessionStore};
+        use wacore::types::jid::JidExt as _;
+        use wacore_binary::Jid;
+        let backend = Arc::new(InMemoryBackend::new());
+        let pm = test_persistence_manager(backend.clone()).await;
+        let cache = Arc::new(SignalStoreCache::new());
+        let lock = Arc::new(async_lock::Mutex::new(()));
+        let adapter = SignalProtocolStoreAdapter::new(pm, cache.clone())
+            .with_session_fence(vec![lock.lock_arc().await]);
+        let session = adapter.session_store.clone_box();
+        let mut identities = adapter.identity_store.clone_box();
+        let device = Jid::pn_device("12025550131", 7).to_protocol_address();
+        let primary = Jid::pn("12025550131").to_protocol_address();
+        let old = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let replacement = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let replacement_identity = *replacement.public_key.public_key_bytes();
+        let (entered, running) = futures::channel::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let task_device = device.clone();
+        let worker = tokio::spawn(async move {
+            let _session = session;
+            entered.send(()).unwrap();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            identities
+                .save_identity(&task_device, &IdentityKey::new(old.public_key))
+                .await
+                .unwrap();
+        });
+        running.await.unwrap();
+        worker.abort();
+        drop(adapter);
+        assert!(
+            lock.try_lock().is_none(),
+            "aborting a chunk must not release its caller's account fence early"
+        );
+        let recovery = {
+            let lock = lock.clone();
+            let cache = cache.clone();
+            let primary = primary.clone();
+            let device = device.clone();
+            tokio::spawn(async move {
+                let _guard = lock.lock_arc().await;
+                cache.delete_identity(&device).await;
+                cache.put_identity(&primary, &replacement_identity).await;
+            })
+        };
+        release.send(()).unwrap();
+        let _ = worker.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), recovery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            cache
+                .get_identity(&device, backend.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .get_identity(&primary, backend.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            replacement_identity.as_slice()
+        );
+    }
 
     async fn test_persistence_manager(
         backend: Arc<dyn crate::store::Backend>,
@@ -948,26 +1128,21 @@ mod tests {
     }
 
     fn outbound_session() -> (SessionRecord, IdentityKeyPair) {
-        use wacore::libsignal::protocol::{
-            AliceSignalProtocolParameters, KeyPair, UsePQRatchet, initialize_alice_session_record,
-        };
+        use wacore::libsignal::protocol::{ChainKey, KeyPair, RootKey, SessionState};
 
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         let local_identity = IdentityKeyPair::generate(&mut rng);
         let remote_identity = IdentityKeyPair::generate(&mut rng);
         let remote_signed_prekey = KeyPair::generate(&mut rng);
-        let parameters = AliceSignalProtocolParameters::new(
-            local_identity.clone(),
-            KeyPair::generate(&mut rng),
-            *remote_identity.identity_key(),
-            remote_signed_prekey.public_key,
-            remote_signed_prekey.public_key,
-            UsePQRatchet::No,
+        let mut state = SessionState::new(
+            3,
+            local_identity.identity_key(),
+            remote_identity.identity_key(),
+            &RootKey::new([0x41; 32]),
+            &remote_signed_prekey.public_key,
         );
-        (
-            initialize_alice_session_record(&parameters, &mut rng).expect("valid session"),
-            local_identity,
-        )
+        state.set_sender_chain(&KeyPair::generate(&mut rng), &ChainKey::new([0x42; 32], 0));
+        (SessionRecord::new(state), local_identity)
     }
 
     async fn cancel_encrypt_after_checkout(seed_durable: bool) {

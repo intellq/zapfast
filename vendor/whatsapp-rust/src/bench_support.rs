@@ -1,7 +1,7 @@
 //! Offline fixture for the client-level group-send benchmarks.
 //!
 //! `wacore` can be benchmarked directly because it is pure; the client crate
-//! cannot - a send touches the transport, the store, the device registry and
+//! cannot — a send touches the transport, the store, the device registry and
 //! the async runtime. This module builds the smallest thing that still runs
 //! the *real* [`Client::send_message`] group path end to end with no server:
 //!
@@ -15,8 +15,8 @@
 //!   client that has already resolved the group holds them. No usync or
 //!   group-info IQ is issued, which is also why no IQ response has to be faked.
 //!
-//! Everything a real client resolves once and holds across sends - the
-//! `Arc<GroupRoutingInfo>`, the resolved device set, the sender key, the warm marks -
+//! Everything a real client resolves once and holds across sends — the
+//! `Arc<GroupRoutingInfo>`, the resolved device set, the sender key, the warm marks —
 //! is established in [`GroupSendHarness::new`](crate::bench_support::GroupSendHarness::new),
 //! outside anything a benchmark measures. That is deliberate: PR #1279 found that building an N-participant
 //! `GroupRoutingInfo` *inside* the measured body was the entirety of the apparent
@@ -97,7 +97,7 @@ impl HttpClient for NoopHttpClient {
 /// this repository's fixtures use.
 ///
 /// One NPA only yields 100 such numbers, so the block is spread over several
-/// NPAs - enough for the 512-member sweep with room left. Deterministic in the
+/// NPAs — enough for the 512-member sweep with room left. Deterministic in the
 /// index, so the fixture at 512 is a superset of the same fixture at 8.
 fn member_user(index: usize) -> String {
     /// Real area codes, used only to shape the number; the `555` exchange plus
@@ -136,7 +136,7 @@ impl GroupSendHarness {
     ///
     /// The companion is not incidental. WA Web guards every `markHasSenderKey`
     /// with `!isMeDevice`, so our own companions are never memoized warm and
-    /// re-receive an SKDM on every send - the warm steady state is "needs SKDM
+    /// re-receive an SKDM on every send — the warm steady state is "needs SKDM
     /// for own devices only", not "needs nothing". A harness with no companion
     /// would measure a state production rarely sits in.
     pub fn new(group_size: usize) -> Self {
@@ -196,7 +196,7 @@ impl GroupSendHarness {
     /// Per-term outcomes of the two device memos so far.
     ///
     /// The benchmarks below force their memo outcome, which is what makes them
-    /// measurable - and what makes them unable to say which outcome a client
+    /// measurable — and what makes them unable to say which outcome a client
     /// takes once the group is in its steady state. Reading the counters after
     /// a run of [`Self::warm_send`] is how the sweep answers that at group
     /// sizes the unit tests do not reach.
@@ -277,8 +277,8 @@ async fn build_fixture(group_size: usize) -> Fixture {
     seed_registry(&client, OWN_USER, &[0, 1]).await;
 
     // Signal sessions for every device the cold send distributes to. Members
-    // are only encrypted to by that one cold send - afterwards they are marked
-    // warm and never re-targeted - so a one-way X3DH is enough for them.
+    // are only encrypted to by that one cold send — afterwards they are marked
+    // warm and never re-targeted — so a one-way X3DH is enough for them.
     for participant in &participants {
         seed_peer_session(&client, participant).await;
     }
@@ -286,8 +286,8 @@ async fn build_fixture(group_size: usize) -> Fixture {
     // (WA Web `!isMeDevice`), so it is the one session whose state every
     // measured iteration depends on. A one-way `process_prekey_bundle` leaves
     // the initiator holding an unacknowledged pre-key, and `message_encrypt`
-    // then emits a `pkmsg` - wrapping the identity key, base key and
-    // registration id - forever, because the sink transport can never deliver
+    // then emits a `pkmsg` — wrapping the identity key, base key and
+    // registration id — forever, because the sink transport can never deliver
     // the reply that clears it. That would measure first contact on every
     // iteration instead of the warm pairwise send. Established both ways, and
     // asserted below, for the same reason `wacore`'s DM fan-out benchmark
@@ -296,13 +296,13 @@ async fn build_fixture(group_size: usize) -> Fixture {
     establish_acknowledged_session(&client, &companion).await;
 
     let group: Jid = GROUP_JID.parse().expect("group jid");
-    // Self is in the participant list, as the server's group metadata has it -
+    // Self is in the participant list, as the server's group metadata has it —
     // you are a member of the group you send to. Leaving it out is not a
     // harmless simplification: `ensure_self_in_group` runs per send and CLONES
     // the whole `GroupRoutingInfo` when self is absent, so a self-less fixture charges
     // every send an N-participant copy no real send performs. Measured both
     // ways at 512 members, that artifact alone is 22,836 instructions per send
-    // (525,989 self-absent vs 503,153 self-present) - 45 instructions per
+    // (525,989 self-absent vs 503,153 self-present) — 45 instructions per
     // member, which would have roughly doubled the per-member slope this sweep
     // reports. Same class of error as the one PR #1279 removed from the
     // `wacore` sweep.
@@ -361,7 +361,7 @@ async fn seed_registry(client: &Arc<Client>, user: &str, devices: &[u16]) {
 /// `confirm_signal_state_pre_wire` arms a 25 ms worker on a lease-covered send
 /// instead of writing through. This fixture drives everything from `block_on`
 /// on a single-threaded runtime, so that worker can only ever run *inside* a
-/// later `block_on` - which, once sampling starts, means inside a measured
+/// later `block_on` — which, once sampling starts, means inside a measured
 /// closure. Left armed it would fold an unrelated ~1.9K-instruction cache flush
 /// into whichever sample happened to cross the deadline, which on the ~3.9K
 /// resolver benchmark is a 50% perturbation and makes results depend on the
@@ -390,7 +390,7 @@ async fn settle_signal_flush_worker(client: &Arc<Client>) {
 /// One-way: the initiator's session keeps its unacknowledged pre-key, so the
 /// first message to `peer` is a `pkmsg`. That is correct for a device this
 /// fixture only ever encrypts to once, during the cold warm-up send. For the
-/// own companion - encrypted to on every measured send - use
+/// own companion — encrypted to on every measured send — use
 /// [`establish_acknowledged_session`] instead.
 async fn seed_peer_session(client: &Arc<Client>, peer: &Jid) {
     use wacore::libsignal::protocol::{
@@ -436,7 +436,7 @@ async fn seed_peer_session(client: &Arc<Client>, peer: &Jid) {
 /// Backed by a real second client rather than a throwaway key set, because the
 /// acknowledgement only comes from the peer actually decrypting our first
 /// message and replying: the reply's ratchet step is what clears the initiator's
-/// pending pre-key. The send fixture drops the returned peer - it exists to
+/// pending pre-key. The send fixture drops the returned peer — it exists to
 /// produce that one reply, not to be measured; the receive fixture keeps it as
 /// the party that encrypts every measured stanza.
 async fn establish_acknowledged_session(client: &Arc<Client>, peer: &Jid) -> Arc<Client> {
@@ -474,8 +474,8 @@ async fn establish_acknowledged_session(client: &Arc<Client>, peer: &Jid) -> Arc
         .to_protocol_address();
     let peer_address = peer.to_protocol_address();
 
-    // The bundle is the companion device's real published material - identity
-    // key and signed pre-key from its own store - so its side can decrypt what
+    // The bundle is the companion device's real published material — identity
+    // key and signed pre-key from its own store — so its side can decrypt what
     // we encrypt to it. No one-time pre-key: `PreKeyBundle` allows `None`, and
     // omitting it keeps this fixture from depending on pre-key generation.
     let peer_snapshot = peer_client.persistence_manager.get_device_snapshot();
@@ -567,7 +567,7 @@ async fn establish_acknowledged_session(client: &Arc<Client>, peer: &Jid) -> Arc
 /// Put the client in the state a connected, post-offline-sync client is in: a
 /// noise socket over the sink transport, connected flag set, live mode. Without
 /// live mode every send would run through the drain batcher, which is a
-/// different - and not steady-state - code path.
+/// different — and not steady-state — code path.
 async fn install_offline_socket(client: &Arc<Client>) {
     use wacore::handshake::NoiseCipher;
 
@@ -1046,7 +1046,7 @@ impl ReceiveHarness {
     /// subscriber is what decides how much of the pipeline runs at all:
     /// `has_handler_for` gates the receipt parse and steers `processes_inline`,
     /// and without one an event is never materialised. Neither shape is the
-    /// "real" one - a bot that only consumes `Messages` runs the first, a
+    /// "real" one — a bot that only consumes `Messages` runs the first, a
     /// client that mirrors presence and receipts runs the second.
     pub fn subscribe_stanza_events(&self) -> wacore::types::events::Subscription {
         self.client.subscribe_handler(
@@ -1101,7 +1101,7 @@ impl ReceiveHarness {
         decoded(&node)
     }
 
-    /// A server `<ack>` for an outgoing stanza no waiter is parked on - the
+    /// A server `<ack>` for an outgoing stanza no waiter is parked on — the
     /// shape every fire-and-forget send (receipts, acks, presence) draws back.
     pub fn ack_stanza(&self) -> Arc<wacore_binary::OwnedNodeRef> {
         let node = wacore_binary::builder::NodeBuilder::new("ack")
@@ -1113,8 +1113,8 @@ impl ReceiveHarness {
         decoded(&node)
     }
 
-    /// Run one stanza through the real `Client::process_node` - classification,
-    /// the handler, the event - and stop there.
+    /// Run one stanza through the real `Client::process_node` — classification,
+    /// the handler, the event — and stop there.
     ///
     /// Unlike [`Self::receive`] this does *not* flush the outbound scope. The
     /// transport `<ack>` a `<receipt>` or `<notification>` owes is handed to a
@@ -1627,9 +1627,9 @@ pub const SCALE_GROUP_MEMBERS: usize = 64;
 /// the registry, the LID↔PN mappings, the group metadata and the device memos
 /// a client that has sent to all of them holds.
 ///
-/// No Signal sessions and no sends: the questions this fixture answers - is a
+/// No Signal sessions and no sends: the questions this fixture answers — is a
 /// warm group's device list served from the memo, and what does one group's
-/// device-list refresh cost every other group - are settled before any crypto
+/// device-list refresh cost every other group — are settled before any crypto
 /// runs, and a send fixture at this scale would spend all of its time
 /// establishing sessions that never get used.
 pub struct GroupScaleHarness {

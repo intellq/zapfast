@@ -1,7 +1,7 @@
 # fastframe-update (cópia do fork intellq)
 
 Cópia de `crates/fastframe-update` de
-[crmne/fastframe](https://github.com/crmne/fastframe) na tag `v0.16.1`
+[crmne/fastframe](https://github.com/crmne/fastframe) na tag `v0.17.1`
 (commit `ebc7cec`), usada pelo ZapFast do fork no lugar da dependência git.
 
 Mudanças de comportamento:
@@ -17,12 +17,12 @@ sistema, atualiza-se sozinho sem o arquivo `zapfast-portable.txt`. É onde o
   a pasta se a atualização deu certo; `stage::sweep_beside` (`src/stage.rs`; a `stage::sweep` de outra assinatura é do upstream), chamado
   pelo `intercept` a cada abertura, apaga ao lado do executável as pastas de
   atualizações bem-sucedidas e, uma semana depois da última alteração, as
-  demais (falhas, downloads não instalados). A limpeza própria da v0.16.1
+  demais (falhas, downloads não instalados). A limpeza própria da v0.17.1
   continua disponível nas operações de preparo; os hooks locais acima são
   preservados. `stage::UPDATED` passou a ser o
   começo do `result.txt` de sucesso escrito em `src/helper.rs`.
 
-O manifesto troca os campos herdados do workspace pelos valores da v0.16.1. A dependência
+O manifesto troca os campos herdados do workspace pelos valores da v0.17.1. A dependência
 `fastframe-dirs` (caminho relativo no workspace original) aponta para o git do
 fastframe na mesma revisão do `Cargo.toml` do app.
 

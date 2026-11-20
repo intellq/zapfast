@@ -185,6 +185,10 @@ pub(crate) struct SessionBatchOutcome {
     skdm_only: bool,
     plaintext_failed: bool,
     had_failure: bool,
+    /// Suspension invalidated the connection or account; abandon the whole stanza.
+    interrupted: bool,
+    /// Finish projecting earlier plaintexts, then abandon the remaining stanza.
+    recovery_deferred: bool,
 }
 
 /// Outcome of a PN→LID migration retry decrypt. On `Decrypted` the plaintext
@@ -201,11 +205,13 @@ enum MigrationDecryptResult {
     ///
     /// `Some` carries the terminal cause when a migration actually ran and its
     /// retry decrypt failed. Without it the caller would report the error that
-    /// sent it here - typically `NoSession` - for a message whose session was
+    /// sent it here — typically `NoSession` — for a message whose session was
     /// in fact found and whose retry then failed a MAC or a store read.
     /// `None` means nothing was migrated, so the caller's own error still is
     /// the terminal one.
-    NotDecrypted(Option<EncDecryptFailureReason>),
+    /// The optional retry reason overrides the opening error only when the
+    /// migrated decrypt failed locally; other failures retain the caller's mapping.
+    NotDecrypted(Option<EncDecryptFailureReason>, Option<RetryReason>),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -229,14 +235,14 @@ pub(crate) enum MessageDispatch {
     RecoveredCommitted,
 }
 
-/// A message identity - chat, id, author and direction - reduced to a keyed
+/// A message identity — chat, id, author and direction — reduced to a keyed
 /// 64-bit digest.
 ///
 /// The gate keys one claim per identity for a whole TTL, so what the identity
 /// costs is paid by every dispatched message twice over: once in the table
 /// slot it is stored in, once in the growth allocation that doubles that
 /// table. Spelled out it was a `Jid`, a `MessageId` and an optional second
-/// `Jid` - 96 bytes of the 208-byte slot, and a pair of `CompactString` copies
+/// `Jid` — 96 bytes of the 208-byte slot, and a pair of `CompactString` copies
 /// on every lookup.
 ///
 /// Hashing it is sound because a collision cannot suppress anything on its
@@ -276,7 +282,7 @@ const PUBLICATION_INTERRUPTED: u8 = 2;
 /// A digest is only ever compared against the at most
 /// [`MAX_DISPATCH_PAYLOADS`] digests recorded under one message identity, so
 /// what it has to rule out is a second payload for *that* id colliding on 128
-/// bits - a second preimage, not a birthday collision, and unreachable for a
+/// bits — a second preimage, not a birthday collision, and unreachable for a
 /// peer that would have to find it. Keeping 32 bytes instead doubled what the
 /// dispatch gate retains per claim, and the gate's table is the largest thing
 /// this feature adds to a client's resident memory.
@@ -631,7 +637,7 @@ struct DeferredPlaintext {
     enc_type: &'static str,
     plaintext: bytes::Bytes,
     padding_version: u8,
-    /// Which `<enc>` in the stanza produced this - [`EncPayload::enc_index`],
+    /// Which `<enc>` in the stanza produced this — [`EncPayload::enc_index`],
     /// carried through because the buffer drains after the decrypt loop.
     enc_index: usize,
     state: Option<String>,
@@ -682,7 +688,7 @@ fn decrypt_fail_log_level(mode: crate::types::events::DecryptFailMode) -> log::L
 /// Shared by the session and group arms so one libsignal error cannot be
 /// reported as a malformed envelope on one path and an unclassified failure on
 /// the other. `UnrecognizedMessageVersion` is deliberately absent: it is the
-/// *state* mismatch `group_decrypt` raises after parsing, not a parse failure -
+/// *state* mismatch `group_decrypt` raises after parsing, not a parse failure —
 /// `UnrecognizedCiphertextVersion` is that one.
 fn is_malformed_envelope_error(e: &SignalProtocolError) -> bool {
     matches!(
@@ -697,8 +703,8 @@ fn is_malformed_envelope_error(e: &SignalProtocolError) -> bool {
 /// Cause reported for a libsignal error the decrypt arms do not name themselves.
 ///
 /// Shared by the session catch-all and the group arm so the same error cannot be
-/// classified two ways. `BackendError` is local storage failing to answer - the
-/// store adapter wraps every backend error in it - and not the ciphertext
+/// classified two ways. `BackendError` is local storage failing to answer — the
+/// store adapter wraps every backend error in it — and not the ciphertext
 /// failing: reporting it as a cryptographic error would blame the peer for our
 /// own disk, and corrupt any per-peer health signal built on this event.
 fn signal_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
@@ -706,8 +712,14 @@ fn signal_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
         EncDecryptFailureReason::MalformedCiphertext
     } else if matches!(e, SignalProtocolError::BackendError(_, _)) {
         EncDecryptFailureReason::StorageFailure
-    } else if matches!(e, SignalProtocolError::KeyAgreementFailed(_)) {
-        // "the active crypto provider failed the key agreement" - our provider,
+    } else if matches!(
+        e,
+        SignalProtocolError::KeyAgreementFailed(_)
+            | SignalProtocolError::Crypto(
+                wacore::libsignal::crypto::CryptoProviderError::BackendFailed
+            )
+    ) {
+        // "the active crypto provider failed the key agreement" — our provider,
         // not the sender's bytes, which were never judged.
         EncDecryptFailureReason::LocalCryptoFailure
     } else if e.is_stored_session_corruption() {
@@ -737,8 +749,8 @@ fn signal_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
 /// Cause for a terminal error on the 1:1 session path, matching what the arms
 /// of `process_session_enc_batch` report for the same libsignal errors.
 ///
-/// Used where an error reaches a reporting site that has no arm of its own -
-/// the PN→LID migration's retry decrypt - so a migrated session that then fails
+/// Used where an error reaches a reporting site that has no arm of its own —
+/// the PN→LID migration's retry decrypt — so a migrated session that then fails
 /// a MAC is not reported under the error that opened the migration.
 fn session_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
     match e {
@@ -753,16 +765,26 @@ fn session_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
     }
 }
 
-/// WA Web treats every `SignalDecryptionError` as `SignalRetryable`, so a
-/// sender-key desync must request a resend rather than NACK (which stops the
-/// server retransmitting). `None` = keep the NACK (genuinely non-Signal error).
+/// Local backend failures leave the ciphertext unjudged and safe to retry.
+fn local_crypto_retry_reason(e: &SignalProtocolError) -> Option<RetryReason> {
+    use wacore::libsignal::crypto::CryptoProviderError;
+    matches!(
+        e,
+        SignalProtocolError::Crypto(CryptoProviderError::BackendFailed)
+            | SignalProtocolError::KeyAgreementFailed(CryptoProviderError::BackendFailed)
+    )
+    .then_some(RetryReason::UnknownError)
+}
+
+/// WA Web classifies non-duplicate Signal decryption failures as retryable.
+/// Keep local provider outages out of the terminal NACK branch as well.
 fn group_decrypt_retry_reason(e: &SignalProtocolError) -> Option<RetryReason> {
     match e {
         SignalProtocolError::SignatureValidationFailed => Some(RetryReason::InvalidSignature),
         SignalProtocolError::InvalidSenderKeySession => Some(RetryReason::InvalidSession),
         SignalProtocolError::UnrecognizedMessageVersion(_) => Some(RetryReason::InvalidMessage),
         SignalProtocolError::InvalidMessage(_, _) => Some(RetryReason::InvalidMessage),
-        _ => None,
+        _ => local_crypto_retry_reason(e),
     }
 }
 

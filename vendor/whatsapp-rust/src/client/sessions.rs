@@ -29,7 +29,7 @@ type EnsureWaiter = async_channel::Receiver<std::convert::Infallible>;
 struct EnsureSlot {
     /// Published by the leader, under the same lock that unregisters the slot.
     /// Distinguishes "the leader ran and the server had nothing for this
-    /// device" - where retrying only repeats an answered question - from "the
+    /// device" — where retrying only repeats an answered question — from "the
     /// leader died", where nobody has asked yet.
     completed: Arc<std::sync::atomic::AtomicBool>,
     released: EnsureWaiter,
@@ -61,7 +61,7 @@ struct EnsureReservation {
 struct EnsureClaim {
     address: Box<str>,
     completed: Arc<std::sync::atomic::AtomicBool>,
-    /// Dropped to wake this address's waiters - on completion, or with the
+    /// Dropped to wake this address's waiters — on completion, or with the
     /// lease if this caller never got that far.
     release: Option<async_channel::Sender<std::convert::Infallible>>,
 }
@@ -176,8 +176,8 @@ impl EnsureRegistry {
 
     /// The registry map, ignoring poisoning.
     ///
-    /// Nothing inside a critical section here can unwind - the sections do map
-    /// lookups and removals on already-owned values - so a poisoned lock would
+    /// Nothing inside a critical section here can unwind — the sections do map
+    /// lookups and removals on already-owned values — so a poisoned lock would
     /// mean a panic from elsewhere, and honouring it would strand every address
     /// registered at that moment with no way to ever re-claim them.
     fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Box<str>, EnsureSlot>> {
@@ -257,6 +257,42 @@ async fn await_leaders(deferred: Vec<(Jid, EnsureSlot)>) -> Vec<Jid> {
 }
 
 impl Client {
+    /// Reject retained companion bundles authenticated by a retired primary.
+    /// The caller holds the primary session lock through the installation.
+    pub(crate) async fn check_prekey_account_identity(
+        &self,
+        jid: &Jid,
+        bundle: &PreKeyBundle,
+    ) -> Result<(), SignalProtocolError> {
+        if jid.device == 0
+            && let Some(previous) = bundle.identity_snapshot()
+        {
+            let current = self
+                .cached_adv_account_identity(jid)
+                .await
+                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?;
+            let incoming = Some(*bundle.identity_key()?.public_key().public_key_bytes());
+            if current != previous && current != incoming {
+                return Err(SignalProtocolError::InvalidArgument(
+                    "primary prekey bundle fetched before a newer identity was published".into(),
+                ));
+            }
+        }
+        if jid.device != 0
+            && let Some(expected) = bundle.account_identity()
+            && self
+                .cached_adv_account_identity(jid)
+                .await
+                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+                != Some(*expected.public_key().public_key_bytes())
+        {
+            return Err(SignalProtocolError::InvalidArgument(
+                "companion prekey bundle authenticated by a retired primary".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Install a supplied pre-key bundle into the shared Signal cache.
     ///
     /// The caller owns batching and the final durability flush. Keeping those
@@ -269,8 +305,11 @@ impl Client {
         rng: &mut StdRng,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let signal_address = jid.to_protocol_address();
+        let _account_guard = self.lock_companion_account(jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
+
+        self.check_prekey_account_identity(jid, bundle).await?;
 
         let identity_change = process_prekey_bundle(
             &signal_address,
@@ -335,7 +374,7 @@ impl Client {
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             // Practically unreachable (the run loop owns a strong Arc), but a
             // silent skip would leave the client batching forever with a
-            // widened semaphore - leave consistent live state behind instead.
+            // widened semaphore — leave consistent live state behind instead.
             log::error!(
                 "complete_offline_sync: self_weak upgrade failed; dropping the drain tail and switching to live mode"
             );
@@ -348,11 +387,11 @@ impl Client {
         // The `ib` offline end marker is processed INLINE on the read loop, and
         // the tail commit awaits the processing permit plus the durable write,
         // Signal flush and the consumer's durability hook. Parking the read
-        // loop on that would starve IQ responses and pongs - a hook awaiting
+        // loop on that would starve IQ responses and pongs — a hook awaiting
         // any server round-trip would deadlock, and a merely slow hook would
         // trip the keepalive at the end of every drain. Ordering does not need
-        // the inline await: the single permit already serializes the finisher
-        // against stanza processing, so run it off-loop.
+        // the inline await: the finisher's full-quiescence acquire already
+        // serializes it against stanza processing, so run it off-loop.
         self.runtime
             .spawn(Box::pin(async move {
                 client.finish_offline_sync(count, generation).await;
@@ -363,11 +402,11 @@ impl Client {
     /// Off-read-loop tail of [`complete_offline_sync`]: commit the drain tail,
     /// then flip the completed flag, widen the semaphore and flush the
     /// aggregate receipts. `generation` guards against a reconnect racing this
-    /// task - the new connection resets the drain state and must not have its
+    /// task — the new connection resets the drain state and must not have its
     /// flag/semaphore/batcher touched by the old connection's finisher.
     async fn finish_offline_sync(self: &Arc<Self>, count: i32, generation: u64) {
         // Commit the drain tail and flip the batcher to live mode under the
-        // still-single processing permit (see flush_inbound_commits_under_permit
+        // full drain quiescence (see flush_inbound_commits_under_permit
         // for the raceless-transition argument), BEFORE widening the semaphore.
         // Receipts flush after, so every receipt's message is durably committed
         // first (WA Web's createSnapshot ordering).
@@ -405,13 +444,14 @@ impl Client {
     /// mode, changed under the processing permit, not this later completion flag.
     ///
     /// `durable`: `Some(true)` already flushed receipts under the drain permit;
-    /// `Some(false)` drops them - the tail's durable write failed, its entries
+    /// `Some(false)` drops them — the tail's durable write failed, its entries
     /// are back in the batcher unacked, and receipting SKDM/session state that
     /// never became durable would trade a redeliverable failure for a
     /// crash-permanent one. In that case the batcher stays in drain mode AND
-    /// the semaphore stays at one permit: the whole-cache flush inside a
+    /// the semaphore stays on the drain pool: the whole-cache flush inside a
     /// retry commit is only safe while no other stanza can be mid-decrypt
-    /// with unenqueued ratchet advances. The first durable flush completes
+    /// with unenqueued ratchet advances, which the full-quiescence acquire
+    /// still guarantees. The first durable flush completes
     /// the deferred transition (see `complete_deferred_live_transition`) and
     /// widens the semaphore then. `None` (upgrade-failure fallback) leaves
     /// the buffer alone for the connection-state reset to clear.
@@ -443,7 +483,7 @@ impl Client {
         }
         self.offline_sync_completed.store(true, Ordering::Release);
         if durable != Some(false) {
-            self.swap_message_semaphore(64);
+            self.swap_to_live_semaphore();
         }
         if let Some(false) = durable {
             log::warn!(
@@ -569,9 +609,9 @@ impl Client {
         }
 
         // Raced against the per-connection shutdown, because every caller of
-        // this helper is doing something for *this* connection - the post-login
+        // this helper is doing something for *this* connection — the post-login
         // task, the prekey-low top-up, the dirty-bits handler, the send path's
-        // session pre-flight - and a teardown makes all of it moot. Without the
+        // session pre-flight — and a teardown makes all of it moot. Without the
         // arm they parked here for the whole timeout after the socket was gone,
         // which on a reconnect-heavy month is a task per reconnect sitting on a
         // connection that no longer exists.
@@ -642,7 +682,7 @@ impl Client {
         // second `timeout` window: when the marker-triggered finisher was
         // ALREADY running and its tail commit/hook is stuck, the
         // complete_offline_sync above started nothing, and an unbounded
-        // wait here would defeat this helper's whole point - callers
+        // wait here would defeat this helper's whole point — callers
         // proceed and the finisher keeps running in the background.
         let deadline = self.runtime.monotonic_time() + timeout;
         loop {
@@ -819,7 +859,7 @@ impl Client {
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.ensure_inner", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
     async fn ensure_sessions_inner(&self, mut jids: Vec<Jid>) -> Result<()> {
         // A pass returns only the addresses whose leader died without doing the
-        // work - not everything it deferred. A leader that ran and found no
+        // work — not everything it deferred. A leader that ran and found no
         // bundle has already asked the question, so repeating its fetch would
         // only ask again; a leader that was cancelled asked nothing.
         //
@@ -896,7 +936,7 @@ impl Client {
 
         // Probe sessions concurrently: a cold-cache multi-recipient ensure would
         // otherwise serialize the per-device DB reads (warm hits serialize on the
-        // cache mutex anyway). Order is irrelevant - misses are chunked for the fetch.
+        // cache mutex anyway). Order is irrelevant — misses are chunked for the fetch.
         use futures::StreamExt;
         const SESSION_PROBE_CONCURRENCY: usize = 16;
         let backend = device_snapshot.backend.clone();
@@ -1134,7 +1174,7 @@ impl Client {
 
         // Flush after all sessions established. Batch-safe: retry receipts
         // reach here mid-drain, and post-timeout senders reach here during a
-        // deferred live transition - in both windows a raw whole-cache flush
+        // deferred live transition — in both windows a raw whole-cache flush
         // would persist rowless drain entries' ratchet advances.
         if success_count > 0 {
             self.flush_signal_cache_batch_safe().await?;
@@ -1149,7 +1189,7 @@ impl Client {
     /// primary is created lazily, by `try_pn_to_lid_migration_decrypt` on the
     /// first message, and PDO's own `ensure_e2e_sessions` fallback covers the
     /// case where none exists yet. Two DB reads for a `debug!`, so it belongs
-    /// off the login critical path - see the call site in `handle_success`.
+    /// off the login critical path — see the call site in `handle_success`.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -1187,10 +1227,10 @@ impl Client {
         match (lid_exists, pn_exists) {
             (true, _) => log::debug!("LID session with {} exists", primary_phone_lid.observe()),
             (false, true) => {
-                log::debug!("PN-only session for own device 0 - will migrate on first message")
+                log::debug!("PN-only session for own device 0 — will migrate on first message")
             }
             (false, false) => {
-                log::debug!("No session with own device 0 - will establish on first message")
+                log::debug!("No session with own device 0 — will establish on first message")
             }
         }
 

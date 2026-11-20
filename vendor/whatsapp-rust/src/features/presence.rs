@@ -146,16 +146,31 @@ impl<'a> Presence<'a> {
     ///
     /// The check is re-read per JID rather than taken from the resubscribe
     /// snapshot: an `unsubscribe` landing mid-resubscribe must not be undone.
-    pub(crate) async fn re_subscribe_when_active(&self, jid: &Jid) -> Result<(), PresenceError> {
+    pub(crate) async fn re_subscribe_when_active(
+        &self,
+        jid: &Jid,
+        token_key: &str,
+        stored_under_pn: bool,
+    ) -> Result<(), PresenceError> {
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
         }
 
-        let node = self.build_subscription_node(jid).await;
+        let mut token = self.client.lookup_tc_token_for_key(jid, token_key).await;
+        if token.is_none() && stored_under_pn {
+            // A legacy PN row can be moved after the notification's write ACK.
+            // Only that storage namespace may follow a newly learned mapping;
+            // an expired LID token must not fall back to an unrelated PN row.
+            let current_key = self.client.resolve_tc_token_key(jid).await;
+            if current_key != token_key {
+                token = self.client.lookup_tc_token_for_key(jid, &current_key).await;
+            }
+        }
+        let node = Self::subscription_node_with_token(jid, token);
         // Re-read after the token lookup, which awaits. An `unsubscribe` landing
         // in that window has already sent its own stanza, so subscribing now
         // would leave the peer subscribed while we no longer track it. This
-        // narrows the window rather than closing it - `send_node` awaits too -
+        // narrows the window rather than closing it — `send_node` awaits too —
         // but the lookup is the wide half and the re-read costs an uncontended
         // lock.
         if !self.client.is_presence_subscription_tracked(jid) {
@@ -220,7 +235,7 @@ impl Client {
     /// tcToken lookup is one store read per contact, and the whole window's
     /// worth collapses into a single backend call. And awaiting each
     /// `send_node` in turn guarantees the noise sender never has more than one
-    /// job queued, so every stanza became its own transport write - one TLS
+    /// job queued, so every stanza became its own transport write — one TLS
     /// record, one WebSocket frame and one syscall per contact; issuing a
     /// window at once is what lets the sender coalesce them, exactly as the
     /// transport-ack worker does.
@@ -256,7 +271,7 @@ impl Client {
             }
 
             // An `unsubscribe` may land at any point in the walk, so the
-            // tracking set is re-read here and again after the lookup - never
+            // tracking set is re-read here and again after the lookup — never
             // taken from the snapshot above, which would let this undo it.
             let pending: Vec<Jid> = window
                 .iter()
@@ -699,7 +714,7 @@ mod tests {
         }
         // The set is not modified between this read and the walk's own, and a
         // `HashSet` iterates one state in one order, so this is the order the
-        // walk will use - which is what makes "in the second window" true.
+        // walk will use — which is what makes "in the second window" true.
         let walk_order = client.tracked_presence_subscriptions();
         let unsubscribed = walk_order[RESUBSCRIBE_WINDOW].clone();
 

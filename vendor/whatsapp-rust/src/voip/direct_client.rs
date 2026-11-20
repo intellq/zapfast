@@ -115,6 +115,10 @@ impl DirectCallHost for Client {
         peer: &Jid,
         plaintext: &[u8],
     ) -> Result<DirectCallKeys, CallError> {
+        let sender_role = self.sending_identity_role();
+        sender_role
+            .validate()
+            .map_err(|_| CallError::MissingDeviceIdentity)?;
         let epoch = self.call_state().epoch();
         let mut devices = drop_hosted_devices(
             self.signal()
@@ -132,6 +136,7 @@ impl DirectCallHost for Client {
             .get_device_snapshot()
             .account
             .is_none()
+            && wacore::send::needs_device_identity_for_role(true, None, sender_role).is_err()
         {
             let lock_jids = self.build_session_lock_keys(&devices).await;
             let guards = self.session_guards_for(&lock_jids).await;
@@ -208,13 +213,17 @@ pub(crate) async fn encrypt_known_call_keys(
     ring_devices: &[Jid],
     plaintext: &[u8],
 ) -> Result<DirectCallKeys, CallError> {
+    let sender_role = client.sending_identity_role();
+    sender_role
+        .validate()
+        .map_err(|_| CallError::MissingDeviceIdentity)?;
     let epoch = client.voip_state().direct.epoch();
     let raw = {
         let lock_jids = client.build_session_lock_keys(devices).await;
         let guards = client.session_guards_for(&lock_jids).await;
         client.voip_state().direct.ensure_epoch(epoch)?;
         let plan = wacore::send::SessionPlan::assume_ready(devices.len());
-        let mut adapter = client.signal_adapter();
+        let mut adapter = client.signal_adapter().with_session_fence(guards);
         let mut stores = adapter.as_signal_stores();
         let raw = wacore::send::encrypt_for_devices_with_sessions_raw(
             &*client.runtime,
@@ -228,14 +237,14 @@ pub(crate) async fn encrypt_known_call_keys(
         client
             .stats
             .record_unkeyable_devices(UnkeyableDevice::Encrypt, raw.unkeyed_at_encrypt);
-        drop(guards);
-        let raw = wacore::session_engine::publication::PreparedSignal::new(raw).begin_commit();
-        let confirmation = client
-            .confirm_signal_state_pre_wire()
-            .await
-            .map_err(|error| CallError::Setup(error.to_string()))?;
-        raw.confirm(confirmation).into_payload()
+        raw
     };
+    let raw = wacore::session_engine::publication::PreparedSignal::new(raw).begin_commit();
+    let confirmation = client
+        .confirm_signal_state_pre_wire()
+        .await
+        .map_err(|error| CallError::Setup(error.to_string()))?;
+    let raw = raw.confirm(confirmation).into_payload();
     let device_keys: Vec<OfferDeviceKey> = devices
         .iter()
         .filter_map(|device| raw.devices.iter().find(|entry| &entry.device_jid == device))
@@ -253,9 +262,12 @@ pub(crate) async fn encrypt_known_call_keys(
         .get_device_snapshot()
         .account
         .clone();
-    let device_identity =
-        wacore::send::needs_device_identity(raw.includes_prekey_message, account.as_deref())
-            .map_err(|_| CallError::MissingDeviceIdentity)?;
+    let device_identity = wacore::send::needs_device_identity_for_role(
+        raw.includes_prekey_message,
+        account.as_deref(),
+        sender_role,
+    )
+    .map_err(|_| CallError::MissingDeviceIdentity)?;
     Ok(DirectCallKeys {
         device_keys,
         ring_devices: ring_devices.to_vec(),
