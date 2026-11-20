@@ -2964,9 +2964,13 @@ impl Worker {
             }
             // Every address the host resolves to is dialed, not only the first
             // one, so a network whose IPv6 does not answer still links over
-            // IPv4 (#212).
+            // IPv4 (#212). Use the tuned HTTP agent (512 KiB buffers, longer
+            // idle keepalive) so large media uploads do not stall on 16 KiB chunks.
             None => builder
-                .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new()),
+                .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new())
+                .with_http_client(whatsapp_rust::http::UreqHttpClient::with_agent(
+                    crate::proxy::agent(),
+                )),
         };
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
@@ -11928,7 +11932,15 @@ impl Worker {
                     } => (seconds.unwrap_or(1), waveform.clone()),
                     _ => (1, Vec::new()),
                 };
-                let prepared = prepare_voice(&client, bytes, seconds, waveform, context).await?;
+                let progress = Progress {
+                    commands: commands.clone(),
+                    chat: chat.clone(),
+                    id: id.clone(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                };
+                let prepared =
+                    prepare_voice(&client, bytes, seconds, waveform, context, Some(progress))
+                        .await?;
                 let mut row = row;
                 if view_once {
                     let _ = tokio::fs::remove_file(&path).await;
@@ -13643,13 +13655,11 @@ async fn prepare_voice(
     seconds: u32,
     waveform: Vec<u8>,
     context: Option<Box<wa::ContextInfo>>,
+    progress: Option<Progress>,
 ) -> Result<Prepared, String> {
     let mime = VOICE_MIME.to_owned();
     let size = bytes.len() as u64;
-    let upload = client
-        .upload(bytes.clone(), MediaType::Audio, UploadOptions::default())
-        .await
-        .map_err(|error| error.to_string())?;
+    let upload = upload_counted(client, bytes, MediaType::Audio, progress).await?;
     let message = audio_message(upload, {
         let mut proto = AudioOptions::default();
         proto.mimetype = Some(mime.clone());
@@ -13668,7 +13678,7 @@ async fn prepare_voice(
             waveform,
         },
         thumbnail: None,
-        bytes,
+        bytes: Vec::new(),
         mime,
         file_name: None,
     })
@@ -13880,7 +13890,7 @@ async fn upload_media(
     mut staged: Prepared,
     progress: Option<Progress>,
 ) -> Result<Prepared, String> {
-    let bytes = staged.bytes.clone();
+    let bytes = std::mem::take(&mut staged.bytes);
     let mime = Some(staged.mime.clone());
     staged.message = match &staged.content {
         Content::Image { media, .. } => {
@@ -13953,12 +13963,20 @@ async fn upload_counted(
     kind: MediaType,
     progress: Option<Progress>,
 ) -> Result<whatsapp_rust::upload::UploadResponse, String> {
+    let plain_len = bytes.len();
     let Some(progress) = progress else {
-        return client
+        let started = Instant::now();
+        let response = client
             .upload(bytes, kind, UploadOptions::default())
             .await
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        log::info!(
+            "[MEDIA] upload kind={kind:?} bytes={plain_len} total_ms={}",
+            started.elapsed().as_millis()
+        );
+        return Ok(response);
     };
+    let enc_started = Instant::now();
     let (info, encrypted) = tokio::task::spawn_blocking(move || {
         let mut encrypted = Vec::with_capacity(bytes.len() + 64);
         let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(
@@ -13967,18 +13985,26 @@ async fn upload_counted(
             kind,
         )
         .map_err(|error| error.to_string())?;
+        drop(bytes);
         Ok::<_, String>((info, encrypted))
     })
     .await
     .map_err(|error| error.to_string())??;
+    let encrypt_ms = enc_started.elapsed().as_millis();
+    let up_started = Instant::now();
     let source = Counted {
         data: Arc::new(encrypted),
         progress,
     };
-    client
+    let response = client
         .upload_stream(source, info, kind)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    log::info!(
+        "[MEDIA] upload kind={kind:?} bytes={plain_len} encrypt_ms={encrypt_ms} upload_ms={}",
+        up_started.elapsed().as_millis()
+    );
+    Ok(response)
 }
 
 /// Where a staged attachment reports how much of it has been uploaded,

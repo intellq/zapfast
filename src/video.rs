@@ -1206,7 +1206,7 @@ fn spawn_decoder(
 }
 
 /// How long a decoder may take to hand over a poster's first frame.
-const POSTER_WAIT: Duration = Duration::from_secs(15);
+const POSTER_WAIT: Duration = Duration::from_secs(5);
 
 /// The first frame, no larger than `max_side`, and length of a video about
 /// to be sent, from the built-in decoders or else the system's; `None` when

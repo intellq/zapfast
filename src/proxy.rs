@@ -410,6 +410,12 @@ pub fn agent() -> ureq::Agent {
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(ureq_proxy())
+        .input_buffer_size(512 * 1024)
+        .output_buffer_size(512 * 1024)
+        .max_idle_connections(6)
+        .max_idle_connections_per_host(4)
+        .max_idle_age(std::time::Duration::from_secs(90))
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .build()
         .into();
     configured()
