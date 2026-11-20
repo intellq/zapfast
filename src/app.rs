@@ -581,6 +581,8 @@ pub struct App {
     pub emoji_jump: Option<&'static str>,
     /// Attachments pending in the composer.
     pub pending: Vec<Staged>,
+    /// Whether staged pictures and videos will be sent in HD quality.
+    pub pending_hd: bool,
     /// The next identity to give a staged attachment.
     next_pending_id: AttachmentId,
     /// Whether the composer plus menu is open or closing.
@@ -1664,6 +1666,7 @@ impl App {
             open_timer_menu: None,
             emoji_jump: None,
             pending: Vec::new(),
+            pending_hd: false,
             next_pending_id: 0,
             composer_tools_open: false,
             player: Player::new(waker.clone()),
@@ -6671,6 +6674,7 @@ impl App {
                 }),
             }
         }
+        let hd = std::mem::take(&mut self.pending_hd);
         for send in sends {
             let chat = chat.clone();
             let caption = caption.take();
@@ -6686,6 +6690,7 @@ impl App {
                     width,
                     height,
                     rgba,
+                    hd,
                     caption,
                     mentions,
                     quoting,
@@ -6694,6 +6699,7 @@ impl App {
                     chat,
                     paths,
                     documents,
+                    hd,
                     caption,
                     mentions,
                     quoting,
@@ -6727,6 +6733,7 @@ impl App {
             chat,
             paths,
             documents: false,
+            hd: false,
             caption: None,
             mentions: Vec::new(),
             quoting: None,
@@ -8352,6 +8359,9 @@ impl App {
                 if let Err(error) = self.player.seek_current(fraction) {
                     self.toast_error(error);
                 }
+            }
+            Action::TogglePendingHd => {
+                self.pending_hd = !self.pending_hd;
             }
             Action::ToggleVoice => {
                 if let Err(error) = self.player.toggle_current() {
@@ -15865,6 +15875,7 @@ mod tests {
             std::fs::write(path, b"fixture").unwrap();
         }
         let media = |path: Option<PathBuf>| Media {
+            hd: false,
             album: None,
             mime: "image/png".into(),
             size: 7,
@@ -16047,6 +16058,7 @@ mod tests {
                         motion: None,
                         caption: None,
                         media: Media {
+                            hd: false,
                             album: None,
                             mime: "image/png".into(),
                             size: 7,
@@ -16453,6 +16465,7 @@ mod tests {
                 size: 4,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: Some(path.clone()),
                 state: crate::model::MediaState::Idle,
@@ -18400,6 +18413,7 @@ mod tests {
                 size: 1,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: path.map(PathBuf::from),
                 state: MediaState::Idle,
@@ -18753,6 +18767,7 @@ mod tests {
                     size: 100,
                     width: None,
                     height: None,
+                    hd: false,
                     album: None,
                     path,
                     state,
@@ -18810,6 +18825,7 @@ mod tests {
                 size: 100,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: None,
                 state: MediaState::Idle,
@@ -18869,6 +18885,7 @@ mod tests {
                     size: 100,
                     width: None,
                     height: None,
+                    hd: false,
                     path: None,
                     state: MediaState::Idle,
                     album: None,
@@ -18942,6 +18959,7 @@ mod tests {
                     size: 100,
                     width: None,
                     height: None,
+                    hd: false,
                     path: path.map(PathBuf::from),
                     state: MediaState::Idle,
                     album: None,
@@ -19016,6 +19034,7 @@ mod tests {
             "/tests/fixtures/video/sample.mp4"
         ));
         let media = Media {
+            hd: false,
             album: None,
             mime: "video/mp4".into(),
             size: 1,
@@ -19102,6 +19121,7 @@ mod tests {
         ));
         let photo = PathBuf::from("/fixture/photo.jpg");
         let media = Media {
+            hd: false,
             album: None,
             mime: "image/jpeg".into(),
             size: 1,
@@ -19168,6 +19188,7 @@ mod tests {
                 size: 100,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: None,
                 state: MediaState::Idle,
@@ -19256,6 +19277,7 @@ mod tests {
                 size: 100,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: None,
                 state: MediaState::Idle,
@@ -20851,6 +20873,7 @@ mod tests {
                 size: crate::model::ATTACHMENT_DOWNLOAD_LIMIT + 1,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: None,
                 state: MediaState::Idle,
@@ -21862,6 +21885,7 @@ mod tests {
                     size: 1,
                     width: None,
                     height: None,
+                    hd: false,
                     path: None,
                     state: MediaState::Idle,
                     album: None,
@@ -22196,6 +22220,7 @@ mod tests {
                     size: 1,
                     width: None,
                     height: None,
+                    hd: false,
                     path: None,
                     state: MediaState::Idle,
                     album: None,
@@ -23923,6 +23948,7 @@ mod name_tests {
                     size: 100,
                     width: None,
                     height: None,
+                    hd: false,
                     path: None,
                     state: MediaState::Idle,
                     album: None,

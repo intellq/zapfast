@@ -371,6 +371,7 @@ mod tests {
                 size: 4,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path,
                 state: MediaState::Idle,

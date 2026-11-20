@@ -6406,3 +6406,11 @@ msgstr "{name} reagiu {emoji} a \"{message}\""
 #: src/ui/chats.rs
 msgid "Reacted {emoji} to \"{message}\""
 msgstr "Reagiu {emoji} a \"{message}\""
+
+#: src/ui/conversation.rs
+msgid "HD quality"
+msgstr "Qualidade HD"
+
+#: src/ui/conversation.rs
+msgid "Standard quality"
+msgstr "Qualidade padrão"

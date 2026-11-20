@@ -9096,6 +9096,9 @@ fn picture(
             }
         }
     }
+    if sticker.is_none() && media.hd {
+        paint_hd_badge(ui, pos2(rect.left() + 8.0, rect.bottom() - 8.0));
+    }
     let wants = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -9350,6 +9353,25 @@ fn sending_overlay(
     }
 }
 
+/// Paints an "HD" badge anchored at `bottom_left` and returns its width.
+fn paint_hd_badge(ui: &egui::Ui, bottom_left: egui::Pos2) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap("HD".to_owned(), theme::medium(10.5), Color32::WHITE);
+    let size = galley.size() + vec2(10.0, 5.0);
+    let chip = Rect::from_min_size(pos2(bottom_left.x, bottom_left.y - size.y), size);
+    ui.painter().rect(
+        chip,
+        4.0,
+        Color32::from_black_alpha(170),
+        Stroke::new(1.0, Color32::from_white_alpha(190)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(chip.min + vec2(5.0, 2.5), galley, Color32::WHITE);
+    size.x
+}
+
 /// Media downloads when visible as its kind's setting says, within the
 /// shared size limit.
 fn auto_download_allowed(
@@ -9551,6 +9573,11 @@ fn video(
                     }
                     None => {}
                 }
+                let mut chip_left = rect.left() + 8.0;
+                if !gif && media.hd {
+                    let badge_width = paint_hd_badge(ui, pos2(chip_left, rect.bottom() - 8.0));
+                    chip_left += badge_width + 6.0;
+                }
                 if !label.is_empty() {
                     let galley = ui.painter().layout_no_wrap(
                         label.join(" · "),
@@ -9558,7 +9585,7 @@ fn video(
                         Color32::WHITE,
                     );
                     let chip = Rect::from_min_size(
-                        pos2(rect.left() + 8.0, rect.bottom() - galley.size().y - 14.0),
+                        pos2(chip_left, rect.bottom() - galley.size().y - 14.0),
                         galley.size() + vec2(12.0, 6.0),
                     );
                     ui.painter().rect_filled(
@@ -11797,6 +11824,7 @@ mod tests {
             size: 1,
             width: w,
             height: h,
+            hd: false,
             album: None,
             path: None,
             state: MediaState::Idle,
@@ -12948,24 +12976,68 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
         crate::app::Pending::File(path) => crate::app::Pending::is_picture_file(path),
         crate::app::Pending::Document(_) => false,
     };
-    if editable {
+    let supports_hd = app.pending.iter().any(|staged| match &staged.item {
+        crate::app::Pending::Picture { .. } => true,
+        crate::app::Pending::File(path) => {
+            crate::app::Pending::is_picture_file(path)
+                || mime_guess2::from_path(path).first_or_octet_stream().type_() == "video"
+        }
+        crate::app::Pending::Document(_) => false,
+    });
+    if editable || supports_hd {
         let id = app.pending[selected].id;
+        let hd_on = app.pending_hd;
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(top.shrink2(vec2(12.0, 0.0)))
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
-                if theme::icon_button(
-                    ui,
-                    Icon::Pencil,
-                    20.0,
-                    palette.secondary,
-                    palette.text,
-                    tr("Crop and rotate"),
-                )
-                .clicked()
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if editable
+                    && theme::icon_button(
+                        ui,
+                        Icon::Pencil,
+                        20.0,
+                        palette.secondary,
+                        palette.text,
+                        tr("Crop and rotate"),
+                    )
+                    .clicked()
                 {
                     app.actions.push(Action::EditPicture(id));
+                }
+                if supports_hd {
+                    let tip = if hd_on {
+                        tr("HD quality")
+                    } else {
+                        tr("Standard quality")
+                    };
+                    let (fill, text_color, stroke) = if hd_on {
+                        (palette.accent, palette.on_accent, Stroke::NONE)
+                    } else {
+                        (
+                            Color32::TRANSPARENT,
+                            palette.secondary,
+                            Stroke::new(1.2, palette.secondary),
+                        )
+                    };
+                    let (chip, chip_response) =
+                        ui.allocate_exact_size(vec2(34.0, 24.0), Sense::click());
+                    let chip_response = chip_response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip);
+                    ui.painter()
+                        .rect(chip, 6.0, fill, stroke, egui::StrokeKind::Inside);
+                    ui.painter().text(
+                        chip.center(),
+                        Align2::CENTER_CENTER,
+                        "HD",
+                        theme::medium(11.5),
+                        text_color,
+                    );
+                    if chip_response.clicked() {
+                        app.actions.push(Action::TogglePendingHd);
+                    }
                 }
             },
         );

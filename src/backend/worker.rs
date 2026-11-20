@@ -7674,21 +7674,23 @@ impl Worker {
                 chat,
                 paths,
                 documents,
+                hd,
                 caption,
                 mentions,
                 quoting,
             } => {
-                self.send_files(chat, paths, documents, caption, mentions, quoting);
+                self.send_files(chat, paths, documents, hd, caption, mentions, quoting);
             }
             Command::SendImage {
                 chat,
                 width,
                 height,
                 rgba,
+                hd,
                 caption,
                 mentions,
                 quoting,
-            } => self.send_pasted_image(chat, width, height, rgba, caption, mentions, quoting),
+            } => self.send_pasted_image(chat, width, height, rgba, hd, caption, mentions, quoting),
             Command::Outbound {
                 chat,
                 row,
@@ -11376,11 +11378,13 @@ impl Worker {
     }
 
     /// Dispatches selected files with the first attachment carrying the caption and quote.
+    #[allow(clippy::too_many_arguments)]
     fn send_files(
         &mut self,
         chat: ChatId,
         paths: Vec<PathBuf>,
         documents: bool,
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -11431,7 +11435,7 @@ impl Worker {
                 if documents {
                     return Ok(stage_document(bytes, &mime, file_name.as_deref()));
                 }
-                let staged = stage_media(bytes, &mime, file_name.as_deref(), false).await?;
+                let staged = stage_media(bytes, &mime, file_name.as_deref(), false, hd).await?;
                 Ok(with_poster(path, staged).await)
             };
             self.spawn_attachment(
@@ -11454,6 +11458,7 @@ impl Worker {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -11483,14 +11488,15 @@ impl Worker {
             crate::mentions::push_everyone_id(&mut mentions);
         }
         let staging = async move {
+            let quality = if hd { 92 } else { 88 };
             let encoded = tokio::task::spawn_blocking(move || {
                 let image = image::RgbaImage::from_raw(width, height, rgba)
                     .ok_or_else(|| tr("Clipboard image data is invalid").to_owned())?;
-                encode_jpeg(&image::DynamicImage::ImageRgba8(image), 88)
+                encode_jpeg(&image::DynamicImage::ImageRgba8(image), quality)
             })
             .await
             .map_err(|error| error.to_string())??;
-            stage_media(encoded, "image/jpeg", None, false).await
+            stage_media(encoded, "image/jpeg", None, false, hd).await
         };
         self.spawn_attachment(
             &client,
@@ -12863,6 +12869,7 @@ fn media(
         width,
         height,
         album: None,
+        hd: false,
         path: None,
         state: Default::default(),
     }
@@ -13241,23 +13248,34 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         });
     }
     if let Some(image) = base.image_message.as_option() {
-        let parent = image
+        let paired = image
             .context_info
             .as_option()
-            .and_then(|context| context.paired_media_type)
-            == Some(wa::context_info::PairedMediaType::MOTION_PHOTO_PARENT);
+            .and_then(|context| context.paired_media_type);
+        let parent = paired == Some(wa::context_info::PairedMediaType::MOTION_PHOTO_PARENT);
+        let mut attachment = album_media(
+            base,
+            media(
+                image.mimetype.as_ref(),
+                image.file_length,
+                image.width,
+                image.height,
+            ),
+        );
+        // Standard WhatsApp photos cap at 1600 px on the long edge; larger
+        // received images (or explicit HD paired types) are HD.
+        attachment.hd = image.width.unwrap_or(0).max(image.height.unwrap_or(0)) >= 2000
+            || matches!(
+                paired,
+                Some(
+                    wa::context_info::PairedMediaType::SD_IMAGE_PARENT
+                        | wa::context_info::PairedMediaType::HD_IMAGE_CHILD
+                )
+            );
         return Some(Content::Image {
             motion: parent.then(Default::default),
             caption: non_empty(&image.caption),
-            media: album_media(
-                base,
-                media(
-                    image.mimetype.as_ref(),
-                    image.file_length,
-                    image.width,
-                    image.height,
-                ),
-            ),
+            media: attachment,
         });
     }
     if let Some(video) = base
@@ -13265,19 +13283,34 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         .as_option()
         .or(base.ptv_message.as_option())
     {
+        let gif = video.gif_playback.unwrap_or(false);
+        let paired = video
+            .context_info
+            .as_option()
+            .and_then(|context| context.paired_media_type);
+        let mut attachment = album_media(
+            base,
+            media(
+                video.mimetype.as_ref(),
+                video.file_length,
+                video.width,
+                video.height,
+            ),
+        );
+        attachment.hd = !gif
+            && (video.width.unwrap_or(0).max(video.height.unwrap_or(0)) >= 1280
+                || matches!(
+                    paired,
+                    Some(
+                        wa::context_info::PairedMediaType::SD_VIDEO_PARENT
+                            | wa::context_info::PairedMediaType::HD_VIDEO_CHILD
+                    )
+                ));
         return Some(Content::Video {
             caption: non_empty(&video.caption),
-            media: album_media(
-                base,
-                media(
-                    video.mimetype.as_ref(),
-                    video.file_length,
-                    video.width,
-                    video.height,
-                ),
-            ),
+            media: attachment,
             seconds: video.seconds,
-            gif: video.gif_playback.unwrap_or(false),
+            gif,
             note: base.video_message.as_option().is_none(),
         });
     }
@@ -13768,7 +13801,7 @@ async fn prepare_media(
     file_name: Option<&str>,
     gif: bool,
 ) -> Result<Prepared, String> {
-    let staged = stage_media(bytes, mime, file_name, gif).await?;
+    let staged = stage_media(bytes, mime, file_name, gif, false).await?;
     upload_media(client, staged, None).await
 }
 
@@ -13780,6 +13813,7 @@ async fn stage_media(
     mime: &str,
     file_name: Option<&str>,
     gif: bool,
+    hd: bool,
 ) -> Result<Prepared, String> {
     let is_picture = matches!(
         mime,
@@ -13799,31 +13833,42 @@ async fn stage_media(
         let jpeg_input = mime == "image/jpeg";
         let (jpeg, width, height, thumbnail) = tokio::task::spawn_blocking(move || {
             let decoded = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
-            let jpeg = if jpeg_input {
+            let max_side = decoded.width().max(decoded.height());
+            let (final_img, resized) = if !hd && max_side > 1600 {
+                (
+                    decoded.resize(1600, 1600, image::imageops::FilterType::Lanczos3),
+                    true,
+                )
+            } else {
+                (decoded, false)
+            };
+            let jpeg = if jpeg_input && !resized {
                 bytes
             } else {
-                encode_jpeg(&decoded, 88)?
+                encode_jpeg(&final_img, if hd { 92 } else { 82 })?
             };
             Ok::<_, String>((
                 jpeg,
-                decoded.width(),
-                decoded.height(),
-                thumbnail_jpeg(&decoded),
+                final_img.width(),
+                final_img.height(),
+                thumbnail_jpeg(&final_img),
             ))
         })
         .await
         .map_err(|error| error.to_string())??;
+        let mut attachment = media(
+            Some(&"image/jpeg".to_owned()),
+            Some(jpeg.len() as u64),
+            Some(width),
+            Some(height),
+        );
+        attachment.hd = hd;
         return Ok(Prepared {
             message: wa::Message::default(),
             content: Content::Image {
                 motion: None,
                 caption: None,
-                media: media(
-                    Some(&"image/jpeg".to_owned()),
-                    Some(jpeg.len() as u64),
-                    Some(width),
-                    Some(height),
-                ),
+                media: attachment,
             },
             thumbnail,
             bytes: jpeg,
@@ -13849,14 +13894,16 @@ async fn stage_media(
             .and_then(|poster| poster.picture.clone())
             .and_then(|picture| thumbnail_jpeg(&image::DynamicImage::ImageRgb8(picture)));
         let size_in_pixels = poster.as_ref().map(|poster| (poster.width, poster.height));
+        let mut attachment = media(
+            Some(&mime_owned),
+            Some(size),
+            size_in_pixels.map(|(width, _)| width),
+            size_in_pixels.map(|(_, height)| height),
+        );
+        attachment.hd = hd && !gif;
         let content = Content::Video {
             caption: None,
-            media: media(
-                Some(&mime_owned),
-                Some(size),
-                size_in_pixels.map(|(width, _)| width),
-                size_in_pixels.map(|(_, height)| height),
-            ),
+            media: attachment,
             seconds: poster.as_ref().map(|poster| poster.seconds),
             gif,
             note: false,
@@ -15946,7 +15993,7 @@ mod tests {
         let vorbis = ogg(b"\x01vorbis\0\0\0\0\x01", 44_100 * 3);
         assert_eq!(ogg_opus_seconds(&vorbis), None);
 
-        let staged = stage_media(opus, "audio/ogg", Some("note.ogg"), false)
+        let staged = stage_media(opus, "audio/ogg", Some("note.ogg"), false, false)
             .await
             .unwrap();
         assert_eq!(staged.mime, VOICE_MIME);
@@ -15958,7 +16005,7 @@ mod tests {
                 ..
             }
         ));
-        let staged = stage_media(vorbis, "audio/ogg", Some("song.ogg"), false)
+        let staged = stage_media(vorbis, "audio/ogg", Some("song.ogg"), false, false)
             .await
             .unwrap();
         assert!(matches!(staged.content, Content::Document { .. }));
@@ -22335,6 +22382,7 @@ mod receipt_tests {
                     size: 1,
                     width: None,
                     height: None,
+                    hd: false,
                     path: None,
                     state: Default::default(),
                     album: None,
@@ -23152,6 +23200,7 @@ mod receipt_tests {
                     size: 4,
                     width: None,
                     height: None,
+                    hd: false,
                     path: None,
                     state: MediaState::Idle,
                     album: None,
@@ -23213,6 +23262,7 @@ mod receipt_tests {
                 size: 10,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: None,
                 state: MediaState::Idle,
@@ -24391,6 +24441,7 @@ mod receipt_tests {
                 Command::SendFiles {
                     chat: PEER.into(),
                     paths: vec!["/fixture/a.pdf".into(), "/fixture/b.png".into()],
+                    hd: false,
                     documents: false,
                     caption: Some("Caption fixture".into()),
                     mentions: Vec::new(),
@@ -24406,6 +24457,7 @@ mod receipt_tests {
                 Command::SendFiles {
                     chat: PEER.into(),
                     paths: vec!["/fixture/c.png".into()],
+                    hd: false,
                     documents: true,
                     caption: None,
                     mentions: Vec::new(),
@@ -24423,6 +24475,7 @@ mod receipt_tests {
                     width: 1,
                     height: 1,
                     rgba: vec![1, 2, 3, 4],
+                    hd: false,
                     caption: Some("Picture fixture".into()),
                     mentions: Vec::new(),
                     quoting: quoting.clone(),
@@ -24820,6 +24873,7 @@ mod chat_removal_tests {
                 size: 1,
                 width: None,
                 height: None,
+                hd: false,
                 path: None,
                 state: Default::default(),
                 album: None,
@@ -25648,6 +25702,7 @@ mod saved_download_tests {
             size: 7,
             width: None,
             height: None,
+            hd: false,
             album: None,
             path: None,
             state: MediaState::Idle,
@@ -26876,6 +26931,7 @@ mod lottie_sticker_tests {
                 false,
                 Content::Sticker {
                     media: Media {
+                        hd: false,
                         path: Some(PathBuf::from("synthetic.was")),
                         mime: "application/was".into(),
                         size: 0,

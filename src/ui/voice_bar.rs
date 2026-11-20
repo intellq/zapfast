@@ -42,17 +42,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     } else {
         (status.position.as_secs_f32() / status.total.as_secs_f32()).clamp(0.0, 1.0)
     };
-    let seek_pointed = if (seek_response.dragged()
-        || seek_response.drag_stopped()
-        || seek_response.clicked())
-        && bar.width() > 0.0
-    {
-        seek_response
-            .interact_pointer_pos()
-            .map(|pointer| ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0))
-    } else {
-        None
-    };
+    let seek_pointed =
+        if (seek_response.dragged() || seek_response.drag_stopped() || seek_response.clicked())
+            && bar.width() > 0.0
+        {
+            seek_response
+                .interact_pointer_pos()
+                .map(|pointer| ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0))
+        } else {
+            None
+        };
     let scrubbing = seek_response.dragged();
     let fraction = if scrubbing {
         seek_pointed.unwrap_or(status_fraction)
@@ -153,10 +152,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         palette.text,
     );
     let track_y = bar.bottom() - 5.0;
-    let track = Rect::from_center_size(
-        pos2(bar.center().x, track_y),
-        vec2(bar.width(), PROGRESS),
-    );
+    let track = Rect::from_center_size(pos2(bar.center().x, track_y), vec2(bar.width(), PROGRESS));
     ui.painter()
         .rect_filled(track, 1.5, palette.secondary.gamma_multiply(0.35));
     let played_x = bar.left() + bar.width() * fraction;

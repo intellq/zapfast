@@ -328,6 +328,7 @@ mod tests {
                 size: 10,
                 width: None,
                 height: None,
+                hd: false,
                 album: None,
                 path: None,
                 state: Default::default(),

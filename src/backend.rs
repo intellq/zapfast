@@ -454,6 +454,8 @@ pub enum Command {
         /// Sends every file as a document with its original bytes, instead
         /// of turning pictures, videos and audio into media messages.
         documents: bool,
+        /// Preserves HD quality for pictures and videos instead of standard compression.
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         /// The message the first file replies to.
@@ -465,6 +467,8 @@ pub enum Command {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        /// Preserves HD quality instead of standard compression.
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         quoting: Option<crate::model::ReplyTarget>,

@@ -240,6 +240,7 @@ fn media(mime: &str, size: u64, width: Option<u32>, height: Option<u32>) -> Medi
         size,
         width,
         height,
+        hd: false,
         album: None,
         path: None,
         state: Default::default(),

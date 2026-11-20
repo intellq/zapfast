@@ -1739,6 +1739,9 @@ pub struct Media {
     /// Parent message id when WhatsApp sent this picture or video as an album.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    /// Whether this image or video was sent or received in HD quality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hd: bool,
     /// Decrypted downloaded file.
     #[serde(default)]
     pub path: Option<PathBuf>,
@@ -2717,6 +2720,8 @@ pub enum Action {
     },
     /// Seeks the currently playing voice clip (e.g. from the top voice bar).
     SeekCurrentVoice(f32),
+    /// Toggles HD quality for staged pictures and videos in the preview bar.
+    TogglePendingHd,
     ToggleVoice,
     StopVoice,
     /// Sets the voice playback speed to one of the supported speeds.
@@ -3328,6 +3333,7 @@ mod storage_tests {
             size: 1,
             width: None,
             height: None,
+            hd: false,
             path: Some(path.into()),
             state: super::MediaState::Idle,
             album: None,
@@ -3824,6 +3830,7 @@ mod tests {
             size: 1,
             width: None,
             height: None,
+            hd: false,
             album: None,
             path: path.map(PathBuf::from),
             state: MediaState::Idle,
@@ -3878,6 +3885,7 @@ mod tests {
             size: 1,
             width: None,
             height: None,
+            hd: false,
             album: None,
             path: None,
             state: MediaState::Idle,

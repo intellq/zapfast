@@ -94,6 +94,7 @@ fn photo(chat: &str, id: &str) -> Message {
             size: 1,
             width: None,
             height: None,
+            hd: false,
             album: None,
             path: None,
             state: crate::model::MediaState::Idle,
