@@ -6394,3 +6394,15 @@ msgstr "Mostrar na barra de menus"
 #: src/ui/settings.rs
 msgid "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q."
 msgstr "Fechar a janela mantém o ZapFast no Dock. Saia com Ctrl+Q."
+
+#: src/ui/chats.rs
+msgid "You reacted {emoji} to \"{message}\""
+msgstr "Você reagiu {emoji} a \"{message}\""
+
+#: src/ui/chats.rs
+msgid "{name} reacted {emoji} to \"{message}\""
+msgstr "{name} reagiu {emoji} a \"{message}\""
+
+#: src/ui/chats.rs
+msgid "Reacted {emoji} to \"{message}\""
+msgstr "Reagiu {emoji} a \"{message}\""

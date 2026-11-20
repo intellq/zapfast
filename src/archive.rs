@@ -214,7 +214,7 @@ const CHAT_COLUMNS: &str =
                     c.pinned_at, c.ephemeral_expiration, c.locked, c.group_subject_known,
                     c.notification_sound, c.marked_unread,
                     (SELECT f.position FROM favorites f WHERE f.chat = c.id), c.left,
-                    c.info_locked, c.group_admin, c.group_description";
+                    c.info_locked, c.group_admin, c.group_description, m.timestamp, c.last_reaction";
 
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
@@ -245,6 +245,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("chats", "info_locked", "INTEGER"),
     ("chats", "group_admin", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "group_description", "TEXT"),
+    ("chats", "last_reaction", "TEXT"),
     ("contacts", "first_name", "TEXT"),
     // The broadcast list a received message came through, for its receipts.
     ("messages", "broadcast_list", "TEXT"),
@@ -353,6 +354,10 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         admin: row.get(24)?,
         blocked: false,
         group_description: row.get(25)?,
+        last_message_at: row.get::<_, Option<i64>>(26)?.unwrap_or(0),
+        last_reaction: row
+            .get::<_, Option<String>>(27)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
     })
 }
 
@@ -612,6 +617,31 @@ impl Archive {
             "UPDATE chats SET last_activity = MAX(last_activity, ?2) WHERE id = ?1",
             params![id, timestamp],
         )?;
+        Ok(())
+    }
+
+    /// Stores or clears the latest reaction preview on a chat, raising
+    /// `last_activity` when a new reaction is recorded.
+    pub fn set_chat_last_reaction(
+        &self,
+        id: &str,
+        reaction: Option<&crate::model::LastReaction>,
+    ) -> Result<()> {
+        match reaction {
+            Some(reaction) => {
+                let json = serde_json::to_string(reaction).unwrap_or_default();
+                self.connection.execute(
+                    "UPDATE chats SET last_reaction = ?2, last_activity = MAX(last_activity, ?3) WHERE id = ?1",
+                    params![id, json, reaction.timestamp],
+                )?;
+            }
+            None => {
+                self.connection.execute(
+                    "UPDATE chats SET last_reaction = NULL WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+        }
         Ok(())
     }
 

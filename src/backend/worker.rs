@@ -5555,24 +5555,34 @@ impl Worker {
             .archive
             .set_reaction(chat, target, sender, from_me, emoji)
         {
-            // As on WhatsApp, someone reacting to one of our messages brings
-            // the chat up the list; history (which has no live time) and a
-            // removed reaction do not.
-            let raised = sent_at.filter(|_| {
-                !from_me
-                    && updated.from_me
-                    && updated
-                        .reactions
-                        .iter()
-                        .any(|reaction| reaction.sender == sender && !reaction.emoji.is_empty())
-            });
+            let active = updated
+                .reactions
+                .iter()
+                .any(|reaction| reaction.sender == sender && !reaction.emoji.is_empty());
+            let target_summary = updated.content.summary();
             self.emit(Event::MessageUpdated(Box::new(updated)));
-            if let Some(sent_at) = raised {
-                let at = sent_at.min(crate::util::now());
-                if let Err(error) = self.archive.touch_activity(chat, at) {
-                    log::warn!("could not date a chat by its reaction: {error}");
+            if let Some(sent_at) = sent_at {
+                if active && !emoji.is_empty() {
+                    let at = sent_at.min(crate::util::now());
+                    let last_reaction = crate::model::LastReaction {
+                        emoji: emoji.to_owned(),
+                        timestamp: at,
+                        from_me,
+                        sender: sender.to_owned(),
+                        sender_name: None,
+                        target_summary,
+                    };
+                    if let Err(error) = self
+                        .archive
+                        .set_chat_last_reaction(chat, Some(&last_reaction))
+                    {
+                        log::warn!("could not record last reaction on chat: {error}");
+                    }
+                    self.emit_chat(chat);
+                } else if emoji.is_empty() {
+                    let _ = self.archive.set_chat_last_reaction(chat, None);
+                    self.emit_chat(chat);
                 }
-                self.emit_chat(chat);
             }
         }
     }
@@ -12194,7 +12204,24 @@ impl Worker {
         };
         let me = self.me();
         if let Ok(Some(updated)) = self.archive.set_reaction(&chat, &id, &me, true, &emoji) {
+            let target_summary = updated.content.summary();
             self.emit(Event::MessageUpdated(Box::new(updated)));
+            if emoji.is_empty() {
+                let _ = self.archive.set_chat_last_reaction(&chat, None);
+            } else {
+                let last_reaction = crate::model::LastReaction {
+                    emoji: emoji.clone(),
+                    timestamp: crate::util::now(),
+                    from_me: true,
+                    sender: me,
+                    sender_name: None,
+                    target_summary,
+                };
+                let _ = self
+                    .archive
+                    .set_chat_last_reaction(&chat, Some(&last_reaction));
+            }
+            self.emit_chat(&chat);
         }
         let key = {
             let mut proto = wa::MessageKey::default();

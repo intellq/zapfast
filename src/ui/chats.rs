@@ -1890,6 +1890,34 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 (badge_right - x).max(0.0),
                 1,
             )
+        } else if let Some(reaction) = chat
+            .last_reaction
+            .as_ref()
+            .filter(|reaction| reaction.timestamp >= chat.last_message_at)
+        {
+            let template = if reaction.from_me {
+                crate::i18n::gettext(app.locale, "You reacted {emoji} to \"{message}\"")
+                    .into_owned()
+            } else if chat.is_group() {
+                let sender = app.display_name_or(&reaction.sender, reaction.sender_name.as_deref());
+                let first = app.short_name(&reaction.sender, &sender);
+                crate::i18n::gettext(app.locale, "{name} reacted {emoji} to \"{message}\"")
+                    .replace("{name}", &first)
+            } else {
+                crate::i18n::gettext(app.locale, "Reacted {emoji} to \"{message}\"").into_owned()
+            };
+            let target = app.resolve_mention_tokens(&reaction.target_summary);
+            let text = template
+                .replace("{emoji}", &reaction.emoji)
+                .replace("{message}", &target);
+            widgets::line(
+                ui,
+                &crate::markup::plain(&text, &[]),
+                theme::regular(13.0),
+                preview_color,
+                (badge_right - x).max(0.0),
+                1,
+            )
         } else if let Some(last) = &chat.last {
             let mut prefix = String::new();
             if last.from_me {

@@ -320,6 +320,23 @@ pub struct Chat {
     /// The oldest unread message that mentions us (or everyone), which the
     /// chat list marks with "@" and opening the chat shows.
     pub unread_mention: Option<String>,
+    /// Timestamp of the newest message row in `last` (0 when none), used to
+    /// decide whether `last_reaction` is newer than the last message.
+    pub last_message_at: i64,
+    /// Most recent live reaction in this chat, shown in the chat list when
+    /// newer than the last message.
+    pub last_reaction: Option<LastReaction>,
+}
+
+/// Summary of the latest reaction in a chat for the chat list preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastReaction {
+    pub emoji: String,
+    pub timestamp: i64,
+    pub from_me: bool,
+    pub sender: String,
+    pub sender_name: Option<String>,
+    pub target_summary: String,
 }
 
 /// Test chats that have had a message, so the chat list shows them
@@ -381,6 +398,8 @@ impl Chat {
             notification_sound: None,
             blocked: false,
             unread_mention: None,
+            last_message_at: 0,
+            last_reaction: None,
         }
     }
 
