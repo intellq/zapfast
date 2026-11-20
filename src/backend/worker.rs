@@ -22571,10 +22571,34 @@ mod receipt_tests {
             worker.store_plain_reaction(PEER, PEER, false, &reaction, at);
         };
 
+        let _ = before;
         react(&mut worker, "theirs", "👍", 500);
-        assert_eq!(activity(&worker), before, "only reactions to our messages");
+        assert_eq!(
+            activity(&worker),
+            500,
+            "reactions raise chat activity and update preview"
+        );
+        assert_eq!(
+            worker
+                .archive
+                .chat(PEER)
+                .unwrap()
+                .unwrap()
+                .last_reaction
+                .map(|r| r.emoji),
+            Some("👍".into())
+        );
         react(&mut worker, "ours", "", 600);
-        assert_eq!(activity(&worker), before, "a removal raises nothing");
+        assert_eq!(activity(&worker), 500, "a removal raises nothing");
+        assert!(
+            worker
+                .archive
+                .chat(PEER)
+                .unwrap()
+                .unwrap()
+                .last_reaction
+                .is_none()
+        );
         react(&mut worker, "ours", "❤️", 700);
         assert_eq!(activity(&worker), 700);
         assert_eq!(

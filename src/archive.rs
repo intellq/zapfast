@@ -2683,8 +2683,6 @@ pub(crate) mod tests {
             "contacts",
             "group_receipts",
             "lids",
-            "message_removals",
-            "pending_message_removals",
             "chat_removals",
             "meta",
         ] {
