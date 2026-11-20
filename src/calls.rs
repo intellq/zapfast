@@ -2007,16 +2007,6 @@ impl Call {
         }
     }
 
-    /// An incoming call this side has already picked up, for a test: the offer is spent, the way
-    /// [`Call::answer`] leaves it.
-    #[cfg(test)]
-    pub(crate) fn test_answered(chat: &str) -> Self {
-        Self {
-            phase: CallPhase::Accepted,
-            ..Self::test_snapshot(chat)
-        }
-    }
-
     /// Whether there is an offer to answer: an incoming call nobody has picked up yet. Answering
     /// hands the offer to the library, so a call already answered has none.
     pub fn answerable(&self) -> bool {

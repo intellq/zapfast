@@ -1902,7 +1902,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 let sender = app.display_name_or(&reaction.sender, reaction.sender_name.as_deref());
                 let first = app.short_name(&reaction.sender, &sender);
                 crate::i18n::gettext(app.locale, "{name} reacted {emoji} to \"{message}\"")
-                    .replace("{name}", &first)
+                    .replace("{name}", first)
             } else {
                 crate::i18n::gettext(app.locale, "Reacted {emoji} to \"{message}\"").into_owned()
             };
