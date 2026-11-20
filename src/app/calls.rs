@@ -87,6 +87,14 @@ impl App {
 
     /// Whether a ringing call offers Decline and Accept: not on an account in
     /// anonymous mode, which only logs it.
+    /// Whether the call on screen is being answered: Accept was clicked and
+    /// the call is not up yet.
+    pub fn call_being_answered(&self) -> bool {
+        self.call
+            .as_ref()
+            .is_some_and(|call| self.call_answering == Some(call.generation))
+    }
+
     pub fn call_answerable(&self) -> bool {
         !self.anonymous()
     }
@@ -141,6 +149,7 @@ impl App {
                 devices: self.call_devices.clone(),
                 on_top: self.settings.call_window_on_top,
                 answerable: self.call_answerable(),
+                answering: self.call_being_answered(),
                 call,
             })
         } else {
@@ -741,12 +750,24 @@ impl App {
             Action::SetCallCameraDevice(device) => {
                 self.send_call_command(Command::SetCallCameraDevice(device));
             }
-            Action::AnswerCall => self.send_call_command(Command::AnswerCall),
+            Action::AnswerCall => {
+                if let Some(call) = &self.call
+                    && self.call_answering != Some(call.generation)
+                {
+                    self.call_answering = Some(call.generation);
+                    self.send_call_command(Command::AnswerCall);
+                }
+            }
             // The worker answers before it turns the camera off, so the peer
             // sees a voice answer to their video call.
             Action::AnswerCallWithoutVideo => {
-                self.send_call_command(Command::AnswerCall);
-                self.send_call_command(Command::SetCallCamera(false));
+                if let Some(call) = &self.call
+                    && self.call_answering != Some(call.generation)
+                {
+                    self.call_answering = Some(call.generation);
+                    self.send_call_command(Command::AnswerCall);
+                    self.send_call_command(Command::SetCallCamera(false));
+                }
             }
             Action::DeclineCall => {
                 self.send_call_command(Command::DeclineCall);

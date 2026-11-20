@@ -111,6 +111,8 @@ pub struct CallView {
     pub on_top: bool,
     /// Whether a ringing call offers Decline and Accept: not on an account in anonymous mode.
     pub answerable: bool,
+    /// Whether Accept was already clicked for this incoming call.
+    pub answering: bool,
 }
 
 /// The newest pictures of a video call, as the app last handed them over: the other side's, our
@@ -366,7 +368,15 @@ fn card(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
                         if answerable {
                             ui.add_space(8.0);
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            answers(ui, &palette, locale, call.video, CARD_CONTROL, &mut actions);
+                            answers(
+                                ui,
+                                &palette,
+                                locale,
+                                call.video,
+                                CARD_CONTROL,
+                                !app.call_being_answered(),
+                                &mut actions,
+                            );
                         }
                     });
                 });
@@ -382,6 +392,7 @@ fn answers(
     locale: Locale,
     video: bool,
     diameter: f32,
+    accept_enabled: bool,
     actions: &mut Vec<Action>,
 ) {
     let tip = gettext(locale, "Decline").into_owned();
@@ -407,7 +418,7 @@ fn answers(
             palette.surface_active,
             palette.text,
             &tip,
-            true,
+            accept_enabled,
         )
         .clicked()
         {
@@ -421,7 +432,7 @@ fn answers(
             palette.accent,
             palette.on_accent,
             &tip,
-            true,
+            accept_enabled,
         )
         .clicked()
         {
@@ -436,7 +447,7 @@ fn answers(
             palette.accent,
             palette.on_accent,
             &tip,
-            true,
+            accept_enabled,
         )
         .clicked()
         {
@@ -1528,6 +1539,7 @@ impl Body<'_> {
             palette,
             locale,
             answerable,
+            answering,
             ..
         } = self.view;
         if !answerable {
@@ -1547,7 +1559,15 @@ impl Body<'_> {
         ui.spacing_mut().item_spacing.x = spacing;
         ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
         let mut actions = Vec::new();
-        answers(ui, palette, *locale, call.video, CONTROL, &mut actions);
+        answers(
+            ui,
+            palette,
+            *locale,
+            call.video,
+            CONTROL,
+            !*answering,
+            &mut actions,
+        );
         for action in actions {
             self.push(action);
         }

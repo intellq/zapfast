@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use egui::ColorImage;
@@ -54,6 +54,9 @@ const PREVIEW_SHORT_SIDE: usize = 180;
 const VIDEO_FPS: u32 = TOP_TIER.fps;
 /// RTP video clock (90 kHz) divided by the capture cadence.
 const VIDEO_TS_STRIDE: u32 = 90_000 / VIDEO_FPS;
+/// How long a call may ring here with no word of how it ended. WhatsApp stops ringing an
+/// unanswered call well within this, so a ring past it is over and only held the slot.
+pub const RING_LIMIT: Duration = Duration::from_secs(120);
 /// How often the decoder, while it waits for the peer's first keyframe, asks for one again.
 const FIRST_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// After a frame failed to reach the engine, how long before another keyframe is tried.
@@ -1529,6 +1532,9 @@ pub struct Call {
     /// When the call was placed or began to ring, Unix seconds: the time its
     /// entry in the chat carries.
     began: i64,
+    /// Monotonic instant when the call began to ring, so a jump in the wall clock never ends or
+    /// prolongs one.
+    rang: std::time::Instant,
     /// The roster of a group call; `None` for a one-to-one call.
     group: Option<GroupRoster>,
     /// The task joining a call link, until it has joined: hanging up stops it.
@@ -1790,6 +1796,7 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
                 microphone,
@@ -1837,6 +1844,7 @@ impl Call {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: std::time::Instant::now(),
             group,
             join_task: None,
         }
@@ -1919,6 +1927,7 @@ impl Call {
                     .is_some_and(VideoPipeline::camera_running),
                 peer_video_request: None,
                 began: crate::util::now(),
+                rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
                 microphone: None,
@@ -1992,9 +2001,26 @@ impl Call {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: std::time::Instant::now(),
             group: None,
             join_task: None,
         }
+    }
+
+    /// An incoming call this side has already picked up, for a test: the offer is spent, the way
+    /// [`Call::answer`] leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_answered(chat: &str) -> Self {
+        Self {
+            phase: CallPhase::Accepted,
+            ..Self::test_snapshot(chat)
+        }
+    }
+
+    /// Whether there is an offer to answer: an incoming call nobody has picked up yet. Answering
+    /// hands the offer to the library, so a call already answered has none.
+    pub fn answerable(&self) -> bool {
+        self.incoming.is_some()
     }
 
     /// The WhatsApp call id, which is how signaling for this call is told from any other's.
@@ -2789,6 +2815,36 @@ impl Call {
             CallOutcome::NoAnswer
         };
         self.ended_by(outcome)
+    }
+
+    /// Whether a call ringing here has rung longer than [`RING_LIMIT`]: the stanza that ended it
+    /// never arrived, lost to a dropped connection or a missed event, and it is over all the same.
+    pub fn ring_lapsed(&self, now: std::time::Instant) -> bool {
+        self.phase == CallPhase::Incoming && now.saturating_duration_since(self.rang) > RING_LIMIT
+    }
+
+    /// Puts a call's ring `ago` in the past, for tests of what a long ring does.
+    #[cfg(test)]
+    pub fn rang_ago(&mut self, ago: Duration) {
+        self.rang = Instant::now() - ago;
+    }
+
+    /// Ends a call whose ring lapsed (see [`Call::ring_lapsed`]) as a missed call.
+    ///
+    /// Left alone, it would hold the account's one call slot for good, and every later offer would
+    /// be refused as busy: the caller hears one ring and the call drops, until ZapFast restarts.
+    pub fn lapse_ring(&mut self) -> Option<CallUpdate> {
+        if self.phase != CallPhase::Incoming {
+            return None;
+        }
+        log::warn!(
+            "[CALL] the ring lapsed with no word of its end call_id={}",
+            self.call_id
+        );
+        self.phase = CallPhase::Failed;
+        self.outcome = Some(CallOutcome::Missed);
+        self.cleanup();
+        Some(self.update())
     }
 
     /// The call was resolved on another of the account's devices (`elsewhere` says how), or the
@@ -4413,6 +4469,7 @@ mod tests {
             camera_wanted: false,
             peer_video_request: None,
             began: crate::util::now(),
+            rang: std::time::Instant::now(),
             group: None,
             join_task: None,
         }
