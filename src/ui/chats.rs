@@ -1940,16 +1940,21 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 sender.paint(ui, pos2(x, line_y), preview_color);
                 x += width;
             }
+            // The row runs the message's lines together, as WhatsApp and
+            // Telegram do, so a short first line reads on to an ellipsis
+            // instead of looking like the whole message.
+            let text =
+                crate::markup::plain(&app.resolve_mention_tokens(&last.full), &[]);
             let words = widgets::line(
                 ui,
-                &crate::markup::plain(&app.resolve_mention_tokens(&last.summary), &[]),
+                &text.split_whitespace().collect::<Vec<_>>().join(" "),
                 theme::regular(13.0),
                 preview_color,
                 (badge_right - x).max(0.0),
                 1,
             );
-            // The row shows one line: offer the whole message when that line
-            // was cut short or the message has more lines than it.
+            // Offer the whole message when the row cut it short or ran its
+            // lines together.
             if words.galley.elided || last.full.trim_end() != last.summary {
                 let area = Rect::from_min_max(
                     pos2(left, line_y - 4.0),
