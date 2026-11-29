@@ -7007,12 +7007,7 @@ fn content(
             pages,
         } => {
             let mut detail = Vec::new();
-            if let Some(pages) = pages {
-                detail.push(
-                    crate::i18n::ngettext(crate::i18n::current(), "{} page", "{} pages", *pages)
-                        .replace("{}", &pages.to_string()),
-                );
-            }
+            detail.extend(page_count(view.locale, *pages));
             detail.push(crate::util::bytes(media.size));
             attachment(
                 ui,
@@ -8590,6 +8585,16 @@ fn rich_body(
             pos2(rect.right() - reserve, rect.bottom() - 15.0),
             rect.right_bottom(),
         )
+    })
+}
+
+/// A document's page count as its bubble and the media panel show it. Files
+/// without pages, such as archives, arrive from some phones with a count of 0
+/// and show none, as on the phone.
+pub(super) fn page_count(locale: crate::i18n::Locale, pages: Option<u32>) -> Option<String> {
+    pages.filter(|&pages| pages > 0).map(|pages| {
+        crate::i18n::ngettext(locale, "{} page", "{} pages", pages)
+            .replace("{}", &pages.to_string())
     })
 }
 
@@ -12762,6 +12767,15 @@ END:VCARD"
             AutoDownloadKind::AnimatedSticker,
             &settings
         ));
+    }
+
+    #[test]
+    fn documents_without_pages_show_no_page_count() {
+        let locale = crate::i18n::Locale::English;
+        assert_eq!(page_count(locale, Some(0)), None, "an archive has no pages");
+        assert_eq!(page_count(locale, None), None);
+        assert_eq!(page_count(locale, Some(1)).as_deref(), Some("1 page"));
+        assert_eq!(page_count(locale, Some(12)).as_deref(), Some("12 pages"));
     }
 
     /// The typing dots animate at a fixed rate, not every frame of a
