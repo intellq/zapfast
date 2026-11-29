@@ -87,6 +87,8 @@ and size. Click **View stickers** to download and look at it, and **Add to my
 stickers** to keep it as a pack here. To share one of your packs, open its tab
 and click the send arrow beside its name: it goes to the open chat as a
 WhatsApp sticker pack of up to 60 stickers, with each sticker's emojis.
+A shared pack or `.wastickers` file is read up to 8 MB per sticker and 64 MB
+in all once unpacked; stickers past that are left out.
 
 You can also make packs of your own: type a name under **Make your own** and
 click **Create pack**. Right-click any sticker and choose one of your packs in
