@@ -4910,7 +4910,9 @@ fn bubble_frame(
         .inner_margin(Margin {
             left: 10,
             right: 10,
-            top: 6,
+            // As much room below the text as above it: with 6 above and 5
+            // below, a capital sat a point low (upstream #947).
+            top: if over_picture { 6 } else { 5 },
             bottom: if over_picture { 6 } else { 5 },
         })
         .show(ui, |ui| {
