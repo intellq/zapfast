@@ -370,6 +370,9 @@ fn run() -> eframe::Result<()> {
         app.toast_error(error);
     }
     if let Some(guard) = &instance {
+        if let Some(error) = guard.legacy_unavailable() {
+            log::info!("not answering launches from 0.15 and earlier: {error}");
+        }
         // The link that started ZapFast is opened like one a later launch
         // hands over.
         if let Some(link) = link.clone() {
