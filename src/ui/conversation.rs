@@ -1228,6 +1228,8 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
         });
         ui.data_mut(|data| data.insert_temp(offset_id, output.state.offset.y));
     });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(suggestion_list_id(), list.response.rect));
     strip_gap(ui);
     if let Some((id, name)) = picked {
         app.actions.push(Action::InsertMention {
@@ -4114,8 +4116,6 @@ pub fn typing_bubble_id(chat: &str) -> egui::Id {
     egui::Id::new(("typing-bubble", chat))
 }
 
-/// The recording icon's size in the typing bubble.
-const MIC_ICON: f32 = 18.0;
 /// The three dots' radius, the gap between them, and how far each lifts.
 const DOT_RADIUS: f32 = 3.0;
 const DOT_GAP: f32 = 5.0;
@@ -6240,6 +6240,11 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
         crate::i18n::gettext(locale, "Unstar").into_owned(),
         crate::i18n::gettext(locale, "Star").into_owned(),
     ]
+}
+
+/// Where the @mention suggestion list was drawn, for layout tests.
+pub(crate) fn suggestion_list_id() -> egui::Id {
+    egui::Id::new("suggestion-list")
 }
 
 /// Where a message menu's popup records the link that was right-clicked.

@@ -353,6 +353,8 @@ fn inline(line: &str) -> Vec<Span> {
     let literal = in_links(line);
     let last_closer = last_closers(&chars, &literal);
     let mut i = 0;
+    // The addresses' candidates come in order, so one scan reads the line.
+    let mut scan = LinkScan::default();
     let triple = |at: usize| {
         at + 2 < chars.len() && chars[at] == '`' && chars[at + 1] == '`' && chars[at + 2] == '`'
     };
@@ -362,7 +364,7 @@ fn inline(line: &str) -> Vec<Span> {
         // `x.com/___4o____/status/1` are part of it.
         if c.is_ascii_alphanumeric()
             && (i == 0 || !chars[i - 1].is_alphanumeric())
-            && let Some((end, _)) = link_at(line, offsets[i])
+            && let Some((end, _)) = scan.link_at(line, offsets[i])
             && let Ok(end) = offsets.binary_search(&end)
             && end > i
         {

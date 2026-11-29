@@ -1943,8 +1943,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             // The row runs the message's lines together, as WhatsApp and
             // Telegram do, so a short first line reads on to an ellipsis
             // instead of looking like the whole message.
-            let text =
-                crate::markup::plain(&app.resolve_mention_tokens(&last.full), &[]);
+            let text = crate::markup::plain(&app.resolve_mention_tokens(&last.full), &[]);
             let words = widgets::line(
                 ui,
                 &text.split_whitespace().collect::<Vec<_>>().join(" "),

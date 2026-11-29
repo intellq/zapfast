@@ -7181,7 +7181,6 @@ mod tests {
         for (chat, full) in [(SAMPLES[2].id, english), (SAMPLES[3].id, hebrew)] {
             let chat = app.chats.iter_mut().find(|row| row.id == chat).unwrap();
             chat.last = Some(crate::model::LastMessage {
-                labelled: false,
                 from_me: false,
                 sender: chat.id.clone(),
                 sender_name: None,
