@@ -7821,7 +7821,7 @@ impl App {
             }
             Action::OpenUrl(url) => {
                 if let Some((token, video)) = crate::safety::call_link(&url) {
-                    self.join_call_link(token, video);
+                    self.dialog = Some(Dialog::ConfirmJoinCallLink { token, video });
                 } else if let Some(link) = crate::wa_link::parse(&url) {
                     self.open_wa_link(link);
                 } else if let Some(url) = crate::safety::external_url(&url) {
@@ -7829,6 +7829,16 @@ impl App {
                 } else {
                     self.toast_error(tr("This link type cannot be opened from ZapFast"));
                 }
+            }
+            Action::JoinCallLink { token, video } => {
+                let asked = Dialog::ConfirmJoinCallLink {
+                    token: token.clone(),
+                    video,
+                };
+                if self.dialog.as_ref() == Some(&asked) {
+                    self.dialog = None;
+                }
+                self.join_call_link(token, video);
             }
             Action::CopyText(text) => {
                 ctx.copy_text(text);

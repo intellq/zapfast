@@ -2416,6 +2416,13 @@ pub enum Dialog {
         chat: ChatId,
         message: String,
     },
+    /// Asks before joining a call link, whose text or button may say
+    /// something else, since joining turns on the microphone (and the
+    /// camera for a video link).
+    ConfirmJoinCallLink {
+        token: String,
+        video: bool,
+    },
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -2858,6 +2865,11 @@ pub enum Action {
         files: Vec<(PathBuf, String)>,
     },
     OpenUrl(String),
+    /// Joins a call link once its confirmation is accepted.
+    JoinCallLink {
+        token: String,
+        video: bool,
+    },
     CopyText(String),
     ComposerTextCommand(ComposerTextCommand),
     CopyImage(PathBuf),

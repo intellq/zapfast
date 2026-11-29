@@ -54,6 +54,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     420.0_f32.min((ui.ctx().content_rect().width() - 64.0).max(180.0))
                 }
                 Dialog::Labels => 460.0,
+                Dialog::ConfirmJoinCallLink { .. } => 380.0,
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
@@ -102,6 +103,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::StickerMaker => sticker_maker(app, ui),
                 Dialog::MessageInfo { chat, message } => {
                     super::message_info::show(app, ui, &chat, &message)
+                }
+                Dialog::ConfirmJoinCallLink { token, video } => {
+                    confirm_join_call_link(app, ui, token, video)
                 }
             }
         });
@@ -1632,6 +1636,30 @@ fn confirm_destructive(
             }
         });
     });
+}
+
+/// Asks before joining a call link: the message, button or preview that
+/// held it may have said anything, and joining turns on the microphone.
+fn confirm_join_call_link(app: &mut App, ui: &mut egui::Ui, token: String, video: bool) {
+    let palette = app.palette;
+    title(
+        ui,
+        app,
+        tr("Join the call?"),
+    );
+    let said = if video {
+        tr("This link joins a video call. Your microphone and camera turn on as you join.")
+    } else {
+        tr("This link joins a voice call. Your microphone turns on as you join.")
+    };
+    theme::paragraph(ui, said, theme::regular(13.5), palette.text);
+    ui.add_space(10.0);
+    confirm_buttons(
+        app,
+        ui,
+        tr("Join"),
+        Action::JoinCallLink { token, video },
+    );
 }
 
 fn confirm_leave_group(app: &mut App, ui: &mut egui::Ui, id: &str) {
