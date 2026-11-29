@@ -23,9 +23,9 @@ See **[zapfast.rocks](https://zapfast.rocks)** for downloads and guides.
 ## Alterações deste fork (`intellq`)
 
 Este fork acompanha o [projeto original](https://github.com/crmne/zapfast)
-até o commit [`6caabf6`](https://github.com/crmne/zapfast/commit/6caabf6)
-(16/10/2026), trazendo o que se aplica ao fork; o que ele já fazia de outro
-jeito ou ainda não foi trazido fica de fora.
+até o commit [`1b82824`](https://github.com/crmne/zapfast/commit/1b82824)
+(29/11/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
+já fazia de outro jeito ou ainda não foi trazido fica de fora.
 Além das novidades do upstream, esta branch inclui as seguintes mudanças:
 
 ### Instalar este fork
@@ -649,6 +649,16 @@ Da sincronização com o upstream 0.18.2:
 - **Responder (citar)** uma mensagem de qualquer ponto do histórico rola até o
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
+
+Na 0.19.10, além do que veio desde a 0.19.9 (lista seguinte):
+
+- **Fotos e vídeos em HD:** opção HD no envio, fotos reduzidas no modo padrão e selo HD.
+- **Lista de conversas:** prévia e ordenação pela última reação, grupos em comum, busca por início de palavra e Enter em Nova conversa.
+- **Áudio e mídia:** posição arrastável na bolha e na barra global, M4A com índice no fim, envio mais rápido, download por item de álbum e Emoji 18.0.
+- **Chamadas:** chamada a contato sem histórico, expiração sem resposta, proteção contra aceite duplo, imagem contínua ao trocar de câmera e confirmação antes de entrar por um link de chamada.
+- **Mensagens apagadas para todos:** cache e original liberados quando o WhatsApp confirma, exceto nas cópias mantidas pelo fork; a mensagem volta se a exclusão falhar.
+- **Protocolo e base:** WhatsApp `719f2949`, SQLCipher, FastFrame 0.17.1, egui, winit, `url` 2.5.9 e `quinn` atualizados; enquetes em campos estendidos e recibos de leitura de edições reconhecidos.
+- **Correções:** limites de decodificação de figurinhas e áudios, nomes de arquivo sem caracteres invisíveis de direção, timer temporário em milissegundos, nome de perfil no lugar de número mascarado, links da descrição do grupo clicáveis, marcadores dentro de links, texto de campos numa linha só, AltGr+Q, Super+V no Omarchy, clipe pausado ao abrir em outro programa, início oculto no Windows e menos redesenhos com o método de entrada.
 
 Na 0.19.9, além do que veio desde a 0.19.8 (lista seguinte):
 

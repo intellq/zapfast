@@ -1642,11 +1642,7 @@ fn confirm_destructive(
 /// held it may have said anything, and joining turns on the microphone.
 fn confirm_join_call_link(app: &mut App, ui: &mut egui::Ui, token: String, video: bool) {
     let palette = app.palette;
-    title(
-        ui,
-        app,
-        tr("Join the call?"),
-    );
+    title(ui, app, tr("Join the call?"));
     let said = if video {
         tr("This link joins a video call. Your microphone and camera turn on as you join.")
     } else {
@@ -1654,12 +1650,18 @@ fn confirm_join_call_link(app: &mut App, ui: &mut egui::Ui, token: String, video
     };
     theme::paragraph(ui, said, theme::regular(13.5), palette.text);
     ui.add_space(10.0);
-    confirm_buttons(
-        app,
-        ui,
-        tr("Join"),
-        Action::JoinCallLink { token, video },
-    );
+    let cancel = crate::i18n::gettext(app.locale, "Cancel");
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::pill_button(ui, &palette, tr("Join"), true).clicked() {
+                // The action closes this dialog as it joins.
+                app.actions.push(Action::JoinCallLink { token, video });
+            }
+            if theme::pill_button(ui, &palette, &cancel, false).clicked() {
+                app.actions.push(Action::CloseDialog);
+            }
+        });
+    });
 }
 
 fn confirm_leave_group(app: &mut App, ui: &mut egui::Ui, id: &str) {

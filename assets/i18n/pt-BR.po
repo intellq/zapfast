@@ -6414,3 +6414,19 @@ msgstr "Qualidade HD"
 #: src/ui/conversation.rs
 msgid "Standard quality"
 msgstr "Qualidade padrão"
+
+#: src/ui/dialogs.rs
+msgid "Join the call?"
+msgstr "Entrar na chamada?"
+
+#: src/ui/dialogs.rs
+msgid "This link joins a video call. Your microphone and camera turn on as you join."
+msgstr "Este link entra numa chamada de vídeo. O microfone e a câmera são ligados ao entrar."
+
+#: src/ui/dialogs.rs
+msgid "This link joins a voice call. Your microphone turns on as you join."
+msgstr "Este link entra numa chamada de voz. O microfone é ligado ao entrar."
+
+#: src/ui/dialogs.rs
+msgid "Join"
+msgstr "Entrar"

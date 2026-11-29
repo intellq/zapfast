@@ -38,6 +38,24 @@ impl Archive {
     ) -> Result<bool> {
         let from = format!("{lid}@lid");
         let to = format!("{pn}@s.whatsapp.net");
+        // The newer disappearing-message setting wins, comparing times that
+        // older archives may hold in milliseconds as seconds (upstream #1152).
+        transaction.execute(
+            "UPDATE chats SET
+                 ephemeral_expiration = (SELECT ephemeral_expiration FROM chats WHERE id = ?1),
+                 ephemeral_setting_timestamp = (SELECT CASE WHEN ephemeral_setting_timestamp > 100000000000
+                     THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END
+                     FROM chats WHERE id = ?1)
+             WHERE id = ?2
+               AND (SELECT ephemeral_setting_timestamp FROM chats WHERE id = ?1) IS NOT NULL
+               AND (ephemeral_setting_timestamp IS NULL
+                    OR (SELECT CASE WHEN ephemeral_setting_timestamp > 100000000000
+                            THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END
+                        FROM chats WHERE id = ?1)
+                       >= CASE WHEN ephemeral_setting_timestamp > 100000000000
+                            THEN ephemeral_setting_timestamp / 1000 ELSE ephemeral_setting_timestamp END)",
+            params![from, to],
+        )?;
         let messages: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM messages WHERE chat = ?1",
             params![from],

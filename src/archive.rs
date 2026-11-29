@@ -4396,6 +4396,7 @@ pub(crate) mod tests {
                     album: None,
                     path: None,
                     state: crate::model::MediaState::Idle,
+                    hd: false,
                 },
             };
             row.thumbnail = Some(vec![1, 2, 3]);

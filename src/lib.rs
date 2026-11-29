@@ -26,9 +26,9 @@ pub mod geo;
 pub mod i18n;
 pub mod image_cache;
 pub mod image_preview;
+pub mod ime;
 pub mod keep_above;
 pub mod kwin_rule;
-pub mod ime;
 pub mod lottie;
 #[cfg(target_os = "macos")]
 pub mod macos;

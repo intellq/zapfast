@@ -9918,10 +9918,7 @@ impl App {
             self.attachment_missing(path);
         } else if allowed && path.is_file() {
             if let Err(error) = open(&path) {
-                self.toast_error(format!(
-                    "{}: {error}",
-                    tr("Could not open the attachment")
-                ));
+                self.toast_error(format!("{}: {error}", tr("Could not open the attachment")));
             } else {
                 self.video.hand_over(&path);
             }

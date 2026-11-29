@@ -924,6 +924,9 @@ mod tests {
         let link = spans.iter().find(|span| span.link.is_some()).unwrap();
         assert_eq!(link.text, "https://a.com/x_y_z");
         assert!(link.bold);
+    }
+
+    #[test]
     fn the_last_closer_answers_what_a_search_ahead_did() {
         // The search each opener used to run, to check the shortcut against.
         fn closer_after(chars: &[char], from: usize, marker: char) -> bool {

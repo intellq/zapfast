@@ -222,10 +222,11 @@ fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
-/// Builds a bounded filename component without separators, control characters or dot-only names.
+/// Builds a bounded filename component without separators, control characters, invisible
+/// direction controls that could disguise the extension, or dot-only names.
 /// The caller adds a numeric prefix to keep ZIP entries unique.
 fn safe_name(name: &str) -> String {
-    let name: String = name
+    let name: String = crate::safety::plain_file_name(name)
         .chars()
         .take(100)
         .map(|c| {

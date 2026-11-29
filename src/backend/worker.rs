@@ -2077,11 +2077,13 @@ impl Worker {
     /// Cached files only message `id` in any of `chats` uses, read before it
     /// is deleted; an empty list when the archive cannot tell.
     fn files_only_in(&self, chats: &[String], id: &str) -> Vec<std::path::PathBuf> {
-        self.archive.files_only_in(chats, id).unwrap_or_else(|error| {
-            // Keeping the files is the safe side: another message may use them.
-            log::warn!("could not list a deleted message's cached files: {error}");
-            Vec::new()
-        })
+        self.archive
+            .files_only_in(chats, id)
+            .unwrap_or_else(|error| {
+                // Keeping the files is the safe side: another message may use them.
+                log::warn!("could not list a deleted message's cached files: {error}");
+                Vec::new()
+            })
     }
 
     /// Deletes attachment files that belonged to a removed chat or message.
@@ -25243,6 +25245,7 @@ mod chat_removal_tests {
                         poll_votes: Vec::new(),
                         receipts: Vec::new(),
                         sealed_edit: None,
+                        edit_id: None,
                     })
                     .collect(),
                 revoked: Vec::new(),
@@ -26416,6 +26419,45 @@ mod missing_attachment_tests {
         let row = stored(&worker, &other);
         assert!(worker.revoke_here(&row.chat, &row.id));
         assert!(!other.exists());
+    }
+
+    /// A revoke the deleted-messages setting keeps leaves the copy whole:
+    /// its cached file, its original and its kept content stay here.
+    #[test]
+    fn a_kept_revoke_leaves_its_file_and_original() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker.keep_deleted = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let file = cache.join("kept.jpg");
+        std::fs::write(&file, b"jpeg").unwrap();
+        let mut row = receipt_tests::own_message("theirs", 100);
+        row.from_me = false;
+        let mut attachment = media(None, None, None, None);
+        attachment.path = Some(file.clone());
+        row.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: attachment,
+        };
+        worker.archive.insert_message(&row, Some(b"keys")).unwrap();
+        assert!(worker.revoke_here(&row.chat, &row.id));
+        assert!(file.exists(), "the kept copy still shows its file");
+        assert_eq!(
+            worker.archive.raw(&row.chat, &row.id).unwrap().as_deref(),
+            Some(b"keys".as_slice())
+        );
+        let shown = worker.archive.message(&row.chat, &row.id).unwrap().unwrap();
+        assert!(matches!(shown.content, Content::Revoked { kept: Some(_) }));
+        // A later delete for everyone of another copy leaves the file it uses.
+        assert!(
+            worker
+                .archive
+                .files_only_in(&[row.chat.clone()], "other")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(worker.archive.file_in_use(&file), Ok(true)));
     }
 
     #[test]
