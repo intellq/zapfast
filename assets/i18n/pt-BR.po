@@ -5845,8 +5845,8 @@ msgstr "Restaurar"
 msgid "Crop and rotate"
 msgstr "Cortar e girar"
 
-msgid "Dismiss the current action, return from search, Calls or Starred, or close the chat"
-msgstr "Cancelar a ação atual, sair da pesquisa, de Chamadas ou de Com estrela, ou fechar a conversa"
+msgid "Dismiss the current action, return from search, Calls, Starred or Archived, or close the chat"
+msgstr "Cancelar a ação atual, sair da pesquisa, de Chamadas, de Com estrela ou de Arquivadas, ou fechar a conversa"
 
 msgid "Previous / next item in the media viewer"
 msgstr "Item anterior / seguinte no visualizador de mídia"
