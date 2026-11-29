@@ -818,6 +818,15 @@ pub fn call_duration(seconds: u64) -> String {
 
 /// Formats a phone number with a plus sign and country-appropriate grouping.
 pub fn phone(digits: &str) -> String {
+    const E164_MAX_DIGITS: usize = 15;
+    // The crate keeps only 100 compiled patterns, so numbers from many
+    // countries cost a millisecond or more each, every time: the chat list
+    // asks every frame. Starts over when full: a number seen again is
+    // parsed once more.
+    const CACHED_NUMBERS: usize = 4096;
+    static FORMATTED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::LazyLock::new(Default::default);
     let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return String::new();
@@ -825,10 +834,47 @@ pub fn phone(digits: &str) -> String {
     if let Some(formatted) = brazilian_phone(&digits) {
         return formatted;
     }
-    let (country, national) = digits.split_at(country_code_len(&digits).min(digits.len()));
+    if digits.len() > E164_MAX_DIGITS {
+        return grouped(&digits);
+    }
+    let cache = || {
+        FORMATTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(known) = cache().get(&digits) {
+        return known.clone();
+    }
+    let formatted = international_format(&digits).unwrap_or_else(|| grouped(&digits));
+    let mut cache = cache();
+    if cache.len() >= CACHED_NUMBERS {
+        cache.clear();
+    }
+    cache.entry(digits).or_insert(formatted).clone()
+}
+
+/// Reads libphonenumber's metadata on a thread of its own, so the first
+/// number the chat list formats does not wait for it on the interface
+/// thread (about 50 ms in a release build).
+pub fn prepare_phone_formats() {
+    let _ = std::thread::Builder::new()
+        .name("phone-formats".into())
+        .spawn(|| international_format("41791234567"));
+}
+
+fn international_format(digits: &str) -> Option<String> {
+    let number = phonenumber::parse(None, format!("+{digits}")).ok()?;
+    phonenumber::is_valid(&number).then(|| {
+        number
+            .format()
+            .mode(phonenumber::Mode::International)
+            .to_string()
+    })
+}
+
+fn grouped(digits: &str) -> String {
+    let (country, national) = digits.split_at(country_code_len(digits).min(digits.len()));
     let mut out = format!("+{country}");
-    // Approximate national grouping: threes, with the last four together
-    // rather than leaving a lone digit.
     let mut start = 0;
     while start < national.len() {
         let end = match national.len() - start {
@@ -1240,11 +1286,32 @@ mod tests {
     #[test]
     fn phone_numbers_are_grouped() {
         assert_eq!(phone("393331234567"), "+39 333 123 4567");
-        assert_eq!(phone("15551234567"), "+1 555 123 4567");
-        assert_eq!(phone("79161234567"), "+7 916 123 4567");
-        assert_eq!(phone("584241234567"), "+58 424 123 4567");
+        assert_eq!(phone("12125551234"), "+1 212-555-1234");
+        assert_eq!(phone("79161234567"), "+7 916 123-45-67");
+        assert_eq!(phone("584241234567"), "+58 424-1234567");
         assert_eq!(phone("2348031234567"), "+234 803 123 4567");
+        assert_eq!(phone("447911123456"), "+44 7911 123456");
+        assert_eq!(phone("4915123456789"), "+49 1512 3456789");
+        assert_eq!(phone("919876543210"), "+91 98765 43210");
+        assert_eq!(phone("8613812345678"), "+86 138 1234 5678");
+        assert_eq!(phone("41791234567"), "+41 79 123 45 67");
+        assert_eq!(phone("41441234567"), "+41 44 123 45 67");
+        assert_eq!(phone("41800123456"), "+41 800 123 456");
+        assert_eq!(phone("+41 79 123 45 67"), "+41 79 123 45 67");
+        assert_eq!(phone("33612345678"), "+33 6 12 34 56 78");
+        assert_eq!(phone("33142685300"), "+33 1 42 68 53 00");
+        assert_eq!(phone("33899123456"), "+33 899 12 34 56");
+        assert_eq!(phone("262692123456"), "+262 692 12 34 56");
+        assert_eq!(phone("590690123456"), "+590 690 12 34 56");
+        assert_eq!(phone("594694123456"), "+594 694 12 34 56");
+        assert_eq!(phone("596696123456"), "+596 696 12 34 56");
+        assert_eq!(phone("15551234567"), "+1 555 123 4567");
         assert_eq!(phone("97150123456"), "+971 501 234 56");
+        assert_eq!(phone("3361234567"), "+33 612 345 67");
+        assert_eq!(phone("4179123456"), "+41 791 234 56");
+        assert_eq!(phone("1234567890123456"), "+1 234 567 890 123 456");
+        assert_eq!(phone("50481234567"), "+504 8123-4567");
+        assert_eq!(phone("50422345678"), "+504 2234-5678");
         assert_eq!(phone("5511999999999"), "+55 (11) 99999-9999");
         assert_eq!(phone("551140028922"), "+55 (11) 4002-8922");
         assert_eq!(phone("551149508333"), "+55 (11) 4950-8333");

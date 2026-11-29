@@ -328,6 +328,7 @@ fn run() -> eframe::Result<()> {
     });
     let first_run = !dirs.settings_file().exists();
     let mut settings = settings::Settings::load(&dirs.settings_file());
+    zapfast::util::prepare_phone_formats();
     // On the first run, a WhatsApp emoji font already in place turns its
     // option on.
     if first_run && !demo && zapfast::emoji::whatsapp_font_file(&dirs.emoji_font_dir()).is_some() {
