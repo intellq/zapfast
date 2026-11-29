@@ -34,7 +34,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         // Nothing on screen: the strip centres on the current item again the
         // next time the viewer opens, whatever it was left on.
         ctx.data_mut(|data| {
-            data.remove::<(String, String, Option<usize>)>(egui::Id::new("viewer-strip-centred"))
+            data.remove::<(String, String, Option<usize>)>(egui::Id::unique("viewer-strip-centred"))
         });
         return;
     };
@@ -60,10 +60,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // cannot reach the chat behind it. The field and every control over it come
     // from the palette, so the light theme reads as well as the dark one.
     let screen = ctx.content_rect();
-    let area = egui::Area::new(egui::Id::new("image-preview"))
+    let area = egui::Area::new(egui::Id::unique("image-preview"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min);
-    let response = egui::Modal::new(egui::Id::new("image-preview"))
+    let response = egui::Modal::new(egui::Id::unique("image-preview"))
         .area(area)
         .frame(egui::Frame::new().fill(palette.overlay))
         .backdrop_color(palette.shadow)
@@ -567,7 +567,7 @@ fn still(
                 let zoomed = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
                 (pointer, zoomed)
             });
-            let output = egui::ScrollArea::both()
+            let area = egui::ScrollArea::both()
                 .id_salt("image-preview-scroll")
                 .auto_shrink([false, false])
                 // egui drags only on touch screens by default.
@@ -576,100 +576,102 @@ fn still(
                     ..Default::default()
                 })
                 .on_hover_cursor(egui::CursorIcon::Grab)
-                .on_drag_cursor(egui::CursorIcon::Grabbing)
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        canvas.max(size),
-                        Layout::centered_and_justified(egui::Direction::TopDown),
-                        |ui| {
-                            let image_response =
-                                ui.add(image.fit_to_exact_size(size).sense(egui::Sense::click()));
-                            // The same three actions the header offers, on the
-                            // picture itself: copy it, save it, or hand it to
-                            // another app.
-                            let copy_label = crate::i18n::gettext(app.locale, "Copy image");
-                            let save_label = crate::i18n::gettext(app.locale, "Save as…");
-                            let open_label =
-                                crate::i18n::gettext(app.locale, "Open in another app");
-                            let menu_width = crate::ui::widgets::menu_width(
-                                ui,
-                                &[&copy_label, &save_label, &open_label],
-                                true,
-                            )
-                            .max(180.0);
-                            egui::Popup::context_menu(&image_response)
-                                .width(menu_width)
-                                .frame(crate::ui::widgets::menu_frame(&palette))
-                                .show(|ui| {
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Copy),
-                                        &copy_label,
-                                    ) {
-                                        app.actions.push(Action::CopyImage(path.to_owned()));
-                                    }
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Download),
-                                        &save_label,
-                                    ) {
-                                        let name = path
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .unwrap_or("image.png")
-                                            .to_owned();
-                                        app.actions.push(Action::SaveAttachmentAs {
-                                            path: path.to_owned(),
-                                            name,
-                                        });
-                                    }
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::ExternalLink),
-                                        &open_label,
-                                    ) {
-                                        app.actions.push(Action::OpenFile(path.to_owned()));
-                                    }
-                                });
-                            // The justified layout stretches the response over
-                            // the whole stage, so a click is split by where the
-                            // picture is actually drawn: off it is the empty
-                            // field, which closes the viewer like the phone.
-                            let picture = ui
-                                .layout()
-                                .align_size_within_rect(size, image_response.rect);
-                            let pointer = image_response.interact_pointer_pos();
-                            let off_picture = pointer.is_some_and(|pos| !picture.contains(pos));
-                            (
-                                picture,
-                                pointer.filter(|_| image_response.double_clicked() && !off_picture),
-                                image_response.clicked() && off_picture,
-                            )
-                        },
-                    )
-                    .inner
-                });
+                .on_drag_cursor(egui::CursorIcon::Grabbing);
+            // A zoom or double click last frame keeps its point in place.
+            let area = match crate::ui::widgets::take_scroll_offset(ui.ctx(), scroll_id) {
+                Some(anchored) => area.scroll_offset(anchored),
+                None => area,
+            };
+            let output = area.show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    canvas.max(size),
+                    Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        let image_response =
+                            ui.add(image.fit_to_exact_size(size).sense(egui::Sense::click()));
+                        // The same three actions the header offers, on the
+                        // picture itself: copy it, save it, or hand it to
+                        // another app.
+                        let copy_label = crate::i18n::gettext(app.locale, "Copy image");
+                        let save_label = crate::i18n::gettext(app.locale, "Save as…");
+                        let open_label = crate::i18n::gettext(app.locale, "Open in another app");
+                        let menu_width = crate::ui::widgets::menu_width(
+                            ui,
+                            &[&copy_label, &save_label, &open_label],
+                            true,
+                        )
+                        .max(180.0);
+                        egui::Popup::context_menu(&image_response)
+                            .width(menu_width)
+                            .frame(crate::ui::widgets::menu_frame(&palette))
+                            .show(|ui| {
+                                if crate::ui::widgets::menu_item(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::Copy),
+                                    &copy_label,
+                                ) {
+                                    app.actions.push(Action::CopyImage(path.to_owned()));
+                                }
+                                if crate::ui::widgets::menu_item(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::Download),
+                                    &save_label,
+                                ) {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("image.png")
+                                        .to_owned();
+                                    app.actions.push(Action::SaveAttachmentAs {
+                                        path: path.to_owned(),
+                                        name,
+                                    });
+                                }
+                                if crate::ui::widgets::menu_item(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::ExternalLink),
+                                    &open_label,
+                                ) {
+                                    app.actions.push(Action::OpenFile(path.to_owned()));
+                                }
+                            });
+                        // The justified layout stretches the response over
+                        // the whole stage, so a click is split by where the
+                        // picture is actually drawn: off it is the empty
+                        // field, which closes the viewer like the phone.
+                        let picture = ui
+                            .layout()
+                            .align_size_within_rect(size, image_response.rect);
+                        let pointer = image_response.interact_pointer_pos();
+                        let off_picture = pointer.is_some_and(|pos| !picture.contains(pos));
+                        (
+                            picture,
+                            pointer.filter(|_| image_response.double_clicked() && !off_picture),
+                            image_response.clicked() && off_picture,
+                        )
+                    },
+                )
+                .inner
+            });
             let (picture, double_clicked, field_clicked) = output.inner;
             if field_clicked {
                 actions.push(Action::CloseImagePreview);
             }
-            // Stored after the scroll area, which clamps its offset to this
-            // frame's size; the next frame lays out the zoomed size with the
-            // pointed-at pixel still under the pointer.
+            // Handed to the next frame's scroll area, which lays out the
+            // zoomed size with the pointed-at pixel still under the pointer.
             if let Some((pointer, zoomed)) = zoom {
-                let mut scroll = output.state;
-                scroll.offset = crate::image_preview::anchored_offset(
+                let anchored = crate::image_preview::anchored_offset(
                     canvas,
                     size,
                     zoomed,
-                    output.state.offset,
+                    output.state.clamped_offset(),
                     pointer,
                     pointer,
                 );
-                scroll.store(ui.ctx(), scroll_id);
+                crate::ui::widgets::scroll_offset_later(ui.ctx(), scroll_id, anchored);
             }
             // A double click switches between fitting the window and the
             // original size. The original size opens with the clicked point in
@@ -677,16 +679,15 @@ fn still(
             // out the new size.
             if let Some(pos) = double_clicked {
                 if preview.is_fit() {
-                    let mut scroll = output.state;
-                    scroll.offset = crate::image_preview::anchored_offset(
+                    let anchored = crate::image_preview::anchored_offset(
                         canvas,
                         size,
                         texture.size,
-                        output.state.offset,
+                        output.state.clamped_offset(),
                         pos - stage.min,
                         canvas / 2.0,
                     );
-                    scroll.store(ui.ctx(), scroll_id);
+                    crate::ui::widgets::scroll_offset_later(ui.ctx(), scroll_id, anchored);
                     preview.actual_size();
                 } else {
                     preview.fit();
@@ -776,7 +777,7 @@ fn pending(
     let response = ui
         .interact(
             button,
-            egui::Id::new("viewer-pending-download"),
+            egui::Id::unique("viewer-pending-download"),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -790,7 +791,7 @@ fn pending(
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             ui.is_enabled(),
             crate::i18n::gettext(app.locale, "Download").as_ref(),
         )
@@ -859,7 +860,7 @@ fn video(
     // Clicking the frame plays or pauses, as in the bubble. A clip that is not
     // here yet is offered for download instead.
     let response = ui
-        .interact(media, egui::Id::new("viewer-video"), Sense::click())
+        .interact(media, egui::Id::unique("viewer-video"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let downloading = path.is_none()
         && matches!(
@@ -876,7 +877,7 @@ fn video(
         crate::i18n::gettext(app.locale, "Download")
     };
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.as_ref())
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.as_ref())
     });
     theme::reveal_focus(&response);
     if response.clicked() && !downloading {
@@ -975,7 +976,7 @@ fn strip_bar(
     // The key carries the chat as well as the message: ids are scoped to a
     // chat, so the same id in another chat is another item and has to be
     // centred on its own.
-    let centred = egui::Id::new("viewer-strip-centred");
+    let centred = egui::Id::unique("viewer-strip-centred");
     let last: Option<(String, String, Option<usize>)> =
         ui.ctx().data(|data| data.get_temp(centred));
     let key = (chat.to_owned(), current.0.to_owned(), current.1);
@@ -1033,7 +1034,7 @@ fn strip_bar(
                     let label = format!("{} {}", kind, index + 1);
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             ui.is_enabled(),
                             is_current(item),
                             &label,
@@ -1331,7 +1332,7 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
         .inner_margin(Margin::same(20))
         .shadow(palette.modal_shadow());
-    let response = egui::Modal::new(egui::Id::new("sticker-preview"))
+    let response = egui::Modal::new(egui::Id::unique("sticker-preview"))
         .frame(card)
         .backdrop_color(palette.shadow)
         .show(ctx, |ui| {
@@ -1384,7 +1385,7 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
 
 /// Where the sticker preview's favorite button was drawn, for tests.
 pub fn sticker_favorite_id() -> egui::Id {
-    egui::Id::new("sticker-preview-favorite")
+    egui::Id::unique("sticker-preview-favorite")
 }
 
 /// Side of the square a sticker is shown in, shrunk only when the window

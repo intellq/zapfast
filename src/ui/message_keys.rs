@@ -7,7 +7,7 @@ use crate::{
 use egui::{Key, Modifiers};
 
 pub fn list_id(chat: &str) -> egui::Id {
-    egui::Id::new(("message-keyboard-list", chat))
+    egui::Id::unique(("message-keyboard-list", chat))
 }
 
 pub fn rows(messages: &[Message], selecting: bool) -> Vec<usize> {

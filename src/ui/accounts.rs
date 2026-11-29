@@ -20,7 +20,7 @@ const ROW_AVATAR: f32 = 32.0;
 
 /// Stable id of the switcher button, for tests and the demo.
 pub fn button_id() -> egui::Id {
-    egui::Id::new("account-switcher")
+    egui::Id::unique("account-switcher")
 }
 
 /// Our avatar as the switcher's button. A dot on it says another account has
@@ -171,7 +171,7 @@ fn account_row(app: &App, ui: &mut egui::Ui, entry: &Entry) -> Option<RowClick> 
     let sound = ui.interact(avatar, response.id.with("sound"), Sense::click());
     sound.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
+            egui::Role::CheckBox,
             ui.is_enabled(),
             entry.silenced,
             sound_label.as_ref(),
@@ -180,7 +180,7 @@ fn account_row(app: &App, ui: &mut egui::Ui, entry: &Entry) -> Option<RowClick> 
     theme::reveal_focus(&response);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::RadioButton,
+            egui::Role::RadioButton,
             ui.is_enabled(),
             entry.current,
             row_label(app, entry),
@@ -384,7 +384,7 @@ pub fn corner(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let inset = theme::traffic_light_inset(ctx);
-    egui::Area::new(egui::Id::new("account-switcher-corner"))
+    egui::Area::new(egui::Id::unique("account-switcher-corner"))
         .anchor(Align2::LEFT_TOP, vec2(14.0 + inset, 12.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {

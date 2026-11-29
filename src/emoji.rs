@@ -158,7 +158,7 @@ pub fn use_whatsapp(ctx: &egui::Context, wanted: bool, own: &Path) -> bool {
         slot.is_some()
     };
     if USE_WHATSAPP.swap(active, Ordering::Relaxed) != active {
-        ctx.data_mut(|data| data.remove::<Cache>(egui::Id::new("emoji-cache")));
+        ctx.data_mut(|data| data.remove::<Cache>(egui::Id::unique("emoji-cache")));
         ctx.request_repaint();
     }
     active
@@ -405,7 +405,7 @@ struct Cache(Arc<Mutex<HashMap<String, Option<TextureHandle>>>>);
 
 fn texture(ctx: &egui::Context, cluster: &str) -> Option<TextureHandle> {
     let cache: Cache = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Cache>(egui::Id::new("emoji-cache"))
+        data.get_temp_mut_or_default::<Cache>(egui::Id::unique("emoji-cache"))
             .clone()
     });
     let mut map = cache

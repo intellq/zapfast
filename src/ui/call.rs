@@ -297,7 +297,7 @@ fn card(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
     let video = answerable && call.video;
     let card_width = if video { CARD_WIDTH_VIDEO } else { CARD_WIDTH };
     let mut actions = Vec::new();
-    egui::Area::new(egui::Id::new(CARD))
+    egui::Area::new(egui::Id::unique(CARD))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::LEFT_BOTTOM, vec2(16.0, -16.0))
         .show(ctx, |ui| {
@@ -1683,7 +1683,11 @@ impl Body<'_> {
             egui::StrokeKind::Inside,
         );
         // Clicks on the panel stay on it.
-        ui.interact(panel, egui::Id::new(WINDOW).with("devices"), Sense::click());
+        ui.interact(
+            panel,
+            egui::Id::unique(WINDOW).with("devices"),
+            Sense::click(),
+        );
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(panel.shrink2(vec2(14.0, 10.0)))
@@ -1935,7 +1939,7 @@ fn control(
     };
     // A painted control is invisible to a screen reader unless it says what it is; the shared icon
     // buttons register the same way, and a disabled one is reported as disabled rather than missing.
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     response.on_hover_text(tooltip)
 }
 

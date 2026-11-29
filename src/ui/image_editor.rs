@@ -44,7 +44,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let mut actions = Vec::new();
     let mut change = None;
-    egui::Area::new(egui::Id::new("picture-editor"))
+    egui::Area::new(egui::Id::unique("picture-editor"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -68,7 +68,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             // into pixels before it is applied.
             let moving = ui.interact(
                 to_screen(edit.crop, picture, scale),
-                ui.id().with("crop-inside"),
+                ui.scope_id().with("crop-inside"),
                 Sense::drag(),
             );
             if moving.dragged() {
@@ -84,7 +84,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             for (edge, at) in handles(to_screen(edit.crop, picture, scale)) {
                 let grip = Rect::from_center_size(at, Vec2::splat(GRIP));
                 let response = ui
-                    .interact(grip, ui.id().with(("crop-edge", edge as u8)), Sense::drag())
+                    .interact(
+                        grip,
+                        ui.scope_id().with(("crop-edge", edge as u8)),
+                        Sense::drag(),
+                    )
                     .on_hover_cursor(cursor(edge));
                 if response.dragged() {
                     let delta = response.drag_delta() / scale;
@@ -127,7 +131,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         &keep,
                     );
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new("picture-keep-control"), response.id)
+                        data.insert_temp(egui::Id::unique("picture-keep-control"), response.id)
                     });
                     if response.clicked() {
                         actions.push(Action::ApplyPictureEdit);

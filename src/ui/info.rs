@@ -118,7 +118,7 @@ pub fn show_overlay(app: &mut App, ctx: &egui::Context, region: Rect) {
 /// Whether the panel was docked (`true`) or laid over the chat (`false`)
 /// this frame, for interaction tests.
 pub fn docked_id() -> egui::Id {
-    egui::Id::new("chat-info-docked")
+    egui::Id::unique("chat-info-docked")
 }
 
 /// The panel's contents. Over a narrow conversation (`overlay`) an item
@@ -197,7 +197,7 @@ fn header(
 
 /// Where the pane header's edge was last drawn, for layout tests.
 pub(crate) fn header_edge_id() -> egui::Id {
-    egui::Id::new("info-header-edge")
+    egui::Id::unique("info-header-edge")
 }
 
 /// What the overview shows of the chat, read once per frame from the chat
@@ -411,7 +411,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(buffer)
-                                    .id(egui::Id::new(salt))
+                                    .id(egui::Id::unique(salt))
                                     .hint_text(
                                         egui::RichText::new(hint)
                                             .color(palette.dim)
@@ -421,7 +421,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                                     .text_color(palette.text)
                                     .frame(Frame::NONE)
                                     .desired_width(108.0)
-                                    .horizontal_align(align)
+                                    .align(egui::Align2([align, egui::Align::TOP]))
                                     .layouter(&mut layouter),
                             )
                         });
@@ -550,7 +550,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
             let can_change = changeable && !saving && !app.anonymous();
             let response = ui.interact(
                 drawn.rect.expand2(vec2(8.0, 4.0)),
-                egui::Id::new(("disappearing-timer-control", id)),
+                egui::Id::unique(("disappearing-timer-control", id)),
                 if can_change {
                     Sense::click()
                 } else {
@@ -562,9 +562,8 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
             } else {
                 response
             };
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, can_change, text)
-            });
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_change, text));
             // Keyboard focus shows the same way the media row's does.
             theme::reveal_focus(&response);
             theme::focus_outline(ui, response.id, drawn.rect.expand2(vec2(8.0, 4.0)), 6.0);
@@ -872,9 +871,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, id: &str, window: f32, photo: f32) 
                     egui::vec2(ui.available_width(), row_height),
                     egui::Sense::click(),
                 );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
-                });
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
                 if ui.is_rect_visible(rect) {
                     if response.hovered() {
                         ui.painter().rect_filled(rect, 6.0, palette.surface_hover);
@@ -984,9 +981,8 @@ fn common_groups(app: &mut App, ui: &mut egui::Ui, person: &str, groups: &[(Stri
                     focused |= response.gained_focus();
                     theme::reveal_focus(&response);
                     theme::focus_outline(ui, response.id, rect, 6.0);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
-                    });
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
                     if ui.is_rect_visible(rect) {
                         if response.hovered() {
                             ui.painter().rect_filled(rect, 6.0, palette.surface_hover);
@@ -1062,7 +1058,7 @@ fn media_row(app: &mut App, ui: &mut egui::Ui, chat: &str, overlay: bool) {
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, 6.0);
     let title = media_title(app);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &title));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             // The label sits on the panel's margin, in line with the members
@@ -1330,7 +1326,7 @@ fn media_cell(
         } else {
             crate::i18n::gettext(app.locale, "Photo")
         };
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{what}, {stamp}"))
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{what}, {stamp}"))
     });
     if ui.is_rect_visible(rect) {
         if !thumbnail(ui, &palette, rect, message, uri) {
@@ -1527,7 +1523,7 @@ fn item_row(
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{title}, {detail}"))
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title}, {detail}"))
     });
     if ui.is_rect_visible(rect) {
         if response.hovered() {
@@ -1635,12 +1631,12 @@ fn block_button(app: &mut App, ui: &mut egui::Ui, id: &str) {
 }
 
 pub fn group_name_button_id() -> egui::Id {
-    egui::Id::new("group-name-edit")
+    egui::Id::unique("group-name-edit")
 }
 
 /// Where the group photo that opens its menu was drawn, for interaction tests.
 pub fn group_photo_id() -> egui::Id {
-    egui::Id::new("group-photo")
+    egui::Id::unique("group-photo")
 }
 
 /// The group's big photo, which opens a menu to change or remove it.
@@ -1701,7 +1697,7 @@ fn linked_text(
     // Register the emoji placements so a copy restores the original sequences.
     if let Some(rows) = ui.ctx().data(|data| {
         data.get_temp::<std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>>(
-            egui::Id::new("copy-rows"),
+            egui::Id::unique("copy-rows"),
         )
     }) {
         rows.lock()
@@ -1768,7 +1764,7 @@ fn group_name_field(app: &App, ui: &mut egui::Ui, draft: &mut String) -> Option<
                         // WhatsApp refuses longer names.
                         .char_limit(crate::model::GROUP_NAME_LIMIT)
                         .desired_width(width - 20.0)
-                        .horizontal_align(align)
+                        .align(egui::Align2([align, egui::Align::TOP]))
                         .layouter(&mut layouter),
                 )
             });
@@ -1815,7 +1811,7 @@ fn group_name_field(app: &App, ui: &mut egui::Ui, draft: &mut String) -> Option<
 
 /// The group name editor's text field.
 pub fn group_name_field_id() -> egui::Id {
-    egui::Id::new("group-name-field")
+    egui::Id::unique("group-name-field")
 }
 
 #[cfg(test)]

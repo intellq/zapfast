@@ -36,12 +36,12 @@ impl Overlay {
     /// The layer the overlay is drawn on: its `Modal` or `Area` id.
     fn layer(&self) -> Id {
         match self {
-            Self::Dialog(_) => Id::new("dialog"),
-            Self::Viewer => Id::new("image-preview"),
-            Self::Editor => Id::new("picture-editor"),
-            Self::Sticker => Id::new("sticker-preview"),
-            Self::Reactions => Id::new("reaction-picker"),
-            Self::Picker => Id::new("picker"),
+            Self::Dialog(_) => Id::unique("dialog"),
+            Self::Viewer => Id::unique("image-preview"),
+            Self::Editor => Id::unique("picture-editor"),
+            Self::Sticker => Id::unique("sticker-preview"),
+            Self::Reactions => Id::unique("reaction-picker"),
+            Self::Picker => Id::unique("picker"),
         }
     }
 
@@ -56,7 +56,9 @@ impl Overlay {
     /// cropper's "Keep this crop", so Enter keeps the crop as it always has.
     fn entry(&self, ctx: &egui::Context) -> Option<Id> {
         match self {
-            Self::Editor => ctx.data(|data| data.get_temp::<Id>(Id::new("picture-keep-control"))),
+            Self::Editor => {
+                ctx.data(|data| data.get_temp::<Id>(Id::unique("picture-keep-control")))
+            }
             _ => None,
         }
     }
@@ -79,19 +81,19 @@ struct Opened {
 }
 
 fn opened_id() -> Id {
-    Id::new("overlay-focus")
+    Id::unique("overlay-focus")
 }
 
 /// The opener focus went back to as its overlay closed, taken again in
 /// the pass after.
 fn returned_id() -> Id {
-    Id::new("overlay-returned")
+    Id::unique("overlay-returned")
 }
 
 /// Where a menu the keys opened hands focus back as it closes, and what
 /// had focus in it: noted for an overlay its item opens (`hand_back`).
 fn handed_back_id() -> Id {
-    Id::new("overlay-handed-back")
+    Id::unique("overlay-handed-back")
 }
 
 fn current(app: &App) -> Option<Overlay> {

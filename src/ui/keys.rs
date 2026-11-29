@@ -43,7 +43,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     }
     let message_list_owns_keys = super::message_keys::handle(app, ctx);
     let editing_text = ctx.text_edit_focused();
-    let composer_focused = ctx.memory(|memory| memory.has_focus(egui::Id::new("composer-text")));
+    let composer_focused = ctx.memory(|memory| memory.has_focus(egui::Id::unique("composer-text")));
     // Home/End (and Ctrl+End) keep moving the text cursor in a non-empty
     // field, as ↑ keeps its normal meaning outside an empty composer.
     let home_end_allowed = !editing_text || (composer_focused && app.composer.is_empty());
@@ -134,8 +134,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     });
     // Escape cancels the topmost state. Menus handle Escape themselves.
     let menu_open = egui::Popup::is_any_open(ctx);
-    let search_focused = ctx.memory(|memory| memory.has_focus(egui::Id::new("chat-search")));
-    let composer_focused = ctx.memory(|memory| memory.has_focus(egui::Id::new("composer-text")));
+    let search_focused = ctx.memory(|memory| memory.has_focus(egui::Id::unique("chat-search")));
+    let composer_focused = ctx.memory(|memory| memory.has_focus(egui::Id::unique("composer-text")));
     if app.chat_view()
         && app.selection.as_ref().is_some_and(|(chat, selected)| {
             app.open_chat.as_ref() == Some(chat) && !selected.is_empty()
@@ -577,7 +577,8 @@ fn editor_keys(app: &mut App, ctx: &egui::Context) {
         .memory(|memory| memory.focused())
         .and_then(|id| ctx.read_response(id))
         .is_some_and(|response| {
-            response.sense.is_focusable() && response.layer_id.id == egui::Id::new("picture-editor")
+            response.sense.is_focusable()
+                && response.layer_id.id == egui::Id::unique("picture-editor")
         });
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
@@ -1166,7 +1167,7 @@ mod tests {
         assert!(matches!(app.actions.as_slice(), [Action::ClearPending]));
         app.actions.clear();
         app.pending.clear();
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("composer-text")));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
         escape(&mut app, &ctx);
         assert!(
             matches!(app.actions.as_slice(), [Action::CloseInfo]),
@@ -1853,7 +1854,7 @@ mod tests {
                 },
                 |ui| {
                     let field =
-                        egui::TextEdit::singleline(&mut text).id(egui::Id::new("composer-text"));
+                        egui::TextEdit::singleline(&mut text).id(egui::Id::unique("composer-text"));
                     let response = ui.add(field);
                     if frame == 0 {
                         response.request_focus();
@@ -1900,7 +1901,7 @@ mod tests {
                 },
                 |ui| {
                     let field =
-                        egui::TextEdit::singleline(&mut text).id(egui::Id::new("composer-text"));
+                        egui::TextEdit::singleline(&mut text).id(egui::Id::unique("composer-text"));
                     let response = ui.add(field);
                     if frame == 0 {
                         response.request_focus();
@@ -1914,7 +1915,7 @@ mod tests {
         assert!(survived);
         assert!(app.actions.is_empty());
         // A dialog does too.
-        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new("composer-text")));
+        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::unique("composer-text")));
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
         app.dialog = Some(Dialog::Shortcuts);
         assert!(press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE));

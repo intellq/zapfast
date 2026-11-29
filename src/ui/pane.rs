@@ -34,7 +34,7 @@ const ROW_HEIGHT: f32 = 60.0;
 const LEAD: usize = 18;
 
 fn field_id() -> egui::Id {
-    egui::Id::new("chat-message-search")
+    egui::Id::unique("chat-message-search")
 }
 
 /// Docks the pane when there is room, before the conversation is laid out.
@@ -107,7 +107,7 @@ pub(super) fn docked(
     let palette = app.palette;
     let max = (region.width() - conversation_min).clamp(min, MAX_WIDTH);
     let wanted = wanted.clamp(min, max);
-    let id = egui::Id::new(id);
+    let id = egui::Id::unique(id);
     // egui would remember a width a narrow window squeezed; the saved width
     // is the reader's, so it comes back when the window widens again.
     ui.ctx()
@@ -143,7 +143,7 @@ pub(super) fn overlay(
     let palette = app.palette;
     let width = width.max(MIN_WIDTH).min(region.width());
     let rect = Rect::from_min_max(pos2(region.right() - width, region.top()), region.max);
-    egui::Area::new(egui::Id::new(id))
+    egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .constrain(false)
@@ -418,7 +418,7 @@ fn day_chip(app: &mut App, ui: &mut egui::Ui, palette: &Palette, day: Date) {
         let change = crate::i18n::gettext(app.locale, "Filter by date");
         chip.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
+                egui::Role::Button,
                 true,
                 format!("{change}: {}", util::long_date(app.locale, day)),
             )
@@ -442,7 +442,7 @@ fn day_chip(app: &mut App, ui: &mut egui::Ui, palette: &Palette, day: Date) {
 
 /// The day filter floats under its icon and closes on a click elsewhere.
 fn calendar_popup(app: &mut App, ui: &egui::Ui, palette: &Palette, button: Rect) {
-    let id = egui::Id::new("chat-search-calendar");
+    let id = egui::Id::unique("chat-search-calendar");
     let width = CELL * 7.0 + 24.0;
     let screen = ui.ctx().content_rect();
     let x = button
@@ -557,7 +557,7 @@ fn month_grid(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         let future = date > today;
         let response = ui.interact(
             cell,
-            egui::Id::new(("chat-search-day", month.year(), month.month(), day)),
+            egui::Id::unique(("chat-search-day", month.year(), month.month(), day)),
             if future {
                 Sense::hover()
             } else {
@@ -571,7 +571,7 @@ fn month_grid(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         theme::focus_outline(ui, response.id, cell.shrink(1.0), CELL / 2.0);
         let label = util::long_date(app.locale, date);
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, !future, selected, &label)
+            egui::WidgetInfo::selected(egui::Role::Button, !future, selected, &label)
         });
         let radius = CELL / 2.0 - 1.0;
         if selected {
@@ -671,7 +671,7 @@ fn hit_row(
             Some(who) => format!("{stamp}, {who}: {line}"),
             None => format!("{stamp}, {line}"),
         };
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, text)
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, text)
     });
     if ui.is_rect_visible(rect) {
         // Highlighted like a chat-list row; the cards keep hits apart, so

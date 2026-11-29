@@ -27,16 +27,12 @@ impl Line {
     pub fn paint(&self, ui: &Ui, pos: egui::Pos2, fallback: Color32) {
         let response = ui.interact(
             Rect::from_min_size(pos, self.size()),
-            ui.id()
+            ui.scope_id()
                 .with(("painted-text", pos.x.to_bits(), pos.y.to_bits())),
             Sense::hover(),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Label,
-                ui.is_enabled(),
-                &self.accessible_text,
-            )
+            egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &self.accessible_text)
         });
         ui.painter().galley(pos, self.galley.clone(), fallback);
         emoji::paint(ui, &self.galley, pos, &self.placements);
@@ -189,8 +185,7 @@ pub fn scrolling_text(
         vec2(line.size().x.min(width), line.size().y),
         Sense::hover(),
     );
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     let overflow = line.size().x - rect.width();
     // The clock starts when this text shows here, and again whenever it was
     // missing from the previous pass (the view closed, or the text changed).
@@ -267,12 +262,11 @@ pub fn selectable_rich_text(
     let width = ui.available_width().max(1.0);
     let line = line(ui, text, font, color, width, 1);
     let (rect, response) = ui.allocate_exact_size(line.size(), Sense::CLICK | Sense::DRAG);
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     // Register emoji placements so copied text restores the original sequences.
     if let Some(rows) = ui.ctx().data(|data| {
         data.get_temp::<std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>>(
-            egui::Id::new("copy-rows"),
+            egui::Id::unique("copy-rows"),
         )
     }) {
         rows.lock()
@@ -338,9 +332,7 @@ pub fn clickable_avatar(
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, size / 2.0);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(rect) {
         paint_avatar(ui, palette, rect, name, id, picture);
     }
@@ -503,6 +495,23 @@ pub fn unread_indicator(
     }
 }
 
+/// Moves the scroll area `id` to `offset` the next time it is shown, where
+/// it takes [`take_scroll_offset`]. egui keeps the offset inside
+/// `scroll_area::State` and sets it only through the area's builder.
+pub fn scroll_offset_later(ctx: &egui::Context, id: egui::Id, offset: Vec2) {
+    ctx.data_mut(|data| data.insert_temp(pending_offset_id(id), offset));
+}
+
+/// The offset [`scroll_offset_later`] asked the scroll area `id` to move to,
+/// once.
+pub fn take_scroll_offset(ctx: &egui::Context, id: egui::Id) -> Option<Vec2> {
+    ctx.data_mut(|data| data.remove_temp::<Vec2>(pending_offset_id(id)))
+}
+
+fn pending_offset_id(id: egui::Id) -> egui::Id {
+    id.with("pending-offset")
+}
+
 /// The height of a dialog's scrolling body: it grows with the content until
 /// the whole dialog takes the window's height less a margin, up to a cap, and
 /// then scrolls. Poll results set the measure; give the scroll area this as
@@ -548,9 +557,7 @@ pub fn submenu<R>(
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
     theme::reveal_focus(&response);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let open = egui::Popup::is_id_open(
         ui.ctx(),
         egui::containers::menu::SubMenu::id_from_widget_id(response.id),
@@ -617,7 +624,7 @@ pub fn menu_item_enabled(
     );
     theme::reveal_focus(&response);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled && ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled && ui.is_enabled(), label)
     });
     if ui.is_rect_visible(rect) {
         if response.hovered() && enabled {
@@ -786,8 +793,7 @@ pub fn search_field(
             .text_color(palette.text)
             .frame(egui::Frame::NONE)
             .desired_width(field_rect.width())
-            .vertical_align(Align::Center)
-            .horizontal_align(align)
+            .align(egui::Align2([align, Align::Center]))
             .layouter(&mut layouter),
     );
     theme::focus_outline(ui, response.id, rect, height / 2.0);
@@ -984,7 +990,7 @@ pub fn setting_row(
 /// Where [`setting_row`] leaves the height of the row's text, for a control
 /// that stacks several widgets and centres them against it.
 pub fn setting_row_text_height() -> egui::Id {
-    egui::Id::new("setting-row-text-height")
+    egui::Id::unique("setting-row-text-height")
 }
 
 pub fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
@@ -1388,12 +1394,7 @@ pub fn dotted_chip(
         } else {
             label.to_owned()
         };
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

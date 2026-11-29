@@ -45,12 +45,10 @@ pub const LOOP_FRAME: Duration = Duration::from_micros(33_333);
 
 /// Asks for the next frame of a looping decorative animation a
 /// [`LOOP_FRAME`] after this one, or a [`STEP`] while a screen reader is
-/// attached. egui takes its predicted frame time off every delay, which
-/// would leave 60 Hz's worth, so it is added back first.
+/// attached.
 #[track_caller]
 pub fn request_loop_frame(ctx: &egui::Context) {
-    let predicted = ctx.input(|input| Duration::try_from_secs_f32(input.predicted_dt));
-    request_frame_after(ctx, LOOP_FRAME + predicted.unwrap_or_default());
+    request_frame_after(ctx, LOOP_FRAME);
 }
 
 /// Like [`request_frame`], for an animation that already waits `delay`
@@ -78,7 +76,7 @@ pub fn egui_spinner(ui: &mut egui::Ui) -> egui::Response {
     // The same size, node and stroke as `egui::Spinner`, but stepped.
     let size = ui.style().spacing.interact_size.y;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
+    response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
     if ui.is_rect_visible(rect) {
         request_frame(ui.ctx());
         let color = ui.visuals().strong_text_color();
@@ -151,10 +149,9 @@ pub(crate) mod tests {
         panic!("egui kept asking for frames");
     }
 
-    /// egui subtracts its predicted frame time, 1/60 s by default, from
-    /// every delay: a step is asked for as about 83 ms.
+    /// A delay of one step: egui waits as long as it is asked to.
     fn is_a_step(delay: Duration) -> bool {
-        delay > Duration::from_millis(75) && delay <= STEP
+        delay == STEP
     }
 
     #[test]
@@ -198,13 +195,12 @@ pub(crate) mod tests {
             })
             .0
         };
-        let predicted = Duration::from_secs_f32(1.0 / 60.0);
         // Without a reader every delay is what was asked for.
-        assert_eq!(timed(false, 33), Duration::from_millis(33) - predicted);
-        assert_eq!(timed(false, 150), Duration::from_millis(150) - predicted);
+        assert_eq!(timed(false, 33), Duration::from_millis(33));
+        assert_eq!(timed(false, 150), Duration::from_millis(150));
         assert!(is_a_step(timed(true, 33)), "{:?}", timed(true, 33));
         // A slower animation keeps its own pace.
-        assert_eq!(timed(true, 150), Duration::from_millis(150) - predicted);
+        assert_eq!(timed(true, 150), Duration::from_millis(150));
     }
 
     /// Schedules passes the way eframe does, the next one `repaint_delay`

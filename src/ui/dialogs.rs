@@ -18,7 +18,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
         .inner_margin(Margin::same(22))
         .shadow(palette.modal_shadow());
-    let response = egui::Modal::new(egui::Id::new("dialog"))
+    let response = egui::Modal::new(egui::Id::unique("dialog"))
         .frame(frame)
         .backdrop_color(palette.shadow)
         .show(ctx, |ui| {
@@ -263,7 +263,7 @@ fn interactive_option(
     };
     let response = ui.interact(rect, id, sense);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &option.title)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &option.title)
     });
     ui.ctx().data_mut(|data| data.insert_temp(id, rect));
     if ui.is_enabled() && (response.hovered() || response.has_focus()) {
@@ -424,7 +424,7 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let width = ui.available_width();
-    let field = egui::Id::new("new-chat-search");
+    let field = egui::Id::unique("new-chat-search");
     let open_first = !app.new_chat_search.trim().is_empty()
         && ui.memory(|memory| memory.has_focus(field))
         && ui.input_mut(|input| super::keys::take_plain(input, egui::Key::Enter));
@@ -547,7 +547,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, from_chat: &str, messages: &[String
     let search = super::widgets::search_field(
         ui,
         &palette,
-        egui::Id::new("forward-search"),
+        egui::Id::unique("forward-search"),
         &mut app.forward_search,
         tr("Search chats"),
         width,
@@ -759,9 +759,8 @@ fn choice_circle(
         Sense::hover()
     };
     let response = ui.allocate_rect(rect, sense);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, checked, label));
     if ui.is_rect_visible(rect) {
         let fade = |color: egui::Color32| {
             if enabled {
@@ -1270,7 +1269,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut draft.emojis)
-                    .id(egui::Id::new("sticker-maker-emojis"))
+                    .id(egui::Id::unique("sticker-maker-emojis"))
                     .hint_text(
                         egui::RichText::new(crate::i18n::gettext(
                             locale,
@@ -1747,7 +1746,7 @@ fn pair_with_phone(app: &mut App, ui: &mut egui::Ui) {
         palette.secondary,
     );
     ui.add_space(4.0);
-    let id = egui::Id::new("pair-phone");
+    let id = egui::Id::unique("pair-phone");
     let submit = ui.memory(|memory| memory.has_focus(id))
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let field = Frame::new()
@@ -1844,7 +1843,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
     macro_rules! edit {
         ($buffer:expr, $salt:literal, $hint:expr, $width:expr) => {
             egui::TextEdit::singleline($buffer)
-                .id(egui::Id::new($salt))
+                .id(egui::Id::unique($salt))
                 .hint_text(
                     egui::RichText::new($hint)
                         .color(palette.dim)
@@ -1895,7 +1894,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
                         tr("First name"),
                         half
                     )
-                    .horizontal_align(first_align)
+                    .align(egui::Align2([first_align, egui::Align::TOP]))
                     .layouter(&mut layouter),
                 )
             });
@@ -1907,7 +1906,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
                         tr("Surname"),
                         half
                     )
-                    .horizontal_align(last_align)
+                    .align(egui::Align2([last_align, egui::Align::TOP]))
                     .layouter(&mut layouter),
                 )
             });
@@ -2029,7 +2028,7 @@ pub(super) fn disappearing_timer_row(
 /// Where the disappearing-message timer row was drawn, for tests: what it
 /// said and where it landed, and nothing at all when no row was drawn.
 pub fn disappearing_timer_id() -> egui::Id {
-    egui::Id::new("disappearing-timer")
+    egui::Id::unique("disappearing-timer")
 }
 
 /// The timer row as drawn, for tests.
@@ -2054,9 +2053,7 @@ pub(super) fn danger_button(ui: &mut egui::Ui, app: &mut App, label: &str) -> eg
     // puts it in the main cycle.
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(rect) {
         let fill = if response.hovered() {
             palette.danger.gamma_multiply(0.85)
@@ -2101,7 +2098,7 @@ mod tests {
                 |ui| {
                     let mut row_ui = egui::Ui::new(
                         ui.ctx().clone(),
-                        egui::Id::new("timer-row-test"),
+                        egui::Id::unique("timer-row-test"),
                         egui::UiBuilder::new().max_rect(bounds),
                     );
                     *slot.borrow_mut() = Some(super::disappearing_timer_row(

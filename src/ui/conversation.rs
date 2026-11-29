@@ -209,9 +209,8 @@ fn pin_banner(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
         .replace("{index}", &(shown + 1).to_string())
         .replace("{count}", &rows.len().to_string())
         .replace("{text}", &row.text);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &described)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &described));
     if response.clicked() {
         app.actions.push(Action::OpenMessage {
             chat: chat.id.clone(),
@@ -224,7 +223,7 @@ fn pin_banner(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
 
 /// Where the pin line keeps the id of the pin it shows, per chat.
 fn pin_cursor_id(chat: &str) -> egui::Id {
-    egui::Id::new(("pin-cursor", chat))
+    egui::Id::unique(("pin-cursor", chat))
 }
 
 fn empty(app: &mut App, ui: &mut egui::Ui) {
@@ -400,7 +399,11 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     })
                     .response;
                 let block = ui
-                    .interact(block.rect, ui.id().with("chat-header-info"), Sense::click())
+                    .interact(
+                        block.rect,
+                        ui.scope_id().with("chat-header-info"),
+                        Sense::click(),
+                    )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if block.clicked() {
                     app.actions.push(Action::OpenInfo(chat.id.clone()));
@@ -659,17 +662,17 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
 
 /// Where the chat header was last laid out, for the panes beside it.
 pub(crate) fn header_rect_id() -> egui::Id {
-    egui::Id::new("conversation-header")
+    egui::Id::unique("conversation-header")
 }
 
 /// Where a narrow window's Back was laid out, for interaction tests.
 pub(crate) fn back_button_id() -> egui::Id {
-    egui::Id::new("conversation-back")
+    egui::Id::unique("conversation-back")
 }
 
 /// Where the conversation header's row was laid out, for layout tests.
 pub(crate) fn header_row_id() -> egui::Id {
-    egui::Id::new("conversation-header-row")
+    egui::Id::unique("conversation-header-row")
 }
 
 /// Chat-header subtitle.
@@ -1056,7 +1059,7 @@ fn emoji_suggestions(app: &mut App, ui: &mut egui::Ui, field: egui::Id) {
 /// Where the chosen member's row was drawn, for interaction tests.
 #[cfg(test)]
 pub(crate) fn mention_row_test_id() -> egui::Id {
-    egui::Id::new("mention-selected-row")
+    egui::Id::unique("mention-selected-row")
 }
 
 /// How many members the mention list shows before it scrolls.
@@ -1108,7 +1111,7 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
 
     // The list draws only the rows in view, so a row the keys pick off screen
     // cannot scroll itself in: the list scrolls to it instead.
-    let offset_id = egui::Id::new("mention-members-offset");
+    let offset_id = egui::Id::unique("mention-members-offset");
     let pointer_moved = ui.input(|input| input.pointer.is_moving());
 
     let list = widgets::raised(ui, &palette, suggestion_frame(&palette), |ui| {
@@ -1226,7 +1229,7 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
                 }
             }
         });
-        ui.data_mut(|data| data.insert_temp(offset_id, output.state.offset.y));
+        ui.data_mut(|data| data.insert_temp(offset_id, output.state.clamped_offset().y));
     });
     ui.ctx()
         .data_mut(|data| data.insert_temp(suggestion_list_id(), list.response.rect));
@@ -1407,7 +1410,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             {
                 link_strip(ui, &palette, link, &mut app.actions);
             }
-            let id = egui::Id::new("composer-text");
+            let id = egui::Id::unique("composer-text");
             let has_focus = ui.memory(|memory| memory.has_focus(id));
             let enter_sends = app.settings.enter_sends;
             let (typed_colon, typed_at) = ui.input(|input| {
@@ -1578,6 +1581,10 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                             .min_scrolled_height(text_height)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                // egui 0.37 gives a text field at least a widget's height
+                                // and centres the text in it, which put the draft between
+                                // pixels; the row is sized from the text itself.
+                                ui.spacing_mut().interact_size.y = 0.0;
                                 // Keep emoji in the buffer so character offsets match, then
                                 // paint their color bitmaps over the transparent glyphs.
                                 let mut clusters: Vec<(usize, usize, String)> = Vec::new();
@@ -1629,11 +1636,11 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     .text_color(palette.text)
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
-                                    .horizontal_align(if composer_rtl {
+                                    .align(egui::Align2([if composer_rtl {
                                         Align::RIGHT
                                     } else {
                                         Align::LEFT
-                                    })
+                                    }, egui::Align::TOP]))
                                     .return_key(if enter_sends {
                                         Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                                     } else {
@@ -2075,7 +2082,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     // grows or shrinks, lay the frame out again so it never shows the field
     // hanging below the window or a gap above it for a frame.
     let height = shown.response.rect.height();
-    let height_id = egui::Id::new("composer-panel-height");
+    let height_id = egui::Id::unique("composer-panel-height");
     let previous = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<f32>(height_id);
         data.insert_temp(height_id, height);
@@ -2115,19 +2122,19 @@ const PLUS_EDGE: f32 = 34.0;
 /// Where the composer's text was painted in the frame's last pass, for
 /// layout tests.
 pub(crate) fn composer_text_id() -> egui::Id {
-    egui::Id::new("composer-text-rect")
+    egui::Id::unique("composer-text-rect")
 }
 
 /// Where the composer's rounded field was drawn, for layout tests.
 pub(crate) fn composer_pill_id() -> egui::Id {
-    egui::Id::new("composer-pill")
+    egui::Id::unique("composer-pill")
 }
 
 /// The open chat's message list scroll offset and viewport height, as
 /// `(offset.y, height)`, as of its last frame: for tests that need them
 /// precisely. `App::at_bottom` covers ordinary UI checks.
 pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
-    egui::Id::new(("message-scroll-metrics", chat))
+    egui::Id::unique(("message-scroll-metrics", chat))
 }
 
 /// How far below the top of a composer text row the middle of its ink sits,
@@ -2287,7 +2294,7 @@ fn unsent_voice_strip(app: &mut App, ui: &mut egui::Ui, samples: usize) {
                 );
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new("unsent-voice-discard"), button.rect)
+                    data.insert_temp(egui::Id::unique("unsent-voice-discard"), button.rect)
                 });
                 if button.clicked() {
                     app.actions.push(Action::DiscardUnsentVoice);
@@ -2388,7 +2395,7 @@ fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
 
 /// Where the reply strip was drawn, for layout tests.
 pub(crate) fn reply_strip_id() -> egui::Id {
-    egui::Id::new("reply-strip")
+    egui::Id::unique("reply-strip")
 }
 
 /// The preview of the composer's first link, with a button that sends the
@@ -2987,7 +2994,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     let scroll_state = egui::scroll_area::State::load(ui.ctx(), scroll_id);
     // The list has not been shown before: it starts at the top.
     let first_show = scroll_state.is_none();
-    let offset = scroll_state.map_or(0.0, |state| state.offset.y);
+    let offset = scroll_state.map_or(0.0, |state| state.clamped_offset().y);
     // A keyboard scroll under way stops for a jump to a message, for the
     // reaction bar, which holds the view still, and for a wheel or trackpad
     // turn over the message list, before it takes another step.
@@ -3031,6 +3038,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
         })
         .flatten();
     let scroll = egui::ScrollArea::vertical();
+    // Rows above the view that changed height last pass moved it here.
+    let scroll = match super::widgets::take_scroll_offset(ui.ctx(), scroll_id) {
+        Some(kept) => scroll.vertical_scroll_offset(kept.y),
+        None => scroll,
+    };
     let scroll = if let Some(offset) = selection_offset {
         scroll.vertical_scroll_offset(offset)
     } else {
@@ -3069,7 +3081,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             // selection interactions remain in front of the background.
             let background = ui.interact(
                 viewport,
-                ui.id().with(("message-background", &chat.id)),
+                ui.scope_id().with(("message-background", &chat.id)),
                 Sense::click(),
             );
             // Only a drag that has moved past a click, such as selecting
@@ -3326,7 +3338,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         let response = ui
                             .scope_builder(
                                 egui::UiBuilder::new()
-                                    .id(bubble_id(&chat.id, &message.id).with("row-ui"))
+                                    .scope_id(bubble_id(&chat.id, &message.id).with("row-ui"))
                                     .accessibility_parent(list_id),
                                 |ui| {
                                     if selection.is_none() {
@@ -3546,7 +3558,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     )
                                     .replace("{summary}", &summary);
                                     egui::WidgetInfo::selected(
-                                        egui::WidgetType::Checkbox,
+                                        egui::Role::CheckBox,
                                         pick.enabled(),
                                         checked,
                                         label,
@@ -3715,12 +3727,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             data.remove::<TextSelectionRows>(text_selection_id);
         }
     });
-    let at_bottom =
-        output.state.offset.y + output.inner_rect.height() >= output.content_size.y - 24.0;
+    let at_bottom = output.state.clamped_offset().y + output.inner_rect.height()
+        >= output.content_size.y - 24.0;
     ui.ctx().data_mut(|data| {
         data.insert_temp(
             scroll_metrics_id(&chat.id),
-            (output.state.offset.y, output.inner_rect.height()),
+            (output.state.clamped_offset().y, output.inner_rect.height()),
         );
         #[cfg(test)]
         data.insert_temp(
@@ -3776,10 +3788,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
         && !at_bottom
         && key_scroll.is_none_or(|scroll| scroll.kind != Scroll::Top)
     {
-        let mut state = output.state;
         let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
-        state.offset.y = (state.offset.y + grew_above).clamp(0.0, max_offset);
-        state.store(ui.ctx(), output.id);
+        let kept = output.state.clamped_offset();
+        let moved = vec2(kept.x, (kept.y + grew_above).clamp(0.0, max_offset));
+        super::widgets::scroll_offset_later(ui.ctx(), output.id, moved);
         ui.ctx()
             .request_discard("transcript rows above the viewport changed height");
     }
@@ -3787,7 +3799,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     // the old one. On a chat's first showing that is the top of its first
     // page, which would flash for a frame before the end; redo the pass at
     // the end instead.
-    if first_show && pinned && !redo && (output.state.offset.y - offset).abs() >= 0.5 {
+    if first_show && pinned && !redo && (output.state.clamped_offset().y - offset).abs() >= 0.5 {
         ui.ctx().request_discard("scrolled to the end");
     }
     if reader_scrolled {
@@ -3860,7 +3872,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
     // At the top, load more from the archive and then the phone. Short chats
     // request more immediately.
     let fits = output.content_size.y <= output.inner_rect.height() + 1.0;
-    let near_top = output.state.offset.y < 80.0;
+    let near_top = output.state.clamped_offset().y < 80.0;
     if (near_top || fits) && ((!complete && !loading) || (complete && !fetching && !exhausted)) {
         actions.push(Action::LoadOlder(chat.id.clone()));
     }
@@ -4113,7 +4125,7 @@ fn typing_bubble(
 
 /// The typing bubble's rect, recorded each frame it is drawn.
 pub fn typing_bubble_id(chat: &str) -> egui::Id {
-    egui::Id::new(("typing-bubble", chat))
+    egui::Id::unique(("typing-bubble", chat))
 }
 
 /// The three dots' radius, the gap between them, and how far each lifts.
@@ -4247,9 +4259,7 @@ fn reaction_affordance(
     let response = ui.interact(rect, bubble.id.with("react"), Sense::click());
     let sender = (view.names_or)(&message.sender, message.sender_name.as_deref());
     let label = reaction_button_label(message.from_me, &sender);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
     theme::reveal_focus(&response);
     // Reply sits one step further out, where the chat accepts messages.
     let can_reply = view.chat.can_send()
@@ -4297,7 +4307,7 @@ fn reaction_affordance(
     }
     let reply = ui.interact(reply_rect, bubble.id.with("reply"), Sense::click());
     reply.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tr("Reply"))
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr("Reply"))
     });
     theme::reveal_focus(&reply);
     if ui.is_rect_visible(reply_rect) && (reply.has_focus() || (uncovered && revealed)) {
@@ -4799,23 +4809,23 @@ fn player_controls_id(chat: &str, message: &str) -> egui::Id {
 
 /// Stable message-bubble id used by interaction tests.
 pub fn bubble_id(chat: &str, message: &str) -> egui::Id {
-    egui::Id::new(("bubble", chat, message))
+    egui::Id::unique(("bubble", chat, message))
 }
 
 /// Where a group message's sender name was drawn, for interaction tests.
 pub fn sender_name_id(chat: &str, message: &str) -> egui::Id {
-    egui::Id::new(("sender-name", chat, message))
+    egui::Id::unique(("sender-name", chat, message))
 }
 
 /// Where a voice message's speed chip was drawn, for interaction tests.
 pub fn speed_chip_id(chat: &str, message: &str) -> egui::Id {
-    egui::Id::new(("speed-chip", chat, message))
+    egui::Id::unique(("speed-chip", chat, message))
 }
 
 /// Where a speed choice in a voice message's menu was drawn, for
 /// interaction tests.
 pub fn speed_button_id(chat: &str, message: &str, speed: f32) -> egui::Id {
-    egui::Id::new(("speed", chat, message, speed.to_bits()))
+    egui::Id::unique(("speed", chat, message, speed.to_bits()))
 }
 
 /// Draws a playback speed pill labelled with `speed`, highlighted when
@@ -4865,7 +4875,7 @@ fn speed_pill(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             ui.is_enabled(),
             active,
             tr("Playback speed {label}").replace("{label}", &label),
@@ -5642,7 +5652,7 @@ fn quote_block(
     let response = ui
         .interact(
             response.rect,
-            ui.id().with(("quote", &message.id, &quoted.id)),
+            ui.scope_id().with(("quote", &message.id, &quoted.id)),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -5732,8 +5742,7 @@ fn forwarded_label(ui: &mut egui::Ui, palette: &Palette) -> (Rect, std::sync::Ar
     let width = FORWARDED_ICON + FORWARDED_GAP + galley.size().x;
     let (reserved, response) =
         ui.allocate_exact_size(vec2(width, FORWARDED_HEIGHT), Sense::hover());
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tr("Forwarded")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tr("Forwarded")));
     // Sit closer to what follows than the bubble's usual spacing.
     ui.add_space(-1.0);
     (reserved, galley)
@@ -5961,10 +5970,10 @@ fn status_opens_info(
     let label = crate::i18n::gettext(view.locale, "Message info");
     let response = ui.interact(
         status.expand(2.0),
-        ui.id().with(("status", &message.id)),
+        ui.scope_id().with(("status", &message.id)),
         Sense::click(),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(&*label);
@@ -6101,20 +6110,19 @@ fn footer(
 /// readers, and a click sends the message again when `resend` allows it.
 /// Otherwise hovering takes no clicks from the bubble.
 fn not_sent_status(ui: &mut egui::Ui, message: &Message, status: Rect, resend: bool) -> bool {
-    let id = ui.id().with(("not-sent", &message.id));
+    let id = ui.scope_id().with(("not-sent", &message.id));
     if resend {
         let response = ui
             .interact(status, id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(NOT_SENT_RESEND_HINT))
+            egui::WidgetInfo::labeled(egui::Role::Button, true, tr(NOT_SENT_RESEND_HINT))
         });
         response.on_hover_text(tr(NOT_SENT_RESEND_HINT)).clicked()
     } else {
         let response = ui.interact(status, id, Sense::hover());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tr(NOT_SENT_HINT))
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tr(NOT_SENT_HINT)));
         response.on_hover_text(tr(NOT_SENT_HINT));
         false
     }
@@ -6244,7 +6252,7 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
 
 /// Where the @mention suggestion list was drawn, for layout tests.
 pub(crate) fn suggestion_list_id() -> egui::Id {
-    egui::Id::new("suggestion-list")
+    egui::Id::unique("suggestion-list")
 }
 
 /// Where a message menu's popup records the link that was right-clicked.
@@ -6256,7 +6264,7 @@ fn context_link_id(popup: egui::Id) -> egui::Id {
 /// Cleared before each bubble draws its contents so nested bodies (album
 /// member captions, carousel cards) report to their enclosing bubble.
 fn right_clicked_link_id() -> egui::Id {
-    egui::Id::new("bubble-right-clicked-link")
+    egui::Id::unique("bubble-right-clicked-link")
 }
 
 /// The address copied by "Copy link". Phone links already have "Copy number";
@@ -6465,9 +6473,7 @@ fn context_menu(
                 let chosen = mine == Some(emoji);
                 let line = widgets::line(ui, emoji, theme::regular(20.0), palette.text, 40.0, 1);
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, emoji)
-                });
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, emoji));
                 theme::focus_outline(ui, response.id, rect, 17.0);
                 if chosen {
                     ui.painter()
@@ -7816,7 +7822,7 @@ fn carousel_arrow(
         tr("Next card")
     };
     let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     ui.ctx().data_mut(|data| data.insert_temp(id, rect));
     theme::reveal_focus(&response);
     if ui.is_rect_visible(rect) {
@@ -8006,7 +8012,7 @@ fn album_tile(
         (None, MediaState::Idle) => tr("Download").to_owned(),
     };
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{kind}, {state}"))
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{kind}, {state}"))
     });
     theme::reveal_focus(&response);
     if ui.is_rect_visible(rect) {
@@ -8167,7 +8173,7 @@ fn carousel_picture(
         (None, MediaState::Downloading) => tr("Downloading card image"),
         (None, MediaState::Idle) => tr("Download card image"),
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     // Tab can land on a card scrolled out of the carousel's viewport.
     theme::reveal_focus(&response);
     let visible = ui.is_rect_visible(rect);
@@ -8378,9 +8384,8 @@ fn interactive_buttons(
             bubble_id(&message.chat, &message.id).with(("interactive-action", index)),
             sense,
         );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &button.label)
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &button.label));
         theme::reveal_focus(&response);
         ui.ctx().data_mut(|data| {
             data.insert_temp(
@@ -8695,7 +8700,7 @@ fn rich_body(
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             link.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), number)
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), number)
             });
             theme::reveal_focus(&link);
             let link = focus::phone_link(link);
@@ -8847,7 +8852,7 @@ fn preview_card(
     let response = ui
         .interact(
             response.rect,
-            ui.id().with(("preview", &message.id)),
+            ui.scope_id().with(("preview", &message.id)),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -8967,7 +8972,7 @@ type SmoothPosters = std::sync::Arc<std::sync::Mutex<HashMap<String, std::sync::
 /// it is already large, or cannot be read.
 fn smooth_poster(ctx: &egui::Context, key: &str, bytes: &[u8]) -> std::sync::Arc<[u8]> {
     let memo: SmoothPosters = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<SmoothPosters>(egui::Id::new("smooth-posters"))
+        data.get_temp_mut_or_default::<SmoothPosters>(egui::Id::unique("smooth-posters"))
             .clone()
     });
     let mut memo = memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9130,7 +9135,7 @@ fn picture(
                 fit_picture(pixels.x, pixels.y, max_width, max_height)
             }
         };
-        let pixels_id = egui::Id::new(("picture-pixels", path));
+        let pixels_id = egui::Id::unique(("picture-pixels", path));
         let drawn = ui.ctx().data(|data| data.get_temp::<Vec2>(pixels_id));
         let reserved = drawn.map_or_else(|| frame_size(media, None, max_width, max_height), fit);
         let position = ui.next_widget_position();
@@ -9527,7 +9532,7 @@ fn sending_overlay(
         let response = ui
             .interact(
                 disc,
-                ui.id().with(("cancel-upload", &message.id)),
+                ui.scope_id().with(("cancel-upload", &message.id)),
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -9541,7 +9546,11 @@ fn sending_overlay(
         }
     } else if media_unsent(view, message) {
         let response = ui
-            .interact(disc, ui.id().with(("resend", &message.id)), Sense::click())
+            .interact(
+                disc,
+                ui.scope_id().with(("resend", &message.id)),
+                Sense::click(),
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tr("Send again"));
         ui.painter().circle_filled(
@@ -9983,7 +9992,7 @@ pub(crate) fn video_controls(
         },
         Color32::from_black_alpha(150),
     );
-    let id = ui.id().with(("video-controls", message));
+    let id = ui.scope_id().with(("video-controls", message));
     let toggle = Rect::from_center_size(pos2(bar.left() + 18.0, bar.center().y), Vec2::splat(26.0));
     let playing = status.state == crate::video::State::Playing;
     theme::paint_icon(
@@ -10162,7 +10171,7 @@ fn expand_button(
     if ui
         .interact(
             button,
-            ui.id().with(("video-expand", message)),
+            ui.scope_id().with(("video-expand", message)),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -10192,7 +10201,7 @@ fn floating_day(
     day: Option<i64>,
     scrolling: bool,
 ) {
-    let id = egui::Id::new(("floating-day", chat));
+    let id = egui::Id::unique(("floating-day", chat));
     let now = ui.input(|input| input.time);
     if scrolling {
         ui.ctx().data_mut(|data| data.insert_temp(id, now));
@@ -10515,7 +10524,7 @@ fn attachment(
     let response = ui
         .interact(
             response.rect,
-            ui.id().with(("attachment", &message.id)),
+            ui.scope_id().with(("attachment", &message.id)),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -10523,7 +10532,7 @@ fn attachment(
     let cancelled = cancel_ring.get().is_some_and(|ring| {
         ui.interact(
             ring.expand(4.0),
-            ui.id().with(("cancel-upload", &message.id)),
+            ui.scope_id().with(("cancel-upload", &message.id)),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -10534,7 +10543,7 @@ fn attachment(
         && save_button.get().is_some_and(|slot| {
             ui.interact(
                 slot.expand(6.0),
-                ui.id().with(("save-attachment", &message.id)),
+                ui.scope_id().with(("save-attachment", &message.id)),
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -10575,9 +10584,8 @@ fn play_button(
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, size / 2.0);
     let tooltip = if playing { tr("Pause") } else { tr("Play") };
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         // A little darker than the accent, to stand out in the bubble; on the
@@ -10998,7 +11006,7 @@ fn voice_player(
                 theme::paint_icon(ui, Icon::Music, at, 20.0, palette.accent);
                 let label = crate::i18n::gettext(view.locale, "Audio");
                 response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label.as_ref())
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, label.as_ref())
                 });
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(bubble_id(&view.chat.id, &message.id).with("audio-file"), at);
@@ -11118,9 +11126,8 @@ fn transcribe_pill(ui: &mut egui::Ui, view: &View<'_>, folded: bool) -> egui::Re
         tr("Transcribe this audio")
     };
     let (rect, response) = ui.allocate_exact_size(vec2(30.0, 18.0), Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
     if ui.is_rect_visible(rect) {
@@ -11267,9 +11274,7 @@ fn retry_link(ui: &mut egui::Ui, palette: &Palette) -> egui::Response {
         .layout_no_wrap(label.to_owned(), theme::medium(12.5), palette.accent);
     let size = vec2(galley.size().x + 20.0, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, 4.0);
     if ui.is_rect_visible(rect) {
@@ -11487,7 +11492,7 @@ fn once_toggle(ui: &mut egui::Ui, palette: &Palette, diameter: f32, on: bool) ->
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, hint)
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, hint)
     });
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
@@ -11514,7 +11519,7 @@ fn once_toggle(ui: &mut egui::Ui, palette: &Palette, diameter: f32, on: bool) ->
 
 /// Where the recorder's waveform was drawn, for layout tests.
 pub(crate) fn recording_wave_id() -> egui::Id {
-    egui::Id::new("recording-wave")
+    egui::Id::unique("recording-wave")
 }
 
 /// Whether every selected message is ours, not yet deleted, and still within
@@ -13228,7 +13233,7 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
     ui.painter().rect_filled(area, 0.0, palette.panel);
     let count = app.pending.len();
     // A file just added is the one shown.
-    let selected_id = egui::Id::new("pending-selected");
+    let selected_id = egui::Id::unique("pending-selected");
     let (selected, seen) = ui.ctx().data(|data| {
         (
             data.get_temp::<usize>(selected_id).unwrap_or(0),
@@ -13371,7 +13376,11 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
         let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::splat(PENDING_TILE));
         x += PENDING_TILE + 8.0;
         let response = ui
-            .interact(rect, ui.id().with(("pending-tile", index)), Sense::click())
+            .interact(
+                rect,
+                ui.scope_id().with(("pending-tile", index)),
+                Sense::click(),
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.clicked() {
             selected = index;
@@ -13400,7 +13409,11 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
         // Remove button in the corner.
         let close = Rect::from_center_size(rect.right_top() + vec2(-10.0, 10.0), Vec2::splat(18.0));
         let close_response = ui
-            .interact(close, ui.id().with(("unstage", index)), Sense::click())
+            .interact(
+                close,
+                ui.scope_id().with(("unstage", index)),
+                Sense::click(),
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tr("Remove"));
         ui.painter()
@@ -13414,7 +13427,7 @@ fn pending_preview(app: &mut App, ui: &mut egui::Ui) {
     // More files join the same message.
     let add = Rect::from_min_size(egui::pos2(x, y), Vec2::splat(PENDING_TILE));
     let add_response = ui
-        .interact(add, ui.id().with("pending-add"), Sense::click())
+        .interact(add, ui.scope_id().with("pending-add"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(crate::i18n::gettext(app.locale, "Attach").as_ref());
     ui.painter().rect_stroke(
@@ -13493,7 +13506,7 @@ enum PosterSlot {
 
 fn pending_posters(ctx: &egui::Context) -> PendingPosters {
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<PendingPosters>(egui::Id::new("pending-posters"))
+        data.get_temp_mut_or_default::<PendingPosters>(egui::Id::unique("pending-posters"))
             .clone()
     })
 }

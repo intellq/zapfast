@@ -46,7 +46,7 @@ pub fn create(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                 .char_limit(255)
                 .font(theme::regular(14.0))
                 .desired_width(f32::INFINITY)
-                .horizontal_align(question_align)
+                .align(egui::Align2([question_align, egui::Align::TOP]))
                 .layouter(&mut layouter),
         );
         ui.add_space(8.0);
@@ -80,7 +80,7 @@ pub fn create(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                                 .char_limit(100)
                                 .font(theme::regular(14.0))
                                 .desired_width(width)
-                                .horizontal_align(answer_align)
+                                .align(egui::Align2([answer_align, egui::Align::TOP]))
                                 .layouter(&mut answer_layouter),
                         );
                         if removable
@@ -275,7 +275,7 @@ pub fn ballot(
                     )
                 });
                 response.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Checkbox, active, selected, option)
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, active, selected, option)
                 });
                 if active
                     && response
@@ -371,9 +371,8 @@ pub fn results_button(
             Sense::hover()
         },
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tr("Show votes"))
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tr("Show votes")));
     ui.ctx().data_mut(|data| {
         data.insert_temp(
             super::conversation::bubble_id(&message.chat, &message.id).with("poll-results-rect"),

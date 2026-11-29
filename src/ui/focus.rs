@@ -74,7 +74,7 @@ struct Order {
 }
 
 fn order_id() -> Id {
-    Id::new("main-chat-tab-order")
+    Id::unique("main-chat-tab-order")
 }
 
 /// Attach a semantic position to an enabled main-view control. Using the real
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn navigation_wraps_and_skips_missing_controls_in_both_directions() {
         let controls = [Stop::Composer, Stop::Send, Stop::Search]
-            .map(|stop| (stop, Id::new(format!("{stop:?}"))));
+            .map(|stop| (stop, Id::unique(format!("{stop:?}"))));
         for (from, steps, expected) in [
             (Some(Stop::Composer), 1, 1),
             (Some(Stop::Search), 1, 0),
