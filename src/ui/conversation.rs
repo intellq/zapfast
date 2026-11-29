@@ -4100,6 +4100,8 @@ fn typing_bubble(
             .show(ui, |ui| typing_dots(ui, &palette))
             .response
             .rect;
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(typing_bubble_id(&view.chat.id), rect));
         ui.painter().set(
             backdrop,
             widgets::bubble_shape(&palette, rect, palette.bubble_in, Some(widgets::Side::Left)),
@@ -4107,14 +4109,28 @@ fn typing_bubble(
     });
 }
 
+/// The typing bubble's rect, recorded each frame it is drawn.
+pub fn typing_bubble_id(chat: &str) -> egui::Id {
+    egui::Id::new(("typing-bubble", chat))
+}
+
+/// The recording icon's size in the typing bubble.
+const MIC_ICON: f32 = 18.0;
+/// The three dots' radius, the gap between them, and how far each lifts.
+const DOT_RADIUS: f32 = 3.0;
+const DOT_GAP: f32 = 5.0;
+const DOT_LIFT: f32 = 3.0;
+/// The space the typing dots take.
+const TYPING_DOTS: Vec2 = vec2(
+    DOT_RADIUS * 6.0 + DOT_GAP * 2.0,
+    DOT_RADIUS * 2.0 + DOT_LIFT,
+);
+
 fn typing_dots(ui: &mut egui::Ui, palette: &Palette) {
-    let radius = 3.0;
-    let gap = 5.0;
-    let lift = 3.0;
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(radius * 6.0 + gap * 2.0, radius * 2.0 + lift),
-        Sense::hover(),
-    );
+    let radius = DOT_RADIUS;
+    let gap = DOT_GAP;
+    let lift = DOT_LIFT;
+    let (rect, _) = ui.allocate_exact_size(TYPING_DOTS, Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
