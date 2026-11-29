@@ -12,6 +12,7 @@ pub mod audio;
 pub mod autostart;
 pub mod backend;
 pub mod bidi;
+pub mod bounded_image;
 pub mod call_audio;
 pub mod call_tones;
 pub mod calls;
