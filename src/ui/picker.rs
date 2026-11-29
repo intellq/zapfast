@@ -24,6 +24,11 @@ const HEIGHT: f32 = 400.0;
 const FRAME_MARGIN: i8 = 10;
 /// Minimum emoji cell width. Columns expand to fill the grid.
 const CELL: f32 = 40.0;
+/// Rows the recent or most-used emoji take at the top of the grid.
+const RECENT_ROWS: usize = 5;
+/// Recent and most-used emoji kept in the settings: five full rows of the
+/// widest grid, with room for the skin tones folded into one family.
+pub(crate) const RECENT_KEPT: usize = 60;
 
 /// An emoji-grid heading or row.
 enum Row {
@@ -228,10 +233,10 @@ fn rows_for(
     }
     let recent: Vec<_> = usable_recent(recent)
         .into_iter()
-        .take(columns.saturating_mul(3))
+        .take(columns.saturating_mul(RECENT_ROWS))
         .collect();
     if !recent.is_empty() {
-        // Up to three rows, and only the rows the recent emoji fill.
+        // Up to five rows, and only the rows the recent emoji fill.
         rows.push(Row::Header(recent_label));
         chunk(&mut rows, recent, true);
     }
@@ -1014,9 +1019,9 @@ mod emoji_tests {
     }
 
     #[test]
-    fn recent_emoji_uses_three_rows_and_one_skin_tone_per_family() {
+    fn recent_emoji_uses_five_rows_and_one_skin_tone_per_family() {
         let recent: Vec<String> = emojis::iter()
-            .take(36)
+            .take(RECENT_KEPT)
             .map(|emoji| emoji.as_str().into())
             .collect();
         let rows = rows_for("", &recent, 8, "Recent");
@@ -1025,7 +1030,7 @@ mod emoji_tests {
             .skip(1)
             .take_while(|row| matches!(row, Row::Emoji { .. }))
             .collect();
-        assert_eq!(recent_rows.len(), 3);
+        assert_eq!(recent_rows.len(), RECENT_ROWS);
         assert_eq!(
             recent_rows
                 .iter()
@@ -1034,7 +1039,7 @@ mod emoji_tests {
                     Row::Header(_) => unreachable!(),
                 })
                 .sum::<usize>(),
-            24
+            8 * RECENT_ROWS
         );
 
         let rows = rows_for("", &["👍🏽".into(), "👍".into(), "🔥".into()], 8, "Recent");

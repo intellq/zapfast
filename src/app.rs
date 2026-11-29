@@ -8779,7 +8779,9 @@ impl App {
                     self.settings
                         .reaction_emoji
                         .sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-                    self.settings.reaction_emoji.truncate(36);
+                    self.settings
+                        .reaction_emoji
+                        .truncate(crate::ui::picker::RECENT_KEPT);
                     self.mark_settings_dirty();
                 }
                 egui::Popup::close_id(
@@ -10985,7 +10987,9 @@ impl App {
             .recent_emoji
             .retain(|known| emoji_family(known) != family);
         self.settings.recent_emoji.insert(0, emoji.to_owned());
-        self.settings.recent_emoji.truncate(36);
+        self.settings
+            .recent_emoji
+            .truncate(crate::ui::picker::RECENT_KEPT);
         self.mark_settings_dirty();
     }
 
