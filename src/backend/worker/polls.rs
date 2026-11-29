@@ -384,7 +384,7 @@ impl Worker {
                 if !state.hide_voter_names {
                     state.votes.push(crate::model::PollVoter {
                         name: if vote.from_me || self.is_me(&vote.voter) {
-                            "You".into()
+                            tr("You").into()
                         } else {
                             self.name_for(&voter).unwrap_or_else(|| {
                                 crate::util::phone(voter.split('@').next().unwrap_or(&voter))
