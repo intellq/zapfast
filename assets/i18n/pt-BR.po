@@ -6430,3 +6430,6 @@ msgstr "Este link entra numa chamada de voz. O microfone é ligado ao entrar."
 #: src/ui/dialogs.rs
 msgid "Join"
 msgstr "Entrar"
+
+msgid "Copy link"
+msgstr "Copiar link"

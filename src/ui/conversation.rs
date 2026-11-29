@@ -5065,6 +5065,10 @@ fn bubble_frame(
             let settled = album
                 .map(|_| CARD_WIDTH.min(cap))
                 .or_else(|| settled_width(ui, view, message, cap));
+            if ui.input(|input| input.pointer.secondary_clicked()) {
+                ui.ctx()
+                    .data_mut(|data| data.remove::<String>(right_clicked_link_id()));
+            }
             let slot = if let Some(messages) = album {
                 for member in messages {
                     if let Some(quoted) = &member.quoted {
@@ -5231,6 +5235,25 @@ fn bubble_frame(
     let width = menu_width(ui, view.locale, view.reaction_emoji, menu_target);
     let keyboard_clicked =
         bubble.clicked() && bubble.has_focus() && !ui.input(|input| input.pointer.any_click());
+    // A right-clicked link offers Copy link in this menu; the keys and a
+    // menu opened for the message as a whole do not.
+    if right_clicked {
+        let link = ui.ctx().data_mut(|data| {
+            let url = data.get_temp::<String>(right_clicked_link_id());
+            data.remove::<String>(right_clicked_link_id());
+            url
+        });
+        ui.ctx().data_mut(|data| {
+            if let Some(url) = link {
+                data.insert_temp(context_link_id(popup_id), url);
+            } else {
+                data.remove::<String>(context_link_id(popup_id));
+            }
+        });
+    } else if force_menu || keyboard_clicked {
+        ui.ctx()
+            .data_mut(|data| data.remove::<String>(context_link_id(popup_id)));
+    }
     let open = if right_clicked || force_menu || reacting || keyboard_clicked {
         Some(egui::SetOpenCommand::Bool(true))
     } else if bubble.clicked() {
@@ -5282,6 +5305,10 @@ fn bubble_frame(
         menu.as_ref().map(|menu| menu.response.layer_id),
         reacting,
     );
+    if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<String>(context_link_id(popup_id)));
+    }
     // Keep the target explicit for every menu action, not just the emoji
     // picker. Paint in the message layer so the menu itself remains above it.
     if egui::Popup::is_id_open(ui.ctx(), bubble_id.with("popup")) {
@@ -6208,10 +6235,50 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
         tr("Copy message ID").to_owned(),
         crate::i18n::gettext(locale, "Open in system player").into_owned(),
         crate::i18n::gettext(locale, "Message info").into_owned(),
+        crate::i18n::gettext(locale, "Copy link").into_owned(),
         crate::i18n::gettext(locale, "Reload earlier messages").into_owned(),
         crate::i18n::gettext(locale, "Unstar").into_owned(),
         crate::i18n::gettext(locale, "Star").into_owned(),
     ]
+}
+
+/// Where a message menu's popup records the link that was right-clicked.
+fn context_link_id(popup: egui::Id) -> egui::Id {
+    popup.with("context-link")
+}
+
+/// Where the bubble currently being drawn records a right-clicked link.
+/// Cleared before each bubble draws its contents so nested bodies (album
+/// member captions, carousel cards) report to their enclosing bubble.
+fn right_clicked_link_id() -> egui::Id {
+    egui::Id::new("bubble-right-clicked-link")
+}
+
+/// The address copied by "Copy link". Phone links already have "Copy number";
+/// email links drop their `mailto:` scheme.
+fn copyable_link(url: &str) -> Option<&str> {
+    if url.len() >= 4 && url[..4].eq_ignore_ascii_case("tel:") {
+        None
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("mailto:") {
+        Some(&url[7..])
+    } else {
+        Some(url)
+    }
+}
+
+/// Returns the link under `pos` inside laid-out message text at `origin`.
+fn link_at_pos(laid: &markup::Text, origin: egui::Pos2, pos: egui::Pos2) -> Option<&str> {
+    if laid.links.is_empty()
+        || !laid
+            .galley
+            .rows
+            .iter()
+            .any(|row| Rect::from_min_size(origin + row.pos.to_vec2(), row.row.size).contains(pos))
+    {
+        return None;
+    }
+    let cursor = laid.galley.cursor_from_pos(pos - origin);
+    laid.link_at(cursor.index.0)
 }
 
 /// Where a message menu was opened from. A starred row has no composer, no
@@ -6562,6 +6629,14 @@ fn context_menu(
             });
         }
         actions.push(Action::SelectMessage(message.id.clone()));
+    }
+    let context_link = ui
+        .ctx()
+        .data(|data| data.get_temp::<String>(context_link_id(ui.layer_id().id)));
+    if let Some(url) = context_link
+        && widgets::menu_item(ui, &palette, Some(Icon::Copy), tr("Copy link"))
+    {
+        actions.push(Action::CopyText(url));
     }
     let text = copyable_text(&message.content);
     if let Some(text) = text
@@ -8661,21 +8736,22 @@ fn rich_body(
                 });
         }
     }
-    if !laid.links.is_empty()
-        && let Some(pos) = response.hover_pos()
-        && laid
-            .galley
-            .rows
-            .iter()
-            .any(|row| Rect::from_min_size(origin + row.pos.to_vec2(), row.row.size).contains(pos))
+    if let Some(pos) = response.hover_pos()
+        && let Some(url) = link_at_pos(&laid, origin, pos)
     {
-        let cursor = laid.galley.cursor_from_pos(pos - origin);
-        if let Some(url) = laid.link_at(cursor.index.0) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if !url.starts_with("tel:") && response.clicked() {
-                actions.push(Action::OpenUrl(url.to_owned()));
-            }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if !url.starts_with("tel:") && response.clicked() {
+            actions.push(Action::OpenUrl(url.to_owned()));
         }
+    }
+    if ui.input(|input| input.pointer.secondary_clicked())
+        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+        && ui.clip_rect().contains(pos)
+        && let Some(url) = link_at_pos(&laid, origin, pos).and_then(copyable_link)
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(right_clicked_link_id(), url.to_owned());
+        });
     }
     inline.map(|reserve| {
         Rect::from_min_max(
@@ -8772,6 +8848,16 @@ fn preview_card(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         actions.push(Action::OpenUrl(preview.url.clone()));
+    }
+    if ui.input(|input| input.pointer.secondary_clicked())
+        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+        && ui.clip_rect().contains(pos)
+        && response.rect.contains(pos)
+        && let Some(url) = copyable_link(&preview.url)
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(right_clicked_link_id(), url.to_owned());
+        });
     }
 }
 
