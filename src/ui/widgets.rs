@@ -748,6 +748,7 @@ pub fn search_field(
     Icon::Search
         .image(palette.secondary, 16.0)
         .paint_at(ui, icon_rect);
+    let format = egui::TextFormat::simple(theme::regular(14.0), palette.text);
     let field_rect = Rect::from_min_max(
         pos2(rect.left() + 34.0, rect.top() + 1.0),
         pos2(rect.right() - 30.0, rect.bottom() - 1.0),
@@ -757,9 +758,8 @@ pub fn search_field(
             .max_rect(field_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    let format = egui::TextFormat::simple(theme::regular(14.0), palette.text);
-    let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
-        bidi::layout_field(ui, buffer.as_str(), &format, wrap)
+    let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
+        bidi::layout_field(ui, buffer.as_str(), &format)
     };
     let align = if bidi::base_rtl(text) {
         Align::RIGHT
