@@ -85,7 +85,17 @@ fn font() -> Option<&'static Font> {
     {
         return Some(font);
     }
-    FONT.get_or_init(load).as_ref()
+    FONT.get_or_init(load).as_ref().or_else(bundled)
+}
+
+static BUNDLED_FONT: OnceLock<Option<Font>> = OnceLock::new();
+
+/// The bundled Noto Color Emoji: the font in use when the desktop has none,
+/// and where an emoji the font in use cannot draw takes its picture from.
+fn bundled() -> Option<&'static Font> {
+    BUNDLED_FONT
+        .get_or_init(|| load_bytes(BUNDLED.to_vec(), 0, "bundled Noto Color Emoji"))
+        .as_ref()
 }
 
 /// File name of the WhatsApp emoji font in ZapFast's fonts folder.
@@ -154,6 +164,7 @@ pub fn use_whatsapp(ctx: &egui::Context, wanted: bool, own: &Path) -> bool {
     active
 }
 
+/// The desktop's colour emoji font. Without one, `font` uses the bundled one.
 fn load() -> Option<Font> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if let Some((path, index)) = find()
@@ -162,7 +173,7 @@ fn load() -> Option<Font> {
     {
         return Some(font);
     }
-    load_bytes(BUNDLED.to_vec(), 0, "bundled Noto Color Emoji")
+    None
 }
 
 fn load_bytes(bytes: Vec<u8>, index: u32, source: &str) -> Option<Font> {
@@ -295,32 +306,50 @@ impl Font {
         FontRef::from_index(&self.bytes, self.index).ok()
     }
 
-    /// Resolves a sequence to its final glyph through font ligatures.
+    /// Resolves a sequence to its final glyph through font ligatures, or to
+    /// the known part of a joined sequence the font cannot join.
     fn glyph(&self, font: &FontRef<'_>, cluster: &[char]) -> Option<GlyphId> {
-        let charmap = font.charmap();
-        let sequence = |chars: &[char]| -> Option<u32> {
-            let glyphs: Vec<u32> = chars
-                .iter()
-                .map(|character| charmap.map(*character as u32).map(|glyph| glyph.to_u32()))
-                .collect::<Option<_>>()?;
-            match glyphs.as_slice() {
-                [single] => Some(*single),
-                _ => self.ligatures.get(&glyphs).copied(),
-            }
-        };
-        if let Some(glyph) = sequence(cluster) {
+        self.exact_glyph(font, cluster)
+            .or_else(|| self.partial_glyph(font, cluster))
+    }
+
+    /// The font's own glyph for the whole sequence, with or without its
+    /// variation selectors.
+    fn exact_glyph(&self, font: &FontRef<'_>, cluster: &[char]) -> Option<GlyphId> {
+        if let Some(glyph) = self.sequence_glyph(font, cluster) {
             return Some(GlyphId::new(glyph));
         }
+        let stripped: Vec<char> = cluster
+            .iter()
+            .copied()
+            .filter(|character| *character != '\u{FE0F}')
+            .collect();
+        if stripped.len() != cluster.len() {
+            return self.sequence_glyph(font, &stripped).map(GlyphId::new);
+        }
+        None
+    }
+
+    fn sequence_glyph(&self, font: &FontRef<'_>, chars: &[char]) -> Option<u32> {
+        let charmap = font.charmap();
+        let glyphs: Vec<u32> = chars
+            .iter()
+            .map(|character| charmap.map(*character as u32).map(|glyph| glyph.to_u32()))
+            .collect::<Option<_>>()?;
+        match glyphs.as_slice() {
+            [single] => Some(*single),
+            _ => self.ligatures.get(&glyphs).copied(),
+        }
+    }
+
+    /// The known part of an unsupported joined sequence.
+    fn partial_glyph(&self, font: &FontRef<'_>, cluster: &[char]) -> Option<GlyphId> {
+        let sequence = |chars: &[char]| self.sequence_glyph(font, chars);
         let mut stripped: Vec<char> = cluster
             .iter()
             .copied()
             .filter(|character| *character != '\u{FE0F}')
             .collect();
-        if stripped.len() != cluster.len()
-            && let Some(glyph) = sequence(&stripped)
-        {
-            return Some(GlyphId::new(glyph));
-        }
         // Fall back to the known part of an unsupported joined sequence.
         while stripped.len() > 1 {
             stripped.pop();
@@ -386,15 +415,35 @@ fn texture(ctx: &egui::Context, cluster: &str) -> Option<TextureHandle> {
     if let Some(known) = map.get(cluster) {
         return known.clone();
     }
-    let handle = font().and_then(|font| {
-        let font_ref = font.font_ref()?;
-        let chars: Vec<char> = cluster.chars().collect();
-        let glyph = font.glyph(&font_ref, &chars)?;
-        let image = font.image(&font_ref, glyph)?;
-        Some(ctx.load_texture(format!("emoji-{cluster}"), image, TextureOptions::LINEAR))
-    });
+    let chars: Vec<char> = cluster.chars().collect();
+    let handle = picture(&chars)
+        .map(|image| ctx.load_texture(format!("emoji-{cluster}"), image, TextureOptions::LINEAR));
     map.insert(cluster.to_owned(), handle.clone());
     handle
+}
+
+/// The picture of an emoji sequence: from the font in use, else from the
+/// bundled font when the one in use, such as an older WhatsApp or desktop
+/// font, lacks it, else the known part of a sequence neither can join.
+fn picture(chars: &[char]) -> Option<ColorImage> {
+    let drawn = |font: &Font, exact: bool| {
+        let font_ref = font.font_ref()?;
+        let glyph = if exact {
+            font.exact_glyph(&font_ref, chars)
+        } else {
+            font.glyph(&font_ref, chars)
+        }?;
+        font.image(&font_ref, glyph)
+    };
+    let active = font();
+    active
+        .and_then(|font| drawn(font, true))
+        .or_else(|| {
+            bundled()
+                .filter(|bundled| !active.is_some_and(|font| std::ptr::eq(font, *bundled)))
+                .and_then(|bundled| drawn(bundled, true))
+        })
+        .or_else(|| active.and_then(|font| drawn(font, false)))
 }
 
 /// Plain text or one emoji sequence.
@@ -699,6 +748,24 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "the bundled font lacks {missing:?}");
+    }
+
+    /// Only a sequence the font draws whole counts as its own, so a font
+    /// that lacks one leaves it to the bundled font instead of drawing a part.
+    #[test]
+    fn only_whole_sequences_are_the_fonts_own() {
+        let emoji = load_bytes(BUNDLED.to_vec(), 0, "bundled").expect("bundled font");
+        let font_ref = emoji.font_ref().expect("font ref");
+        let cracking: Vec<char> = "\u{1FAEB}".chars().collect();
+        assert!(emoji.exact_glyph(&font_ref, &cracking).is_some());
+        let unknown: Vec<char> = "\u{1F600}\u{200D}\u{1F431}".chars().collect();
+        assert!(emoji.exact_glyph(&font_ref, &unknown).is_none());
+        let first: Vec<char> = "\u{1F600}".chars().collect();
+        assert_eq!(
+            emoji.glyph(&font_ref, &unknown),
+            emoji.exact_glyph(&font_ref, &first)
+        );
+        assert!(picture(&cracking).is_some());
     }
 
     #[test]
