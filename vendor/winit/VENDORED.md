@@ -41,3 +41,18 @@ Aplicados seletivamente de crmne/winit, até `59ebfb727b8c83fcd28f8ca59c3733e32b
 Não aplicado `3f3bbca5`, que muda a leitura do clipboard Wayland. Os arquivos
 Wayland, incluindo `seat/dnd.rs`, permanecem iguais à versão local anterior.
 A mudança de clipboard segue adiada por decisão do usuário.
+
+## Perda de monitor (29/11/2026)
+
+Aplicados de crmne/winit, até `e85070917e34c420b6273785820a9e29ca10dae1`, junto
+com o egui `df1eace` do upstream (crmne/spotifast#1067):
+
+- `9f58fafa`: no Wayland, saídas e seats anunciados com o app rodando são
+  ligados depois de uma ida e volta ao compositor, o que evita a queda ao
+  reabrir a janela após fechar a tampa ou desligar um monitor.
+- `6a4d012f`: no macOS, o redesenho espera a mudança de escala pendente.
+- `e8507091`: no Windows, a janela mantém o tamanho mínimo quando sai de um
+  monitor removido.
+
+Não aplicado `dc09323e` (seletor de acentos do macOS), que não encaixa na
+`view.rs` desta cópia.
