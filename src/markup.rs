@@ -1523,7 +1523,14 @@ mod tests {
             state ^= state << 17;
             state as usize
         };
-        (0..length).map(|_| marks[next() % marks.len()]).collect()
+        let text: String = (0..length).map(|_| marks[next() % marks.len()]).collect();
+        // A line opening with `>` is a quote here, drawn with its bar in
+        // place of the `>`, which moves every span after it: start it
+        // otherwise so the spans keep the text's offsets.
+        match text.strip_prefix('>') {
+            Some(rest) => format!("<{rest}"),
+            None => text,
+        }
     }
 
     /// #1177: the scanner reads a long token once, and finds what a scan

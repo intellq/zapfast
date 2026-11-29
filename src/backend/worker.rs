@@ -8181,7 +8181,9 @@ impl Worker {
                         };
                         match (&text, files.first()) {
                             (Some((_, words)), _) => done(std::fs::write(&target, words)),
-                            (None, Some((source, _))) => done(copy_unless_same_file(source, &target)),
+                            (None, Some((source, _))) => {
+                                done(copy_unless_same_file(source, &target))
+                            }
                             (None, None) => return,
                         }
                     } else {
