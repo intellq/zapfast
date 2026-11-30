@@ -482,8 +482,9 @@ fn run() -> eframe::Result<()> {
                     // Registered here rather than in `attach`, which headless
                     // tests call too: they must never start a browser.
                     #[cfg(all(unix, not(target_os = "macos")))]
-                    cc.egui_ctx
-                        .add_plugin(zapfast::opener::DetachedLinks::default());
+                    let links = zapfast::opener::Links::default();
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    cc.egui_ctx.add_plugin(links.plugin());
                     #[cfg(feature = "demo")]
                     if cli.demo_macos {
                         zapfast::theme::preview_macos(&cc.egui_ctx);
@@ -493,6 +494,8 @@ fn run() -> eframe::Result<()> {
                         window_recovery_checked: false,
                         undrawn_pass: false,
                         undrawn_since: None,
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        links,
                         stalls: Default::default(),
                         update_receipt: receipt,
                         #[cfg(target_os = "windows")]
@@ -735,6 +738,9 @@ struct Shell {
     undrawn_pass: bool,
     /// Since when every pass ran without drawing the window.
     undrawn_since: Option<std::time::Instant>,
+    /// Opens this window's links with an activation token.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    links: zapfast::opener::Links,
     /// Logs an update that froze the window for a moment.
     stalls: fastframe_shell::StallWatch,
     update_receipt: Option<fastframe_update::Receipt>,
@@ -877,6 +883,8 @@ impl Shell {
                 app.main_window_undrawn(ctx);
             }
         }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.links.drive(ctx, frame);
         #[cfg(target_os = "windows")]
         if let (Some(window), Some(count)) = (frame.winit_window(), app.taskbar_badge_count())
             && let Some(at) = self.taskbar.show(window, count, app.locale)
