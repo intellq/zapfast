@@ -4217,6 +4217,7 @@ impl Worker {
                     None => (None, None, None),
                 };
                 self.remember_identity(pn, lid, name);
+                self.drop_own_chat_calls();
                 self.set_status(LinkStatus::Connected);
                 self.refresh_legacy_preferences();
                 self.retry_avatars();
