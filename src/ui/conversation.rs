@@ -8947,6 +8947,23 @@ fn location_card(
     });
 }
 
+/// Paints a picture over `rect` as a photo fills its tile: scaled to cover
+/// it and cut to the middle, never stretched to another shape. A video's
+/// poster can have another shape than the video it stands for (#1191).
+/// Until the picture has loaded and its shape is known, nothing is painted.
+fn paint_cover(ui: &egui::Ui, uri: String, rect: Rect, radius: f32) {
+    let image = egui::Image::new(uri);
+    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
+    else {
+        return;
+    };
+    image
+        .uv(wallpaper::cover_uv(texture.size, rect.size()))
+        .fit_to_exact_size(rect.size())
+        .corner_radius(radius)
+        .paint_at(ui, rect);
+}
+
 pub(crate) fn thumbnail_uri(ctx: &egui::Context, chat: &str, id: &str, bytes: &[u8]) -> String {
     let uri = format!(
         "bytes://thumb-{}-{}",
@@ -9223,11 +9240,11 @@ fn picture(
                 if ui.is_rect_visible(rect) {
                     ui.painter().rect_filled(rect, 6.0, palette.surface);
                     theme::paint_icon(ui, Icon::CircleAlert, rect, 24.0, palette.danger);
-                    ui.painter().text(
-                        rect.center() + vec2(0.0, 24.0),
-                        Align2::CENTER_CENTER,
+                    paint_card_note(
+                        ui,
+                        rect,
+                        rect.center().y + 17.0,
                         tr("Could not display this picture. Click to open it."),
-                        theme::regular(11.5),
                         palette.secondary,
                     );
                 }
@@ -9249,11 +9266,14 @@ fn picture(
             // A sticker that was not downloaded shows the first frame that
             // came with it, with a play button to download and animate it.
             Some(uri) => {
-                egui::Image::new(uri)
-                    .fit_to_exact_size(size)
-                    .corner_radius(if sticker.is_some() { 0.0 } else { 6.0 })
-                    .paint_at(ui, rect);
-                if sticker.is_none() {
+                if sticker.is_some() {
+                    egui::Image::new(uri)
+                        .fit_to_exact_size(size)
+                        .corner_radius(0.0)
+                        .paint_at(ui, rect);
+                } else {
+                    // Filled and cut to the middle, never stretched (#1191).
+                    paint_cover(ui, uri, rect, 6.0);
                     ui.painter()
                         .rect_filled(rect, 6.0, Color32::from_black_alpha(60));
                 }
@@ -9703,10 +9723,9 @@ fn video(
                         // Its own id: a quote of this message registers the plain poster.
                         let id = format!("{}-smooth", message.id);
                         let uri = thumbnail_uri(ui.ctx(), &message.chat, &id, &smooth);
-                        egui::Image::new(uri)
-                            .fit_to_exact_size(size)
-                            .corner_radius(6.0)
-                            .paint_at(ui, rect);
+                        // Filled and cut to the middle: a poster can have
+                        // another shape than its video (#1191).
+                        paint_cover(ui, uri, rect, 6.0);
                     }
                     (None, None) => {
                         let fill = if media.path.is_some() {
