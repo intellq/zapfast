@@ -23,7 +23,7 @@ See **[zapfast.rocks](https://zapfast.rocks)** for downloads and guides.
 ## Alterações deste fork (`intellq`)
 
 Este fork acompanha o [projeto original](https://github.com/crmne/zapfast)
-até o commit [`1b82824`](https://github.com/crmne/zapfast/commit/1b82824)
+até o commit [`4595721`](https://github.com/crmne/zapfast/commit/4595721)
 (29/11/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
 já fazia de outro jeito ou ainda não foi trazido fica de fora.
 Além das novidades do upstream, esta branch inclui as seguintes mudanças:
@@ -240,7 +240,7 @@ sozinho a partir das Releases do fork (não das do upstream).
 - **Tons de pele nos emojis de mãos.** O seletor oferece as variantes de tom
   para emojis compatíveis, como joinha, aperto de mãos e mãos juntas. No menu
   de reação, o seletor tem a mesma largura do seletor normal e dispensa a
-  barra de pesquisa. A área de recentes mostra até três linhas, só as que
+  barra de pesquisa. A área de recentes mostra até cinco linhas, só as que
   têm emojis, sem linhas em branco, e, ao escolher outro tom do mesmo emoji,
   substitui a variante anterior em vez de duplicá-la. Nos recentes, o emoji
   já está no tom escolhido: ele aparece sem a marca de variantes (um pequeno
@@ -649,6 +649,13 @@ Da sincronização com o upstream 0.18.2:
 - **Responder (citar)** uma mensagem de qualquer ponto do histórico rola até o
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
+
+Na 0.19.11, além do que veio desde a 0.19.10 (lista seguinte):
+
+- **Emojis:** cinco linhas nos recentes e nos mais usados das reações; os do Emoji 18.0 que a fonte do WhatsApp não tem são desenhados com a Noto.
+- **Mensagens:** Copiar link no clique direito de links e prévias, menções e figurinhas buscadas sem acento, lista de menções que rola com as setas, Esc para sair de Arquivadas e prévia da lista em uma linha.
+- **Base:** egui e winit com as correções de perda de monitor, mantidos os ajustes do fork, e `jiff` 1.0.
+- **Correções:** limite de decodificação das miniaturas, salvar sobre o próprio arquivo, áudio com mensagens selecionadas e áudio com falha dentro do balão, documentos sem páginas, barra de voz sob a barra de título, diálogos de grupo em janelas pequenas, chamadas feitas fora de "Mensagem para mim" e links longos formatados mais rápido.
 
 Na 0.19.10, além do que veio desde a 0.19.9 (lista seguinte):
 
@@ -1546,7 +1553,7 @@ de sincronizar a exclusão "para mim" com o celular é uma extensão deste fork.
 - **Emoji, GIF, and sticker picker.** Search emoji and GIFs, use recent emoji
   and stickers, and choose a skin tone by clicking a compatible emoji, then its
   variant. The same choices are available when reacting to a message; the
-  default yellow emoji remains an option. Recent emoji occupy up to three rows, only as many as they fill,
+  default yellow emoji remains an option. Recent emoji occupy up to five rows, only as many as they fill,
   and choosing another skin tone replaces the older tone of that emoji there;
   a recent emoji is used in its tone with one click. Emoji that come in skin
   tones carry a small solid triangle in their corner, and the category tabs
