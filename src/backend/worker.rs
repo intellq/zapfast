@@ -42,6 +42,7 @@ use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
 
 mod archive_chats;
 mod blocking;
+mod bot_names;
 mod bot_replies;
 mod calls;
 mod channel_pictures;
@@ -1039,6 +1040,7 @@ pub async fn run(
         favorites_recovering: false,
         first_names_recovered,
         first_names_recovering: false,
+        bot_names_asked: HashSet::new(),
         stars_recovered,
         stars_recovering: false,
         downloads: HashSet::new(),
@@ -1606,6 +1608,8 @@ struct Worker {
     first_names_recovered: bool,
     /// That replay is running.
     first_names_recovering: bool,
+    /// Bot chats whose profile name was asked this session.
+    bot_names_asked: HashSet<String>,
     /// The phone's stars from before ZapFast followed them were replayed.
     stars_recovered: bool,
     /// That replay is running.
@@ -3810,7 +3814,7 @@ impl Worker {
         let Ok(Some(chat)) = self.archive.chat(id) else {
             return;
         };
-        if chat.kind == ChatKind::Group {
+        if keeps_its_name(&chat) {
             return;
         }
         let name = self.chat_name(id, None);
@@ -3823,7 +3827,7 @@ impl Worker {
     fn ensure_chat(&mut self, id: &str, push_name: Option<&str>) {
         match self.archive.chat(id) {
             Ok(Some(chat)) => {
-                if chat.kind != ChatKind::Group {
+                if !keeps_its_name(&chat) {
                     let name = self.chat_name(id, push_name);
                     if name != chat.name {
                         let _ = self.archive.rename_chat(id, &name);
@@ -3834,6 +3838,9 @@ impl Worker {
                 let name = self.chat_name(id, push_name);
                 if self.archive.ensure_chat(id, &name).is_err() {
                     log::warn!("could not create a chat");
+                }
+                if crate::model::is_bot(id) {
+                    self.ask_bot_names_for(vec![id.to_owned()]);
                 }
             }
             Err(_error) => log::warn!("could not read a chat"),
@@ -4203,6 +4210,7 @@ impl Worker {
                 self.fetch_missing_favorites();
                 self.recover_favorites();
                 self.recover_first_names();
+                self.ask_bot_names();
                 self.recover_stars();
                 let _ = self.archive.retry_poll_votes();
                 self.pump_poll_votes();
@@ -7882,6 +7890,11 @@ impl Worker {
             Command::FavoriteFetched { hash, result } => self.favorite_fetched(&hash, result),
             Command::FavoritesRecovered { complete } => self.favorites_recovered(complete),
             Command::FirstNamesRecovered { complete } => self.first_names_recovered(complete),
+            Command::BotNames {
+                generation,
+                names,
+                failed,
+            } => self.bot_names(generation, names, failed),
             Command::StarsRecovered { complete } => self.stars_recovered(complete),
             Command::ImportStickerUrl { url } => {
                 let commands = self.commands.clone();
@@ -12925,6 +12938,13 @@ fn fallback_name(id: &str) -> String {
         None if ChatKind::from_id(id) == ChatKind::Group => String::new(),
         None => id.split('@').next().unwrap_or(id).to_owned(),
     }
+}
+
+/// Whether a chat's stored name outranks one rebuilt from contacts: a group's
+/// subject, or a bot's name from its profile (`bot_names`).
+fn keeps_its_name(chat: &Chat) -> bool {
+    chat.kind == ChatKind::Group
+        || (crate::model::is_bot(&chat.id) && !bot_names::needs_bot_name(chat))
 }
 
 /// Normalizes WhatsApp timestamps to seconds.
@@ -21164,6 +21184,7 @@ mod receipt_tests {
             favorites_recovering: false,
             first_names_recovered: true,
             first_names_recovering: false,
+            bot_names_asked: HashSet::new(),
             stars_recovered: true,
             stars_recovering: false,
             downloads: HashSet::new(),

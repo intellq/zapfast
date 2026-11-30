@@ -2386,6 +2386,10 @@ msgstr "{name} (Você)"
 msgid "Unknown"
 msgstr "Desconhecido"
 
+#: src/app.rs
+msgid "AI assistant"
+msgstr "Assistente de IA"
+
 #: src/app.rs:2263
 msgid "History loaded"
 msgstr "Histórico carregado"
