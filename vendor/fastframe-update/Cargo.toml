@@ -21,7 +21,7 @@ reqwest = ["dep:reqwest"]
 [dependencies]
 # The download page's marker files, read exactly as the portable data folder
 # reads them.
-fastframe-dirs = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-dirs = { git = "https://github.com/crmne/fastframe", rev = "eef40140a09bd362f63dccdb658604dcc3f4216a" }
 # Error type of every fallible call; the apps already report with `{:#}`.
 anyhow = "1"
 # handoff.json, the release listing and the release metadata.

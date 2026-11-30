@@ -1497,7 +1497,6 @@ mod tests {
                 status: CallStatus::Answered,
                 duration: 7,
                 group: false,
-                participants: None,
             },
             status: Delivery::None,
             delivered_at: None,

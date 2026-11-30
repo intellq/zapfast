@@ -25314,7 +25314,6 @@ mod chat_removal_tests {
         assert!(worker.archive.message(CHAT, &notice).unwrap().is_some());
     }
 
-
     #[tokio::test]
     async fn deletion_resolves_a_mapping_known_only_to_the_protocol_library() {
         let directory = tempfile::tempdir().unwrap();
