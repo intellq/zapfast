@@ -1993,6 +1993,8 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     let menu_palette = palette;
     // The favorite item is translated, so its width counts in the reader's
     // language.
+    // Every row is measured in the reader's language, so the menu is as wide
+    // as its longest label there; a row left out could be cut short (#1162).
     let favorite_label = if chat.favorite {
         crate::i18n::gettext(app.locale, "Remove from favorites")
     } else {
@@ -2004,11 +2006,17 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             tr("Mark as read"),
             tr("Mark as unread"),
             tr("Pin to top"),
+            tr("Unpin"),
             favorite_label.as_ref(),
+            tr("Archive"),
             tr("Unarchive"),
             &crate::i18n::gettext(app.locale, "Leave group"),
             &crate::i18n::gettext(app.locale, "Leave channel"),
+            tr("Unmute"),
+            tr("Lock chat"),
             tr("Unlock chat"),
+            tr("Info"),
+            tr("Delete chat"),
             tr("Add to contacts"),
             tr("Rename"),
             tr("Block…"),

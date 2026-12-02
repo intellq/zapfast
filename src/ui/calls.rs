@@ -345,6 +345,7 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
         label = format!("{label} ({})", row.len());
     }
     let summary = summary(&entry, locale);
+    let (kind, detail) = summary_parts(&entry, locale);
     let stamp = crate::util::chat_stamp(locale, message.timestamp);
     let spoken = format!("{label}, {summary}, {stamp}");
     response.widget_info(|| {
@@ -454,23 +455,74 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
             palette.accent
         },
     );
-    let detail = widgets::line(
+    paint_summary(
         ui,
-        &summary,
-        theme::regular(13.0),
-        palette.secondary,
+        &palette,
+        pos2(left + 21.0, rect.top() + 38.0),
         (right - left - 21.0).max(0.0),
-        1,
+        &summary,
+        &kind,
+        detail.as_deref(),
     );
-    detail.paint(ui, pos2(left + 21.0, rect.top() + 38.0), palette.secondary);
 }
 
 /// What a call was and how it went, on one line: "Video call · 12 min 34 s".
 fn summary(entry: &Entry, locale: Locale) -> String {
-    match entry.detail(locale) {
-        Some(detail) => format!("{} · {detail}", entry.title(locale)),
-        None => entry.title(locale),
+    let (title, detail) = summary_parts(entry, locale);
+    match detail {
+        Some(detail) => format!("{title} · {detail}"),
+        None => title,
     }
+}
+
+/// [`summary`] in its two pieces: the call's kind, and how it went after the
+/// separator, its length or outcome.
+fn summary_parts(entry: &Entry, locale: Locale) -> (String, Option<String>) {
+    (entry.title(locale), entry.detail(locale))
+}
+
+/// Draws a history row's summary at `at`, in `width`. A row too narrow for
+/// the whole line cuts the kind of call short and keeps what follows it whole:
+/// how long a call was is what its row is read for (upstream #1162).
+fn paint_summary(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    at: egui::Pos2,
+    width: f32,
+    summary: &str,
+    kind: &str,
+    detail: Option<&str>,
+) {
+    let font = theme::regular(13.0);
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), palette.secondary)
+            .size()
+            .x
+    };
+    let line =
+        |text: &str, width: f32| widgets::line(ui, text, font.clone(), palette.secondary, width, 1);
+    // Right-to-left text stays one line, laid out in its own order, and so
+    // does a row with no room for the kind but its ellipsis.
+    let split = detail.filter(|detail| {
+        !summary.chars().any(crate::bidi::is_strong_rtl)
+            && measure(summary) > width
+            && measure(&format!("· {detail}")) + measure(" ") + measure("…") <= width
+    });
+    let Some(detail) = split else {
+        line(summary, width).paint(ui, at, palette.secondary);
+        return;
+    };
+    let detail = line(&format!("· {detail}"), width);
+    let space = measure(" ");
+    let room = width - detail.galley.size().x - space;
+    let kind = line(kind, room);
+    kind.paint(ui, at, palette.secondary);
+    detail.paint(
+        ui,
+        pos2(at.x + kind.galley.size().x + space, at.y),
+        palette.secondary,
+    );
 }
 
 /// How many people the new-call list offers as frequently contacted.
