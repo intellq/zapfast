@@ -16,8 +16,15 @@ use super::widgets;
 const PANEL: &str = "chats";
 
 /// The edge egui lets the reader drag to resize the list, as egui names it.
-pub fn resize_handle_id() -> egui::Id {
-    egui::Id::unique(PANEL).with("__resize")
+/// Since egui 0.37 a panel's id hangs from the `Ui` it is shown in, so
+/// [`show`] keeps the one it got for this lookup.
+pub fn resize_handle_id(ctx: &egui::Context) -> egui::Id {
+    ctx.data(|data| data.get_temp::<egui::Id>(resize_handle_key()))
+        .unwrap_or_else(|| egui::Id::unique(PANEL).with("__resize"))
+}
+
+fn resize_handle_key() -> egui::Id {
+    egui::Id::unique("chat-list-resize-handle")
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -35,6 +42,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .size_range(min_width..=520.0)
         .show_separator_line(false)
         .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO));
+    // egui's own naming: the parent's scope, the panel's salt, "__resize".
+    let handle = ui
+        .scope_id()
+        .with_salt(egui::IdSalt::new(PANEL))
+        .with("__resize");
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(resize_handle_key(), handle));
     let response = panel.show(ui, |ui| body(app, ui));
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0 {

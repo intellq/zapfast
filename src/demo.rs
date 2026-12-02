@@ -15501,7 +15501,7 @@ mod tests {
                 frame_sized(&mut app, &ctx, 780.0, Vec::new());
             }
             let handle = ctx
-                .read_response(crate::ui::chats::resize_handle_id())
+                .read_response(crate::ui::chats::resize_handle_id(&ctx))
                 .expect("the list has a resize handle");
             let start = handle.rect.center();
             let press = |pos, pressed| egui::Event::PointerButton {

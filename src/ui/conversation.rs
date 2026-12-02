@@ -4529,7 +4529,7 @@ impl egui::plugin::Plugin for SelectionLeash {
                         // into the view; a drag begun there resizes the list
                         // and must be free to leave the view to the left.
                         let on_list_edge = ctx
-                            .read_response(super::chats::resize_handle_id())
+                            .read_response(super::chats::resize_handle_id(ctx))
                             .is_some_and(|edge| edge.rect.contains(*pos));
                         self.holding = inside(pos) && !on_list_edge;
                     } else {
