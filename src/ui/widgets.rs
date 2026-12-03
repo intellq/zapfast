@@ -359,7 +359,9 @@ pub fn paint_avatar(
     let size = rect.width();
     let mut painted = false;
     if let Some(picture) = picture {
-        let image = file_image(ui, picture)
+        // Decoded at the size drawn: a profile picture is 640 pixels a
+        // side, and the chat list shows dozens of them at a tenth of that.
+        let image = scaled_image(ui, picture, Vec2::splat(size))
             .fit_to_exact_size(Vec2::splat(size))
             .corner_radius(size / 2.0);
         match image.load_for_size(ui.ctx(), Vec2::splat(size)) {
@@ -1531,6 +1533,394 @@ pub fn paint_file_badge(ui: &Ui, palette: &Palette, rect: Rect, file_name: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile picture is decoded at the size the avatar is drawn, not at
+    /// the 640 pixels a side WhatsApp sends, and still knows its own size.
+    #[test]
+    fn an_avatar_decodes_its_picture_at_the_size_drawn() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("picture.jpg");
+        image::RgbImage::from_pixel(640, 640, image::Rgb([90, 120, 200]))
+            .save(&path)
+            .unwrap();
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        let palette = Palette::dark();
+        let uri = crate::bounded_image::scaled_uri(&path, Vec2::splat(48.0), 1.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let texture = loop {
+            let mut texture = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(48.0));
+                paint_avatar(ui, &palette, rect, "Ada", "ada@s.whatsapp.net", Some(&path));
+                if let Ok(egui::load::TexturePoll::Ready { texture: ready }) =
+                    egui::Image::new(uri.clone()).load_for_size(ui.ctx(), Vec2::splat(48.0))
+                {
+                    texture = Some(ready);
+                }
+            });
+            output.textures_delta.clear();
+            if let Some(texture) = texture {
+                break texture;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the picture never loaded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(texture.size, Vec2::splat(640.0), "it keeps its own size");
+        let pixels = ctx
+            .tex_manager()
+            .read()
+            .meta(texture.id)
+            .expect("an allocated texture")
+            .resolution;
+        assert_eq!(pixels, [64, 64], "decoded at the drawn size, rounded up");
+    }
+
+    /// A menu open over a button, with a row for each of `labels` (one
+    /// starting with `~` disabled), its first row focused, and the frames
+    /// that letter navigation runs in.
+    struct LetterMenu {
+        ctx: egui::Context,
+        labels: Vec<&'static str>,
+        rows: Vec<egui::Id>,
+        clicked: Vec<usize>,
+        /// The events no one took in the last frame.
+        left: Vec<egui::Event>,
+    }
+
+    impl LetterMenu {
+        fn new(labels: &[&'static str]) -> Self {
+            let mut menu = Self {
+                ctx: egui::Context::default(),
+                labels: labels.to_vec(),
+                rows: Vec::new(),
+                clicked: Vec::new(),
+                left: Vec::new(),
+            };
+            // The popup's first pass only measures it.
+            menu.frame(Vec::new());
+            menu.frame(Vec::new());
+            let first = menu.rows[0];
+            menu.ctx.memory_mut(|memory| memory.request_focus(first));
+            menu.frame(Vec::new());
+            assert_eq!(menu.focused(), Some(0));
+            menu
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let palette = Palette::dark();
+            let labels = self.labels.clone();
+            let mut rows = Vec::new();
+            let mut clicked = Vec::new();
+            let mut left = Vec::new();
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    menu_letters(ui.ctx());
+                    let button = ui.button("Menu");
+                    egui::Popup::menu(&button)
+                        .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+                        .show(|ui| {
+                            for (index, label) in labels.iter().enumerate() {
+                                let (label, enabled) = match label.strip_prefix('~') {
+                                    Some(label) => (label, false),
+                                    None => (*label, true),
+                                };
+                                let response =
+                                    menu_item_response(ui, &palette, None, label, enabled);
+                                rows.push(response.id);
+                                if enabled && response.clicked() {
+                                    clicked.push(index);
+                                }
+                            }
+                        });
+                    left = ui.input(|input| input.events.clone());
+                },
+            );
+            output.textures_delta.clear();
+            if !rows.is_empty() {
+                self.rows = rows;
+            }
+            self.clicked.extend(clicked);
+            self.left = left;
+        }
+
+        /// Types `text` as a keyboard does: the key's press, then the text.
+        fn type_text(&mut self, key: egui::Key, text: &str) -> Option<usize> {
+            self.frame(vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(text.to_owned()),
+            ]);
+            self.frame(Vec::new());
+            self.focused()
+        }
+
+        fn focused(&self) -> Option<usize> {
+            let focused = self.ctx.memory(|memory| memory.focused())?;
+            self.rows.iter().position(|row| *row == focused)
+        }
+    }
+
+    /// A letter moves to the next row whose label starts with it, in either
+    /// case; the same letter again goes on to the next such row and wraps
+    /// at the end; a letter no row starts with leaves focus where it is.
+    #[test]
+    fn a_letter_moves_to_the_next_row_that_starts_with_it_and_wraps() {
+        let mut menu = LetterMenu::new(&[
+            "Reply",
+            "React",
+            "Copy text",
+            "Forward",
+            "Delete for me",
+            "Delete for everyone",
+        ]);
+        assert_eq!(menu.type_text(egui::Key::C, "c"), Some(2));
+        assert_eq!(menu.type_text(egui::Key::D, "D"), Some(4), "either case");
+        assert_eq!(menu.type_text(egui::Key::D, "d"), Some(5), "the next one");
+        assert_eq!(menu.type_text(egui::Key::D, "d"), Some(4), "wraps");
+        assert_eq!(menu.type_text(egui::Key::R, "r"), Some(0), "past the end");
+        assert_eq!(menu.type_text(egui::Key::R, "r"), Some(1));
+        assert_eq!(menu.type_text(egui::Key::R, "r"), Some(0));
+        assert_eq!(menu.type_text(egui::Key::Z, "z"), Some(0), "no Z row");
+        assert_eq!(menu.type_text(egui::Key::F, "f"), Some(3));
+        assert_eq!(menu.type_text(egui::Key::F, "f"), Some(3), "the only F row");
+    }
+
+    /// A row Tab and the arrows skip, a disabled one, letters skip too.
+    #[test]
+    fn letters_skip_the_rows_the_arrows_skip() {
+        let mut menu = LetterMenu::new(&["Reply", "~Retry", "React"]);
+        assert_eq!(menu.type_text(egui::Key::R, "r"), Some(2));
+        assert_eq!(menu.type_text(egui::Key::R, "r"), Some(0));
+    }
+
+    /// Letters follow what was typed, not the key: an Arabic layout's letters
+    /// find Arabic rows, and an alef with a hamza is found by the plain alef.
+    #[test]
+    fn arabic_letters_find_arabic_rows() {
+        // Reply, Forward (starting with an alef with a hamza below), Delete
+        // (starting with a plain alef), Copy.
+        let mut menu = LetterMenu::new(&[
+            "\u{631}\u{62f}",
+            "\u{625}\u{639}\u{627}\u{62f}\u{629} \u{62a}\u{648}\u{62c}\u{64a}\u{647}",
+            "\u{627}\u{62d}\u{630}\u{641}",
+            "\u{646}\u{633}\u{62e}",
+        ]);
+        // The keys an Arabic layout types these letters with.
+        assert_eq!(menu.type_text(egui::Key::K, "\u{646}"), Some(3));
+        assert_eq!(menu.type_text(egui::Key::H, "\u{627}"), Some(1), "hamza");
+        assert_eq!(menu.type_text(egui::Key::H, "\u{627}"), Some(2));
+        assert_eq!(menu.type_text(egui::Key::V, "\u{631}"), Some(0));
+    }
+
+    /// A letter only moves focus: no row is chosen, the menu stays open, and
+    /// neither the text nor the key that typed it is left for anyone else.
+    /// Space, which presses the focused row, and Ctrl with a letter are left.
+    #[test]
+    fn a_letter_chooses_nothing_and_goes_to_no_one_else() {
+        let mut menu = LetterMenu::new(&["Reply", "Copy text"]);
+        menu.frame(vec![
+            egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("c".into()),
+            egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+        ]);
+        assert_eq!(menu.focused(), Some(1));
+        assert!(menu.clicked.is_empty(), "{:?}", menu.clicked);
+        assert!(egui::Popup::is_any_open(&menu.ctx));
+        assert!(
+            matches!(
+                menu.left.as_slice(),
+                [egui::Event::Key { key: egui::Key::C, modifiers, .. }] if modifiers.command
+            ),
+            "{:?}",
+            menu.left
+        );
+        menu.frame(vec![egui::Event::Text(" ".into())]);
+        assert!(
+            matches!(menu.left.as_slice(), [egui::Event::Text(text)] if text == " "),
+            "{:?}",
+            menu.left
+        );
+        assert_eq!(menu.focused(), Some(1));
+    }
+
+    /// With focus outside the menu, what is typed is left for that control.
+    #[test]
+    fn letters_are_left_alone_without_a_focused_menu_row() {
+        let mut menu = LetterMenu::new(&["Reply", "Copy text"]);
+        menu.ctx
+            .memory_mut(|memory| memory.surrender_focus(menu.rows[0]));
+        menu.frame(vec![egui::Event::Text("c".into())]);
+        assert!(
+            matches!(menu.left.as_slice(), [egui::Event::Text(text)] if text == "c"),
+            "{:?}",
+            menu.left
+        );
+    }
+
+    /// A name too wide for its room rests three seconds at its start, eases
+    /// to its end at 40 points a second on average, rests there as long, and
+    /// comes back the same way. One that fits never moves or repaints.
+    #[test]
+    fn scrolling_text_steps_its_crossing_while_a_screen_reader_is_attached() {
+        use std::time::Duration;
+        // Wide text in a narrow room, drawn in the middle of its first
+        // crossing (after the 3 s rest), when it asks for every frame.
+        let delay = |reader: bool| {
+            let ctx = crate::motion::tests::reading(reader);
+            let draw = |ctx: &egui::Context, time: f64| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_max_width(60.0);
+                        scrolling_text(
+                            ui,
+                            "A picture with a very long name indeed.jpg",
+                            egui::FontId::proportional(14.0),
+                            Color32::WHITE,
+                            Color32::BLACK,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            };
+            draw(&ctx, 0.0);
+            draw(&ctx, 3.5)
+        };
+        assert_eq!(delay(false), Duration::ZERO);
+        let stepped = delay(true);
+        assert!(
+            stepped > Duration::from_millis(75) && stepped <= crate::motion::STEP,
+            "{stepped:?}"
+        );
+    }
+
+    #[test]
+    fn scrolling_text_rests_at_each_end_and_crosses_in_between() {
+        use std::time::Duration;
+        assert_eq!(scroll_offset(10.0, 0.0), (0.0, None));
+        // 80 points over: two seconds each way, a ten-second round trip.
+        let at = |seconds| scroll_offset(seconds, 80.0);
+        assert_eq!(at(0.0), (0.0, Some(Duration::from_secs(3))));
+        assert_eq!(at(2.0).0, 0.0);
+        assert_eq!(
+            at(4.0),
+            (40.0, Some(Duration::ZERO)),
+            "halfway at the midpoint"
+        );
+        assert!(at(3.2).0 < 80.0 * 0.1 / 2.0, "starts gently");
+        assert_eq!(at(5.0), (80.0, Some(Duration::from_secs(3))));
+        assert_eq!(at(7.5).0, 80.0);
+        assert_eq!(at(9.0).0, 40.0, "halfway back");
+        assert_eq!(at(10.0).0, 0.0, "a new round trip begins at the start");
+        assert_eq!(at(14.0).0, 40.0);
+    }
+
+    /// Opens a submenu of `items` in a window `window` points wide, and
+    /// returns its rows' rect with what `menu_width` asks for them.
+    fn shown_submenu(items: &[&str], window: f32) -> (Rect, f32) {
+        let palette = Palette::dark();
+        let ctx = egui::Context::default();
+        let row = pos2(60.0, 60.0);
+        let frame = |events| {
+            let mut shown = None;
+            let mut expected = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(window, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    expected = menu_width(ui, items, true);
+                    let button = ui.button("Menu");
+                    egui::Popup::menu(&button)
+                        .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+                        .at_position(row - vec2(40.0, 20.0))
+                        .width(200.0)
+                        .frame(menu_frame(&palette))
+                        .show(|ui| {
+                            shown = submenu(ui, &palette, Icon::Volume2, "Sound", items, |ui| {
+                                for item in items {
+                                    menu_item(ui, &palette, None, item);
+                                }
+                            })
+                            .map(|inner| inner.response.rect);
+                        });
+                },
+            );
+            output.textures_delta.clear();
+            shown.map(|rect| (rect, expected))
+        };
+        frame(vec![]);
+        let mut shown = None;
+        for _ in 0..4 {
+            shown = frame(vec![egui::Event::PointerMoved(row)]);
+        }
+        shown.expect("the submenu opens on hover")
+    }
+
+    /// A submenu is as wide as its labels, not egui's whole `menu_width`,
+    /// which left a wide blank strip after "Notification sound" and
+    /// "Labels" rows.
+    #[test]
+    fn a_submenu_is_as_wide_as_its_labels() {
+        let items = ["Default", "Choose a file…"];
+        let (rect, expected) = shown_submenu(&items, 1600.0);
+        assert!(
+            (rect.width() - expected).abs() <= 4.0,
+            "a submenu for {items:?} is {} points wide, not about {expected}",
+            rect.width()
+        );
+    }
+
+    /// A label wider than the window, such as a custom sound's long file
+    /// name, leaves the submenu inside the window.
+    #[test]
+    fn a_submenu_never_outgrows_the_window() {
+        let long = "a very long notification sound file name ".repeat(12) + ".ogg";
+        let items = ["Default", long.as_str()];
+        let window = 500.0;
+        let (rect, expected) = shown_submenu(&items, window);
+        assert!(expected > window, "the label is wider than the window");
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= window,
+            "a submenu at {rect:?} runs off a {window}-point window"
+        );
+        assert!(
+            rect.width() + 2.0 * SUBMENU_WINDOW_GAP <= window + 0.5,
+            "a submenu {} points wide leaves no gap in a {window}-point window",
+            rect.width()
+        );
+    }
 
     /// The header's shadow and the chat list's are one shadow turned a
     /// quarter: as dark at the edge casting it, clear as far into the content.
