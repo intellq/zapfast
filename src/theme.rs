@@ -610,6 +610,7 @@ fn install_fonts(ctx: &egui::Context) {
     }
     text_rendering().apply_to(&mut fonts);
     ctx.set_fonts(fonts);
+    crate::markup::fonts_changed(ctx);
 }
 
 /// The desktop's text rendering: read once, on the first window, and kept
