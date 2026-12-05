@@ -2872,6 +2872,11 @@ pub enum Action {
         message: String,
         save_as: bool,
     },
+    ShowFileInFolder {
+        chat: ChatId,
+        message: String,
+        path: PathBuf,
+    },
     /// Saves a copy of a downloaded attachment where the person chooses.
     ExportChat {
         account: AccountId,

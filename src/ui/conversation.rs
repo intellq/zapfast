@@ -6774,10 +6774,12 @@ fn context_menu(
                         }
                     });
                 }
-                if let Some(folder) = path.parent()
-                    && widgets::menu_item(ui, &palette, Some(Icon::FileText), tr("Show in folder"))
-                {
-                    actions.push(Action::OpenFolder(folder.to_path_buf()));
+                if widgets::menu_item(ui, &palette, Some(Icon::FileText), tr("Show in folder")) {
+                    actions.push(Action::ShowFileInFolder {
+                        chat: view.chat.id.clone(),
+                        message: message.id.clone(),
+                        path: path.clone(),
+                    });
                 }
             }
             None => {
