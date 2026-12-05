@@ -2,8 +2,9 @@
 
 Cópia de `crates/fastframe-update` de
 [crmne/fastframe](https://github.com/crmne/fastframe) na revisão `2695806` (0.18.0 + atualização de dependências,
-02/12/2026; sem mudança no crate até `eef4014`, que o manifesto usa para
-`fastframe-dirs`; antes na tag `v0.17.1`, commit `ebc7cec`), usada pelo ZapFast do fork no lugar da dependência git.
+02/12/2026; sem mudança no crate até `eef4014`; na tag `v0.19.0` só ganhou
+`#[non_exhaustive]` e `missing_debug_implementations`, não copiados; o manifesto usa a tag
+`v0.19.0` para `fastframe-dirs`; antes na tag `v0.17.1`, commit `ebc7cec`), usada pelo ZapFast do fork no lugar da dependência git.
 
 Mudanças de comportamento:
 
