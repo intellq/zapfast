@@ -336,9 +336,11 @@ pub enum Command {
         message: String,
     },
     /// Requests a profile picture; `full` selects the info-dialog size.
+    /// `force` asks WhatsApp even when the cached copy is still fresh.
     FetchAvatar {
         id: String,
         full: bool,
+        force: bool,
     },
     /// Loads archived messages from `id` through the current page.
     LoadUntil {
@@ -1044,6 +1046,9 @@ pub enum Command {
     AvatarFailed {
         id: String,
         full: bool,
+        force: bool,
+        /// The failed attempt's number, which the retry counts.
+        attempt: u32,
     },
     /// Internal account about-text result.
     MeInfo {

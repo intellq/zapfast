@@ -1390,6 +1390,16 @@ struct EditGenerations {
     applied: u64,
 }
 
+/// A profile-picture lookup waiting for the connection, and how it must be
+/// retried.
+#[derive(Clone, Copy, Default)]
+struct PendingAvatar {
+    /// Failures since the picture was last asked for.
+    attempts: u32,
+    /// Whether the lookup must ask WhatsApp even for a fresh cached copy.
+    force: bool,
+}
+
 struct Worker {
     /// Cached files whose removal waits for the open archive batch to
     /// commit: should it roll back, their messages still point at them.
@@ -1564,8 +1574,8 @@ struct Worker {
     presence_refresh_pending: bool,
     /// Invalidates completions from an older connection.
     presence_generation: u64,
-    /// Deferred profile-picture requests and retry counts.
-    pending_avatars: HashMap<(String, bool), u32>,
+    /// Deferred profile-picture requests and how to retry them.
+    pending_avatars: HashMap<(String, bool), PendingAvatar>,
     /// Followed channels' pictures, which no profile-picture lookup finds.
     channel_pictures: channel_pictures::ChannelPictures,
     /// Active recent-sticker downloads by hash.
@@ -7740,7 +7750,7 @@ impl Worker {
                     }
                 }
             }
-            Command::FetchAvatar { id, full } => self.fetch_avatar(id, full),
+            Command::FetchAvatar { id, full, force } => self.fetch_avatar(id, full, force),
             Command::LoadChatMedia { chat, around } => self.emit_chat_media(chat, around),
             Command::EditText {
                 chat,
@@ -8156,8 +8166,8 @@ impl Worker {
                     let me = self.me();
                     let _ = std::fs::remove_file(self.avatar_file(&me, false));
                     let _ = std::fs::remove_file(self.avatar_file(&me, true));
-                    self.fetch_avatar(me.clone(), false);
-                    self.fetch_avatar(me, true);
+                    self.fetch_avatar(me.clone(), false, false);
+                    self.fetch_avatar(me, true, false);
                 }
                 self.emit(self.me_event());
             }
@@ -9428,9 +9438,12 @@ impl Worker {
             Command::AvatarFetched { id, full, path } => {
                 self.emit(Event::Avatar { id, full, path })
             }
-            Command::AvatarFailed { id, full } => {
-                *self.pending_avatars.entry((id, full)).or_insert(0) += 1;
-            }
+            Command::AvatarFailed {
+                id,
+                full,
+                force,
+                attempt,
+            } => self.avatar_failed(id, full, force, attempt),
             Command::LearnNumbers(numbers) => {
                 for (lid, pn) in numbers {
                     self.learn_lid(&lid, &pn);
@@ -11115,8 +11128,8 @@ impl Worker {
                 path: None,
             });
         } else {
-            self.fetch_avatar(id.clone(), false);
-            self.fetch_avatar(id, true);
+            self.fetch_avatar(id.clone(), false, false);
+            self.fetch_avatar(id, true, false);
         }
     }
 
@@ -11134,7 +11147,7 @@ impl Worker {
             if written.is_err() {
                 // The server has it either way.
                 let _ = std::fs::remove_file(&path);
-                self.fetch_avatar(id.clone(), full);
+                self.fetch_avatar(id.clone(), full, false);
                 continue;
             }
             self.emit(Event::Avatar {
@@ -11145,21 +11158,28 @@ impl Worker {
         }
     }
 
-    fn fetch_avatar(&mut self, id: String, full: bool) {
+    fn fetch_avatar(&mut self, id: String, full: bool, force: bool) {
+        self.fetch_avatar_try(id, full, force, 0);
+    }
+
+    /// Fetches a picture as attempt number `attempt`, so a failure carries
+    /// the count that the retry's fallback needs.
+    fn fetch_avatar_try(&mut self, id: String, full: bool, force: bool, attempt: u32) {
         let path = self.avatar_file(&id, full);
-        if let Ok(metadata) = std::fs::metadata(&path)
-            && metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age < AVATAR_FRESH)
-        {
-            let path = (metadata.len() > 0).then_some(path);
+        let metadata = std::fs::metadata(&path).ok();
+        let age = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok());
+        if !avatar_lookup_due(age, force) {
+            let path = metadata
+                .is_some_and(|metadata| metadata.len() > 0)
+                .then_some(path);
             self.emit(Event::Avatar { id, full, path });
             return;
         }
         if id.ends_with("@newsletter") {
-            self.fetch_channel_avatar(id, full);
+            self.fetch_channel_avatar(id, full, force, attempt);
             return;
         }
         // Try both of our ids for our profile picture.
@@ -11185,8 +11205,11 @@ impl Worker {
             .as_ref()
             .is_some_and(|client| client.is_socket_connected());
         let Some(client) = self.client.clone().filter(|_| connected) else {
-            // Defer profile-picture lookup until connected.
-            self.pending_avatars.entry((id, full)).or_insert(0);
+            // Defer profile-picture lookup until connected, keeping a forced
+            // lookup forced and its failure count across the wait.
+            let pending = self.pending_avatars.entry((id, full)).or_default();
+            pending.attempts = pending.attempts.max(attempt);
+            pending.force |= force;
             return;
         };
         let commands = self.commands.clone();
@@ -11241,10 +11264,24 @@ impl Worker {
                 }
                 Err(error) => {
                     log::debug!("no picture for {id} yet: {error}");
-                    let _ = commands.send(Command::AvatarFailed { id, full });
+                    let _ = commands.send(Command::AvatarFailed {
+                        id,
+                        full,
+                        force,
+                        attempt,
+                    });
                 }
             }
         });
+    }
+
+    /// Records a failed lookup. The count is kept across retries, so the
+    /// fallback in [`Self::retry_pending_avatars`] is reached and the asking
+    /// stops.
+    fn avatar_failed(&mut self, id: String, full: bool, force: bool, attempt: u32) {
+        let pending = self.pending_avatars.entry((id, full)).or_default();
+        pending.attempts = pending.attempts.max(attempt + 1);
+        pending.force |= force;
     }
 
     /// Retries deferred or failed profile-picture requests.
@@ -11256,21 +11293,24 @@ impl Worker {
         {
             return;
         }
+        self.retry_pending_avatars();
+    }
+
+    /// Asks again for every picture held for the connection, once the link
+    /// is up.
+    fn retry_pending_avatars(&mut self) {
         let due: Vec<(String, bool)> = self.pending_avatars.keys().cloned().collect();
         for (id, full) in due {
-            let attempts = self
+            let pending = self
                 .pending_avatars
                 .remove(&(id.clone(), full))
-                .unwrap_or(0);
-            if attempts >= 3 {
-                self.emit(Event::Avatar {
-                    id,
-                    full,
-                    path: None,
-                });
+                .unwrap_or_default();
+            if pending.attempts >= 3 {
+                let path = last_avatar(&self.avatar_file(&id, full));
+                self.emit(Event::Avatar { id, full, path });
                 continue;
             }
-            self.fetch_avatar(id, full);
+            self.fetch_avatar_try(id, full, pending.force, pending.attempts);
         }
     }
 
@@ -13986,6 +14026,20 @@ fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, Stri
 }
 
 /// Downloads a picture through the proxy settings into the avatar cache.
+/// The picture already on disk, however old. An empty file stands for a
+/// person known to have none.
+fn last_avatar(path: &Path) -> Option<PathBuf> {
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.len() > 0)
+        .then(|| path.to_path_buf())
+}
+
+/// Whether a profile picture's cached copy must be looked up again. An
+/// unknown age is due, as a forced lookup always is.
+fn avatar_lookup_due(age: Option<Duration>, force: bool) -> bool {
+    force || age.is_none_or(|age| age >= AVATAR_FRESH)
+}
+
 async fn download_avatar(url: String, path: PathBuf) -> Result<PathBuf, String> {
     let bytes = tokio::task::spawn_blocking(move || {
         crate::proxy::agent()
@@ -25333,6 +25387,29 @@ mod receipt_tests {
                 Unsent::Gif,
             ),
         ]
+    }
+
+    /// A forced lookup asks WhatsApp even for a recent picture, while an
+    /// automatic one waits out the cache.
+    #[test]
+    fn a_forced_avatar_lookup_ignores_the_cache_age() {
+        let hour = Duration::from_secs(60 * 60);
+        assert!(
+            !avatar_lookup_due(Some(hour), false),
+            "an hour-old picture is still fresh"
+        );
+        assert!(
+            avatar_lookup_due(Some(hour), true),
+            "a forced lookup asks anyway"
+        );
+        assert!(
+            avatar_lookup_due(Some(AVATAR_FRESH / 2), true),
+            "a forced lookup is due at any age"
+        );
+        assert!(
+            avatar_lookup_due(None, false),
+            "an unknown age is looked up"
+        );
     }
 
     /// Checks that every send path refuses missing originals instead of sending an unquoted reply.
