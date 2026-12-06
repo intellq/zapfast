@@ -129,7 +129,7 @@ mod tests {
         archive(&path, JSON);
         let poster = decode(&path, 1).expect("poster");
         assert_eq!(poster.len(), 1);
-        assert_eq!(poster[0].0.size, [64, 64]);
+        assert_eq!(poster[0].0.resolution(), [64, 64]);
         let playing = decode(&path, 150).expect("frames");
         assert_eq!(playing.len(), 24);
         assert!(
@@ -145,9 +145,12 @@ mod tests {
         let path = dir.path().join("moving.was");
         archive(&path, SAMPLE);
         let frames = decode(&path, MAX_FRAMES).unwrap();
-        assert!(frames[0].0.pixels.iter().any(|pixel| pixel.a() > 0));
-        assert_ne!(frames[0].0.pixels, frames[12].0.pixels);
-        assert_eq!(decode(&path, 1).unwrap()[0].0.pixels, frames[0].0.pixels);
+        assert!(frames[0].0.pixels().iter().any(|pixel| pixel.a() > 0));
+        assert_ne!(frames[0].0.pixels(), frames[12].0.pixels());
+        assert_eq!(
+            decode(&path, 1).unwrap()[0].0.pixels(),
+            frames[0].0.pixels()
+        );
         assert_eq!(
             frames
                 .iter()

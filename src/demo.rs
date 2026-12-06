@@ -16844,7 +16844,7 @@ mod tests {
                 data.get_temp::<egui::TextureHandle>(egui::Id::unique(("zapfast-mark", 44_usize)))
             })
             .expect("the mark was drawn at 44 pixels");
-        assert_eq!(texture.size(), [44, 44]);
+        assert_eq!(texture.resolution(), [44, 44]);
     }
 
     /// The shortcuts dialog stays inside the window: two columns where the
@@ -18396,7 +18396,10 @@ mod call_preview_tests {
             "a video preview has both pictures"
         );
         assert_eq!(
-            screen.call_remote_frame.as_ref().map(|frame| frame.size),
+            screen
+                .call_remote_frame
+                .as_ref()
+                .map(|frame| frame.resolution()),
             Some([540, 720]),
             "the peer's picture keeps the shape a portrait phone sends"
         );

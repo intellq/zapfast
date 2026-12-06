@@ -19,7 +19,9 @@ use egui::{
 use skrifa::bitmap::BitmapData;
 use skrifa::instance::Size;
 use skrifa::raw::TableProvider;
-use skrifa::raw::tables::gsub::{ExtensionSubtable, LigatureSubstFormat1, SubstitutionLookup};
+use skrifa::raw::tables::gsub::{
+    ExtensionSubtable, LigatureSubst, LigatureSubstFormat1, SubstitutionLookup,
+};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -258,13 +260,15 @@ fn read_ligatures(font: &FontRef<'_>) -> HashMap<Vec<u32>, u32> {
         match lookup {
             SubstitutionLookup::Ligature(lookup) => {
                 for subtable in lookup.subtables().iter().flatten() {
-                    add_ligatures(&mut map, &subtable);
+                    if let LigatureSubst::Format1(subtable) = subtable {
+                        add_ligatures(&mut map, &subtable);
+                    }
                 }
             }
             SubstitutionLookup::Extension(lookup) => {
                 for subtable in lookup.subtables().iter().flatten() {
                     if let ExtensionSubtable::Ligature(extension) = subtable
-                        && let Ok(subtable) = extension.extension()
+                        && let Ok(LigatureSubst::Format1(subtable)) = extension.extension()
                     {
                         add_ligatures(&mut map, &subtable);
                     }
@@ -280,10 +284,7 @@ fn add_ligatures(map: &mut HashMap<Vec<u32>, u32>, subtable: &LigatureSubstForma
     let Ok(coverage) = subtable.coverage() else {
         return;
     };
-    let firsts: Vec<u32> = coverage
-        .iter()
-        .map(|glyph| u32::from(glyph.to_u16()))
-        .collect();
+    let firsts: Vec<u32> = coverage.iter().map(|glyph| glyph.to_u32()).collect();
     for (index, set) in subtable.ligature_sets().iter().enumerate() {
         let (Ok(set), Some(first)) = (set, firsts.get(index)) else {
             continue;
@@ -595,7 +596,7 @@ pub fn paint_cluster(ui: &egui::Ui, cluster: &str, rect: Rect) {
     match texture(ui.ctx(), cluster) {
         Some(texture) => {
             let side = (rect.height() * EMOJI_SIDE).min(rect.width());
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             let scale = (side / size.x).min(side / size.y);
             let image_rect = Rect::from_center_size(
                 rect.center() + vec2(0.0, rect.height() * 0.02),
@@ -696,10 +697,10 @@ mod tests {
             .glyph(&font_ref, &['\u{1F600}'])
             .expect("grinning face glyph");
         let image = font.image(&font_ref, glyph).expect("colour bitmap");
-        assert_eq!(image.size[0], TEXTURE_WIDTH as usize);
+        assert_eq!(image.resolution()[0], TEXTURE_WIDTH as usize);
         assert!(
             image
-                .pixels
+                .pixels()
                 .iter()
                 .any(|pixel| { pixel.a() > 0 && pixel.r() != pixel.g() && pixel.g() != pixel.b() })
         );
@@ -870,7 +871,7 @@ mod tests {
         }
         let glyph = font.glyph(&font_ref, &['😀']).expect("glyph");
         let image = font.image(&font_ref, glyph).expect("picture");
-        assert_eq!(image.size[0], TEXTURE_WIDTH as usize);
+        assert_eq!(image.resolution()[0], TEXTURE_WIDTH as usize);
     }
 }
 

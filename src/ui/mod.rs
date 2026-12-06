@@ -17,6 +17,8 @@ pub mod list_nav;
 pub mod locations;
 pub mod lock;
 pub mod login;
+pub mod look;
+pub mod menu;
 pub mod message_info;
 pub mod message_keys;
 pub(crate) mod overlay;

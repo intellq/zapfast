@@ -1575,7 +1575,7 @@ mod tests {
             .read()
             .meta(texture.id)
             .expect("an allocated texture")
-            .size;
+            .resolution;
         assert_eq!(pixels, [64, 64], "decoded at the drawn size, rounded up");
     }
 

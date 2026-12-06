@@ -102,7 +102,7 @@ pub fn acquire(dir: &Path, waker: &crate::backend::Waker, verb: &str) -> Outcome
         fastframe_instance::Claim::Running(_) => return Outcome::Surfaced,
         // A copy that refuses the verb is reported as before, when it
         // simply did not answer.
-        fastframe_instance::Claim::Unanswered | fastframe_instance::Claim::Declined => {
+        _ => {
             return Outcome::Unanswered;
         }
     };

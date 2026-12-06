@@ -468,7 +468,6 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     visuals.window_fill = palette.overlay;
     visuals.extreme_bg_color = palette.surface;
     visuals.faint_bg_color = palette.surface;
-    visuals.code_bg_color = palette.surface;
     visuals.override_text_color = Some(palette.text);
     visuals.weak_text_color = Some(palette.secondary);
     visuals.hyperlink_color = palette.link;
@@ -504,7 +503,8 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     visuals.widgets.open.bg_fill = palette.surface_hover;
     visuals.widgets.open.weak_bg_fill = palette.surface_hover;
     visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
-    visuals.striped = false;
+    visuals.grid.striped = false;
+    visuals.table.striped = false;
     visuals.slider_trailing_fill = true;
     visuals.handle_shape = egui::style::HandleShape::Circle;
 
@@ -1110,6 +1110,22 @@ fn focus_outline_on_fill(
     };
     ui.ctx()
         .data_mut(|data| data.insert_temp(id.with("focus-outline"), outline));
+}
+
+/// Leaves the focused widget to show its focus itself when it lies in
+/// `ui`'s layer, as a fastframe-ui menu's rows do by their highlight: the
+/// central ring then skips it.
+pub fn no_focus_ring_in_layer(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    let Some(id) = ctx.memory(|memory| memory.focused()) else {
+        return;
+    };
+    if ctx
+        .read_response(id)
+        .is_some_and(|response| response.layer_id == ui.layer_id())
+    {
+        focus_outline(ui, id, egui::Rect::NOTHING, 0.0);
+    }
 }
 
 /// Scrolls a widget that keyboard focus reached into view. egui does not do

@@ -14648,9 +14648,9 @@ async fn with_poster(path: PathBuf, mut staged: Prepared) -> Prepared {
     }
     let poster = tokio::task::spawn_blocking(move || {
         let (frame, length) = crate::video::poster(&path, POSTER_SIDE)?;
-        let [width, height] = frame.size.map(|side| side as u32);
+        let [width, height] = frame.resolution().map(|side| side as u32);
         let rgba = frame
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|pixel| pixel.to_srgba_unmultiplied())
             .collect();

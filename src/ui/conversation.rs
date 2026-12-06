@@ -9443,7 +9443,7 @@ fn motion_clip(
             ui.painter().rect_filled(picture, 6.0, Color32::BLACK);
             paint_texture(
                 ui,
-                fit_within(texture.size_vec2(), picture),
+                fit_within(texture.resolution_vec2(), picture),
                 texture.id(),
                 Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 6.0,
@@ -9716,7 +9716,7 @@ fn video(
                 ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
                 paint_texture(
                     ui,
-                    fit_within(frame.size_vec2(), rect),
+                    fit_within(frame.resolution_vec2(), rect),
                     frame.id(),
                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                     6.0,
@@ -9737,7 +9737,7 @@ fn video(
                         ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
                         paint_texture(
                             ui,
-                            fit_within(texture.size_vec2(), rect),
+                            fit_within(texture.resolution_vec2(), rect),
                             texture.id(),
                             Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                             6.0,
@@ -10309,7 +10309,7 @@ fn video_note(
         let frame = status
             .as_ref()
             .and_then(|status| status.frame.as_ref())
-            .map(|frame| (frame.id(), frame.size_vec2()));
+            .map(|frame| (frame.id(), frame.resolution_vec2()));
         let poster = || {
             let bytes = message.thumbnail.as_deref()?;
             let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
@@ -13712,7 +13712,7 @@ fn pending_large(
             if !document && crate::app::Pending::is_video_file(path) {
                 match pending_poster(ui.ctx(), path) {
                     Some(Some((texture, length))) => {
-                        let size = fit_contain(texture.size_vec2(), stage.size(), ppp);
+                        let size = fit_contain(texture.resolution_vec2(), stage.size(), ppp);
                         let rect = Rect::from_center_size(stage.center(), size);
                         egui::Image::from_texture((texture.id(), size))
                             .corner_radius(6.0)
@@ -13813,8 +13813,8 @@ fn pending_thumbnail(
                 && crate::app::Pending::is_video_file(path)
                 && let Some(Some((texture, length))) = pending_poster(ui.ctx(), path)
             {
-                egui::Image::from_texture((texture.id(), texture.size_vec2()))
-                    .uv(cover_uv(texture.size_vec2(), rect.size()))
+                egui::Image::from_texture((texture.id(), texture.resolution_vec2()))
+                    .uv(cover_uv(texture.resolution_vec2(), rect.size()))
                     .corner_radius(6.0)
                     .paint_at(ui, rect);
                 paint_poster_marks(ui, rect, length, false);
