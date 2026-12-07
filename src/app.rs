@@ -9247,6 +9247,16 @@ impl App {
                 }
                 self.scroll_page = Some(scroll);
             }
+            Action::PointMessage(id) => {
+                if let Some(chat) = self.open_chat.clone() {
+                    self.focus_composer = false;
+                    // Focus without the ring a keyboard move shows.
+                    ctx.memory_mut(|memory| {
+                        memory.request_focus(crate::ui::message_keys::list_id(&chat))
+                    });
+                    self.message_cursor.insert(chat, id);
+                }
+            }
             Action::FocusMessages => {
                 ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
                 if let Some(chat) = self.open_chat.clone().filter(|_| self.chat_view()) {

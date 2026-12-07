@@ -3158,6 +3158,10 @@ pub enum Action {
     ScrollPage(Scroll),
     MessageCursor(crate::ui::list_nav::Step),
     FocusMessages,
+    /// Makes a clicked message the open chat's current message and gives
+    /// the list focus, without the ring a keyboard move shows.
+    PointMessage(String),
+    /// Opens a message's context menu in the open chat, from the keyboard.
     OpenMessageMenu(String),
     MessageMenuOpened,
     /// Scrolls the open chat to a message.
