@@ -47,7 +47,7 @@ RAM, compared with 1.13 GB for WhatsApp Web and its Chromium processes.
 
 ZapFast does not currently support:
 
-- Calls, status posts, communities, newsletters, and group administration.
+- Creating communities, newsletters, and most group administration.
 - Playing ordinary videos in the app; they open in your player. Voice
   messages and GIFs do play in place.
 - Replying with an attachment (replying with text or a voice message

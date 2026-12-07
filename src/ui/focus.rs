@@ -33,6 +33,7 @@ pub enum Stop {
     HeaderProfile,
     Calls,
     Updates,
+    Communities,
     Starred,
     Archived,
     Locked,
@@ -59,6 +60,10 @@ pub enum Stop {
     ManageLabels,
     /// The forward button of the bar shown while messages are selected.
     ForwardSelection,
+    /// Interactive controls inside the Communities list and overview pane.
+    CommunityBack,
+    CommunityList(u16),
+    CommunityOverview(u16),
 }
 
 #[derive(Clone, Copy, Debug)]

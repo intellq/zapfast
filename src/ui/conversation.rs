@@ -322,7 +322,13 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 } else {
                     0.0
                 };
-                let right_controls = if narrow { 108.0 } else { 72.0 } + call_controls + room.right;
+                let community = app.community_of_chat(chat).cloned();
+                // The community button sits beside Search.
+                let community_width = if community.is_some() { 36.0 } else { 0.0 };
+                let right_controls = if narrow { 108.0 } else { 72.0 }
+                    + call_controls
+                    + community_width
+                    + room.right;
                 // Treat the avatar, name, and subtitle as one info button.
                 let block = ui
                     .scope(|ui| {
@@ -455,6 +461,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         .width(width)
                         .frame(widgets::menu_frame(&palette))
                         .show(|ui| {
+                            if let Some(ref comm) = community
+                                && widgets::menu_item(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::Users),
+                                    tr("View community"),
+                                )
+                            {
+                                app.actions.push(Action::OpenCommunity(comm.id.clone()));
+                            }
                             if widgets::menu_item(ui, &palette, Some(Icon::Info), tr("Info")) {
                                 app.actions.push(Action::OpenInfo(chat.id.clone()));
                             }
@@ -622,6 +638,24 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             Action::OpenChatSearch
                         });
                     }
+                    if let Some(ref comm) = community {
+                        let comm_tip = crate::i18n::gettext(app.locale, "Community: {name}")
+                            .replace("{name}", &comm.name);
+                        let comm_btn = theme::icon_button(
+                            ui,
+                            Icon::Users,
+                            18.0,
+                            palette.secondary,
+                            palette.text,
+                            &comm_tip,
+                        );
+                        egui::Popup::menu(&comm_btn)
+                            .width(290.0)
+                            .frame(widgets::menu_frame(&palette))
+                            .show(|ui| {
+                                super::communities::switcher_popup(app, ui, comm, &chat.id);
+                            });
+                    }
                     // A narrow window shows the list or the chat, not both;
                     // this is the way back to the list.
                     if narrow {
@@ -722,7 +756,21 @@ fn subtitle(app: &App, chat: &Chat) -> (String, Color32) {
         return (text, palette.accent);
     }
     if chat.is_group() {
+        if app.is_community_announcements(chat) {
+            return (
+                crate::i18n::gettext(app.locale, "Announcements").into_owned(),
+                palette.secondary,
+            );
+        }
         let names = app.participant_names(chat);
+        if let Some(community) = app.community_of_chat(chat) {
+            let line = if names.is_empty() {
+                community.name.clone()
+            } else {
+                format!("{} · {names}", community.name)
+            };
+            return (line, palette.secondary);
+        }
         return (
             if names.is_empty() {
                 tr("Group").to_owned()

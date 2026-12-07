@@ -5,6 +5,7 @@ pub mod call;
 pub mod calls;
 mod chat_export;
 pub mod chats;
+pub mod communities;
 pub mod conversation;
 pub mod dialogs;
 pub(crate) mod focus;
@@ -142,6 +143,7 @@ fn list_pane_only(app: &App) -> bool {
         Page::Chats => app.current_chat().is_none(),
         Page::Calls => app.current_chat().is_none() || !app.call_picked(),
         Page::Updates => app.status_viewer.is_none() && !app.status_composing,
+        Page::Communities => app.current_chat().is_none() && app.selected_community.is_none(),
         Page::Settings | Page::Wallpaper => false,
     }
 }
@@ -166,7 +168,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) -> Option<egui::
     // step aside while the panel is open. The Calls tab's history needs the
     // full list pane: only the chats collapse into the rail's avatars.
     let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
-        || matches!(app.page, Page::Calls | Page::Updates);
+        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
     let rail_layout = app.settings.rail_layout;
     let mut list_width = chats::compact_width(ui.ctx(), rail_layout);
     if full_list {
@@ -208,6 +210,8 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) -> Option<egui::
                 Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
                 Page::Calls => calls::show(app, ui),
                 Page::Updates => updates::show(app, ui),
+                Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
+                Page::Communities => communities::show(app, ui),
                 Page::Wallpaper => settings::wallpaper_show(app, ui),
             }
         });
@@ -332,7 +336,8 @@ pub(crate) fn narrow(ctx: &egui::Context) -> bool {
 fn central_background(app: &App) -> egui::Color32 {
     // The Calls tab shows the open chat beside its history, or its own pane.
     let chats = app.page == Page::Chats;
-    let conversation = app.current_chat().is_some() && (chats || app.page == Page::Calls);
+    let conversation = app.current_chat().is_some()
+        && matches!(app.page, Page::Chats | Page::Calls | Page::Communities);
     if conversation {
         app.settings.wallpaper_background(&app.palette)
     } else if chats {
@@ -860,7 +865,7 @@ pub fn macos_title_strip(app: &App, ctx: &egui::Context) -> bool {
         return false;
     }
     let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
-        || matches!(app.page, Page::Calls | Page::Updates);
+        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
     // The info panel can push the rail aside, as `main_view` decides.
     let crowded = app.info_visible()
         && ctx.content_rect().width() - chats::compact_width(ctx, app.settings.rail_layout)
