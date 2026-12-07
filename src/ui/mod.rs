@@ -30,6 +30,7 @@ pub mod rail;
 pub mod settings;
 pub mod update;
 pub mod updates;
+mod viewfinder;
 mod voice_bar;
 pub mod widgets;
 
@@ -67,6 +68,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && app.reaction_target.is_none()
         && app.recording.is_none()
         && app.image_preview.is_none()
+        && app.camera.is_none()
         && app.sticker_view.is_none()
         && app.picture_edit.is_none()
         && app.emoji_start.is_none()
@@ -125,6 +127,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     call::show(app, ctx);
     app.history_rect = central.filter(|_| app.page == Page::Chats);
     image_editor::show(app, ctx);
+    viewfinder::show(app, ctx);
     overlay::finish(ctx);
     if let Some(history) = app.history_rect {
         drop_target(app, ctx, history);

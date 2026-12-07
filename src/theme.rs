@@ -682,6 +682,7 @@ fastframe_icons::icons! {
         Bell => "bell",
         BellOff => "bell-off",
         Calendar => "calendar",
+        Camera => "camera",
         Captions => "captions",
         Check => lucide "check",
         CheckCheck => "check-check",

@@ -115,6 +115,16 @@ when pressed straight after pasting, and a quick Ctrl+V tap pastes a picture
 just as a held one does. Other text fields, such as search, paste only text,
 and nothing is staged while a menu, the picker, a recording, or a full-size
 video is open.
+
+To send a photo from your camera, choose **Take photo** in the composer's **+**
+menu. The camera opens over the window; click the round button or press Enter
+to take the photo, or press Escape or the close button to leave without one.
+The camera shows you as a mirror does, and the photo is taken just as shown.
+The photo goes to the review area and the cropper opens on it, so you can crop
+or turn it, then add a caption and send it as any other picture. ZapFast uses
+the first camera it finds, and the camera turns off once the photo is taken,
+the camera is closed, or you leave the chat.
+
 They stay above the composer until you send them, with the typed text as a
 caption. Press Escape or click a file's close button to remove it. Incoming
 non-sticker attachments up to 64 MiB download when they enter view if automatic
