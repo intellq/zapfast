@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use whatsapp_rust::transport::{
     Connector, Transport, TransportEvent, TransportFactory, default_tls_connector, from_websocket,
 };
-use whatsapp_rust::wacore::net::{WHATSAPP_WEB_ORIGIN, WHATSAPP_WEB_WS_URL};
+use whatsapp_rust::wacore::net::{TransportError, WHATSAPP_WEB_ORIGIN, WHATSAPP_WEB_WS_URL};
 
 /// How long one address gets before the next one is tried, as RFC 8305 asks.
 ///
@@ -216,7 +216,13 @@ impl Default for HappyEyeballsTransportFactory {
 
 #[whatsapp_rust::async_trait]
 impl TransportFactory for HappyEyeballsTransportFactory {
-    async fn create_transport(&self) -> Result<Link, anyhow::Error> {
+    async fn create_transport(&self) -> Result<Link, TransportError> {
+        Ok(self.dial().await?)
+    }
+}
+
+impl HappyEyeballsTransportFactory {
+    async fn dial(&self) -> Result<Link, anyhow::Error> {
         let uri: http::Uri = self.url.parse()?;
         let host = uri.host().unwrap_or("web.whatsapp.com").to_owned();
         let port = uri.port_u16().unwrap_or(443);
@@ -269,17 +275,20 @@ pub async fn websocket(
     stream: TcpStream,
     via: &str,
 ) -> Result<Link, anyhow::Error> {
-    let stream = connector
-        .get_or_init(default_tls_connector)
-        .wrap(host, stream)
-        .await
-        .map_err(|error| {
-            // The library's own line about this is reduced to a category, so
-            // the TLS error itself is kept here, under our own target.
-            log::warn!("TLS {via} failed: {error}");
-            let what = tr("TLS {via} failed").replace("{via}", via);
-            anyhow::anyhow!("{what}: {error}")
-        })?;
+    let connector = match connector.get() {
+        Some(connector) => connector,
+        None => {
+            let fresh = default_tls_connector()?;
+            connector.get_or_init(|| fresh)
+        }
+    };
+    let stream = connector.wrap(host, stream).await.map_err(|error| {
+        // The library's own line about this is reduced to a category, so
+        // the TLS error itself is kept here, under our own target.
+        log::warn!("TLS {via} failed: {error}");
+        let what = tr("TLS {via} failed").replace("{via}", via);
+        anyhow::anyhow!("{what}: {error}")
+    })?;
     let (ws, _) = tokio_websockets::ClientBuilder::from_uri(uri)
         .add_header(
             http::header::ORIGIN,
