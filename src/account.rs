@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use crate::app::{AttachmentDraft, ComposerMention, Conversation};
 use crate::backend::{Backend, LinkStatus, Waker};
 use crate::model::{
-    AccountId, Chat, ChatFilter, ChatId, Contact, Label, Message, PollDraft, StickerPack,
+    AccountId, Chat, ChatFilter, ChatId, Contact, Label, Message, PollDraft, StatusUpdate,
+    StickerPack,
 };
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
@@ -154,9 +155,56 @@ pub struct Account {
     pub calls_search: String,
     /// What the new-call list's search field holds.
     pub new_call_search: String,
+    /// The status updates the Updates page lists, newest first, once read.
+    pub statuses: Vec<StatusUpdate>,
+    pub statuses_loaded: bool,
+    /// The poster whose statuses the viewer shows, and where in them it is.
+    pub status_viewer: Option<ChatId>,
+    pub status_index: usize,
+    /// Whether the composer for a new status is open, with its text,
+    /// background, and picked picture and caption.
+    pub status_composing: bool,
+    pub status_text: String,
+    pub status_background: u32,
+    pub status_image: Option<PathBuf>,
+    pub status_caption: String,
+    /// The post in flight, by its attempt number, with the draft it carries:
+    /// kept until its answer, so a failed post leaves the draft to retry and
+    /// a late answer to an older attempt changes nothing.
+    pub status_posting: Option<(u64, StatusDraft)>,
+    /// The last post attempt's number.
+    pub status_attempt: u64,
+    /// The picture pick asking now: only its answer fills the draft.
+    pub status_pick_token: u64,
+}
+
+/// A status draft as the composer holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusDraft {
+    pub text: String,
+    pub background: u32,
+    pub image: Option<PathBuf>,
+    pub caption: String,
 }
 
 impl Account {
+    /// The composer's status draft as it is now.
+    pub fn status_draft(&self) -> StatusDraft {
+        StatusDraft {
+            text: self.status_text.clone(),
+            background: self.status_background,
+            image: self.status_image.clone(),
+            caption: self.status_caption.clone(),
+        }
+    }
+
+    /// Forgets the status composer's draft once its post is answered.
+    pub fn clear_status_draft(&mut self) {
+        self.status_text.clear();
+        self.status_image = None;
+        self.status_caption.clear();
+    }
+
     /// Creates isolated chat, draft and backend state for one linked account.
     pub fn new(
         id: AccountId,
@@ -265,6 +313,18 @@ impl Account {
             new_call: false,
             calls_search: String::new(),
             new_call_search: String::new(),
+            statuses: Vec::new(),
+            statuses_loaded: false,
+            status_viewer: None,
+            status_index: 0,
+            status_composing: false,
+            status_text: String::new(),
+            status_background: crate::ui::updates::BACKGROUNDS[0],
+            status_image: None,
+            status_caption: String::new(),
+            status_posting: None,
+            status_attempt: 0,
+            status_pick_token: 0,
         }
     }
 

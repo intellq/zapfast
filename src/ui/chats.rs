@@ -49,7 +49,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .with("__resize");
     ui.ctx()
         .data_mut(|data| data.insert_temp(resize_handle_key(), handle));
-    let response = panel.show(ui, |ui| body(app, ui));
+    let response = panel.show(ui, |ui| {
+        // With no search under it, the Updates header meets its rows.
+        if app.page == Page::Updates {
+            ui.spacing_mut().item_spacing.y = 0.0;
+        }
+        body(app, ui);
+    });
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0 {
         app.settings.sidebar_width = width;
@@ -78,6 +84,8 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     header(app, ui);
     if app.page == Page::Calls {
         super::calls::list(app, ui);
+    } else if app.page == Page::Updates {
+        super::updates::list(app, ui);
     } else {
         list(app, ui);
     }
@@ -208,7 +216,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                             palette.text,
                             buttons_width,
                         );
-                    } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                    } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
                         if theme::icon_button(
                             ui,
                             Icon::ArrowLeft,
@@ -260,8 +268,12 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(header_row_id(), row.response.rect));
 
-            ui.add_space(6.0);
-            search_and_filters(app, ui);
+            // Updates has no search: its header ends as the chat header
+            // beside it does, and its rows start under it.
+            if app.page != Page::Updates {
+                ui.add_space(6.0);
+                search_and_filters(app, ui);
+            }
         });
 }
 
@@ -285,6 +297,8 @@ pub(super) fn profile_button(
 fn tab_title(page: &Page) -> &'static str {
     if *page == Page::Calls {
         "Calls"
+    } else if *page == Page::Updates {
+        "Updates"
     } else {
         "Chats"
     }
@@ -376,6 +390,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
 enum HeaderButton {
     NewChat,
     NewCall,
+    NewStatus,
     HideList,
     /// The list's own header, without the rail: Calls, Archived, Settings
     /// and the menu.
@@ -421,7 +436,16 @@ fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
         return Vec::new();
     }
     if !app.settings.rail_layout {
-        return top_buttons(app);
+        // Without the rail the menu leads to Updates, and its page adds
+        // the new-status button to the usual ones.
+        let mut buttons = top_buttons(app);
+        if app.page == Page::Updates {
+            buttons.push(HeaderButton::NewStatus);
+        }
+        return buttons;
+    }
+    if app.page == Page::Updates {
+        return vec![HeaderButton::NewStatus];
     }
     if !calls && app.show_starred {
         return Vec::new();
@@ -569,6 +593,21 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                     app.actions.push(Action::ShowNewCall(true));
                 }
             }
+            HeaderButton::NewStatus => {
+                if theme::icon_button(
+                    ui,
+                    Icon::SquarePen,
+                    HEADER_ICON,
+                    palette.secondary,
+                    palette.text,
+                    crate::i18n::gettext(app.locale, "New status").as_ref(),
+                )
+                .tab_stop(Stop::NewChat)
+                .clicked()
+                {
+                    app.actions.push(Action::ComposeStatus);
+                }
+            }
             HeaderButton::HideList => {
                 if theme::icon_button(
                     ui,
@@ -617,8 +656,9 @@ fn header_buttons_width(ui: &egui::Ui, buttons: &[HeaderButton]) -> f32 {
 
 /// The three-line button that ends the header without the rail, and the
 /// menu it opens: the starred messages, hiding the chat list (not on the
-/// Calls tab, whose history needs it, nor in a narrow window) and a new
-/// chat, with a new call first on the Calls tab.
+/// Calls or Updates tab, whose lists need it, nor in a narrow window), a new
+/// chat and, last, Status (Updates), or the way back from it, with a new
+/// call first on the Calls tab.
 fn menu_button(app: &mut App, ui: &mut egui::Ui, macos: bool) {
     let palette = app.palette;
     let menu = theme::icon_button(
@@ -643,8 +683,15 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, macos: bool) {
     );
     let new_chat = crate::i18n::gettext(locale, "New chat");
     let new_call = crate::i18n::gettext(locale, "New call");
-    let can_hide = !calls && !super::narrow(ui.ctx());
-    let mut labels = vec![starred.as_ref(), new_chat.as_ref()];
+    // Status comes last; on its page the same row leads back to the chats.
+    let on_updates = app.page == Page::Updates;
+    let status = if on_updates {
+        crate::i18n::gettext(locale, "Back to the chats")
+    } else {
+        crate::i18n::gettext(locale, "Status")
+    };
+    let can_hide = !calls && !on_updates && !super::narrow(ui.ctx());
+    let mut labels = vec![starred.as_ref(), new_chat.as_ref(), status.as_ref()];
     if can_hide {
         labels.push(hide.as_ref());
     }
@@ -668,6 +715,15 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, macos: bool) {
             }
             if widgets::menu_item(ui, &palette, Some(Icon::SquarePen), new_chat.as_ref()) {
                 app.actions.push(Action::ShowDialog(Dialog::NewChat));
+            }
+            if widgets::menu_item(ui, &palette, Some(Icon::CircleDashed), status.as_ref()) {
+                let destination = if on_updates {
+                    super::rail::Destination::Chats
+                } else {
+                    super::rail::Destination::Updates
+                };
+                let actions = destination.actions(app);
+                app.actions.extend(actions);
             }
         });
 }
@@ -755,7 +811,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                         palette.text,
                         header_buttons_width(ui, &buttons),
                     );
-                } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
                     if theme::icon_button(
                         ui,
                         Icon::ArrowLeft,
@@ -805,8 +861,12 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.ctx()
                 .data_mut(|data| data.insert_temp(header_row_id(), row.response.rect));
-            ui.add_space(6.0);
-            search_and_filters(app, ui);
+            // Updates has no search: its header ends as the chat header
+            // beside it does, and its rows start under it.
+            if app.page != Page::Updates {
+                ui.add_space(6.0);
+                search_and_filters(app, ui);
+            }
         });
 }
 
@@ -1779,8 +1839,10 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else if response.hovered() {
             widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
         }
-        let avatar_rect =
-            Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
+        let avatar_rect = Rect::from_center_size(
+            pos2(rect.left() + row_layout::AVATAR_CENTER, rect.center().y),
+            Vec2::splat(row_layout::AVATAR),
+        );
         let picture = app.avatar(&chat.id);
         widgets::paint_avatar(
             ui,
@@ -1794,8 +1856,8 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
         }
 
-        let left = rect.left() + 76.0;
-        let right = rect.right() - 14.0;
+        let left = rect.left() + row_layout::TEXT_LEFT;
+        let right = rect.right() - row_layout::RIGHT_INSET;
         let stamp = if chat.last_activity > 0 {
             crate::util::chat_stamp(app.locale, chat.last_activity)
         } else {
@@ -1807,10 +1869,10 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else {
             palette.dim
         };
-        let stamp_galley = ui
-            .painter()
-            .layout_no_wrap(stamp, theme::regular(11.5), stamp_color);
-        let name_top = rect.top() + 14.0;
+        let stamp_galley =
+            ui.painter()
+                .layout_no_wrap(stamp, theme::regular(row_layout::STAMP_SIZE), stamp_color);
+        let name_top = rect.top() + row_layout::NAME_TOP;
         ui.painter().galley(
             pos2(right - stamp_galley.size().x, name_top + 1.0),
             stamp_galley.clone(),
@@ -1818,16 +1880,16 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         );
         let name_width = (right - stamp_galley.size().x - 8.0 - left).max(0.0);
         let name_font = if unread {
-            theme::semibold(14.5)
+            theme::semibold(row_layout::NAME_SIZE)
         } else {
-            theme::medium(14.5)
+            theme::medium(row_layout::NAME_SIZE)
         };
         let name = widgets::line(ui, &title, name_font, palette.text, name_width, 1);
         name.paint(ui, pos2(left, name_top), palette.text);
 
         // Leave room for badges beside the latest-message preview.
         let mut badge_right = right;
-        let line_y = rect.top() + 38.0;
+        let line_y = rect.top() + row_layout::LINE_TOP;
         if unread {
             let width = widgets::unread_indicator(
                 ui,
@@ -2054,6 +2116,26 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     };
     popup.show(|ui| context_menu(app, ui, chat, &menu_palette));
     response
+}
+
+/// Where a chat row puts its parts, from the row's left and top edges. Other
+/// lists beside the rail (Updates) lay their rows out the same way, so their
+/// avatars and lines sit where the chats' do.
+pub(crate) mod row_layout {
+    /// The avatar's side, and its centre's distance from the row's left.
+    pub const AVATAR: f32 = 48.0;
+    pub const AVATAR_CENTER: f32 = 38.0;
+    /// Where the name and the line under it start.
+    pub const TEXT_LEFT: f32 = 76.0;
+    /// The room right of the time and the badges.
+    pub const RIGHT_INSET: f32 = 14.0;
+    /// The top of the name, and of the line under it.
+    pub const NAME_TOP: f32 = 14.0;
+    pub const LINE_TOP: f32 = 38.0;
+    /// The name's and the line's sizes, and the time's.
+    pub const NAME_SIZE: f32 = 14.5;
+    pub const LINE_SIZE: f32 = 13.0;
+    pub const STAMP_SIZE: f32 = 11.5;
 }
 
 /// The widest a chat row's full-message tooltip grows before it wraps.

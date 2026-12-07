@@ -498,6 +498,7 @@ pub fn populate(app: &mut App) {
                 full_name: Some(name.to_owned()),
                 first_name: None,
                 push_name: None,
+                saved: false,
             },
         );
     }
@@ -509,6 +510,7 @@ pub fn populate(app: &mut App) {
             full_name: Some("Dorothy Vaughan".to_owned()),
             first_name: None,
             push_name: None,
+            saved: false,
         },
     );
     for sample in SAMPLES {
@@ -1603,6 +1605,77 @@ fn message_info_sample(app: &mut App, recorded: bool) {
 /// A three-second H.264 and AAC clip, the same one the video tests decode.
 const DEMO_VIDEO: &[u8] = include_bytes!("../tests/fixtures/video/sample.mp4");
 
+/// The Updates page's sample: our own post, a person with one post seen
+/// and one new, a new picture, a picture that could not be downloaded, and
+/// a person whose only post was seen.
+fn statuses_sample(app: &mut App) {
+    use crate::model::StatusUpdate;
+    use crate::ui::updates::BACKGROUNDS;
+    app.page = Page::Updates;
+    let now = crate::util::now();
+    let status = |id: &str, sample: usize, minutes: i64, content: Content, viewed: bool| {
+        let (sender, name) = match SAMPLES.get(sample) {
+            Some(sample) => (sample.id, Some(sample.name.to_owned())),
+            None => (ME, None),
+        };
+        StatusUpdate {
+            id: id.into(),
+            sender: sender.into(),
+            sender_name: name,
+            timestamp: now - minutes * 60,
+            from_me: sender == ME,
+            content,
+            background: Some(BACKGROUNDS[(minutes as usize) % BACKGROUNDS.len()]),
+            viewed,
+            download_failed: false,
+        }
+    };
+    let picture = |path: Option<std::path::PathBuf>, caption: Option<&str>| {
+        // The fork's demo has no stock photos: the picture is not on disk.
+        let mut media = media("image/jpeg", 48_000, Some(1200), Some(800));
+        media.path = path;
+        Content::Image {
+            caption: caption.map(Into::into),
+            media,
+            motion: None,
+        }
+    };
+    let mut failed = status("status-katherine", 3, 95, picture(None, None), false);
+    failed.download_failed = true;
+    app.statuses = vec![
+        status(
+            "status-mine",
+            usize::MAX,
+            240,
+            Content::text("Slides from tonight's meetup are up"),
+            true,
+        ),
+        status(
+            "status-ada-1",
+            0,
+            180,
+            Content::text("Notes on the Analytical Engine, part one"),
+            true,
+        ),
+        status(
+            "status-ada-2",
+            0,
+            25,
+            Content::text("The engine might compose elaborate pieces of music"),
+            false,
+        ),
+        status(
+            "status-grace",
+            2,
+            12,
+            picture(None, Some("Sunset over the harbour")),
+            false,
+        ),
+        failed,
+        status("status-margaret", 5, 600, Content::text("Launch day"), true),
+    ];
+    app.statuses_loaded = true;
+}
 /// Pictures with and without captions, forwarded or not, from both sides,
 /// so the forwarded label and the time over a picture can be checked.
 fn photos_sample(app: &mut App) {
@@ -2178,6 +2251,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                             full_name: Some((*name).to_owned()),
                             first_name: None,
                             push_name: None,
+                            saved: false,
                         },
                     );
                     ids.push(id);
@@ -2591,6 +2665,27 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.new_call = part == "new-call";
                 app.call_log = log;
                 app.call_log_loaded = true;
+            }
+            // The Updates page: the list of posters, the viewer on a text
+            // post, a picture and a picture that failed to download, and the
+            // composer for a new status.
+            "updates" | "updates-viewer" | "updates-picture" | "updates-retry"
+            | "updates-composer" => {
+                statuses_sample(app);
+                match part {
+                    "updates-viewer" => {
+                        app.status_viewer = Some(SAMPLES[0].id.to_owned());
+                        app.status_index = 1;
+                    }
+                    "updates-picture" => app.status_viewer = Some(SAMPLES[2].id.to_owned()),
+                    "updates-retry" => app.status_viewer = Some(SAMPLES[3].id.to_owned()),
+                    "updates-composer" => {
+                        app.status_composing = true;
+                        app.status_text = "Off to the launch, back on Monday 🚀".into();
+                        app.status_background = crate::ui::updates::BACKGROUNDS[1];
+                    }
+                    _ => {}
+                }
             }
             "call-video" => call_sample(app, false, true),
             "call-video-incoming" => call_sample(app, true, true),
@@ -15830,6 +15925,7 @@ mod tests {
                 full_name: Some("Alex Fixture".into()),
                 first_name: None,
                 push_name: None,
+                saved: false,
             },
         );
         let mut row = message(
@@ -16553,6 +16649,7 @@ mod tests {
                 Stop::ChatSearch,
                 Stop::Chats,
                 Stop::Calls,
+                Stop::Updates,
                 Stop::Starred,
                 Stop::Archived,
                 Stop::Locked,
@@ -16671,6 +16768,7 @@ mod tests {
                         Stop::ChatSearch,
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::Updates,
                         Stop::Starred,
                         Stop::Archived,
                         Stop::Locked,
@@ -18718,6 +18816,7 @@ mod rail_tests {
                     let mut expected = vec![
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::Updates,
                         Stop::Starred,
                         Stop::Archived,
                         Stop::Locked,

@@ -1,7 +1,7 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats, Calls and Starred at the top; Archived and Locked
-//! chats (while there are any), Settings and our own avatar (the account
-//! switcher) at the bottom. While the chat list is hidden, the chats'
+//! clients have it: Chats, Calls, Updates and Starred at the top; Archived
+//! and Locked chats (while there are any), Settings and our own avatar (the
+//! account switcher) at the bottom. While the chat list is hidden, the chats'
 //! avatars fill the rail between the two, so every chat is still one click
 //! away. Beside the list they would only repeat it.
 
@@ -64,6 +64,7 @@ pub fn lights_overhang(ctx: &egui::Context) -> f32 {
 pub enum Destination {
     Chats,
     Calls,
+    Updates,
     Starred,
     Archived,
     Locked,
@@ -77,6 +78,7 @@ impl Destination {
         match self {
             Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
             Self::Calls => app.page == Page::Calls,
+            Self::Updates => app.page == Page::Updates,
             Self::Starred => app.page == Page::Chats && app.show_starred,
             Self::Archived => chats && app.show_archived,
             Self::Locked => chats && app.locked_folder_open(),
@@ -119,6 +121,11 @@ impl Destination {
             Self::Calls => {
                 if app.page != Page::Calls {
                     actions.push(Action::Open(Page::Calls));
+                }
+            }
+            Self::Updates => {
+                if app.page != Page::Updates {
+                    actions.push(Action::Open(Page::Updates));
                 }
             }
             Self::Starred => {
@@ -192,7 +199,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .filter(|destination| destination.offered(app))
         .collect();
         let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let minimum = 3.0 * CELL
+        let top = [
+            Destination::Chats,
+            Destination::Calls,
+            Destination::Updates,
+            Destination::Starred,
+        ];
+        let minimum = top.len() as f32 * CELL
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
@@ -209,7 +222,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 // the content keeps its minimum height and scrolls instead
                 // of leaving the bottom buttons beyond the window.
                 ui.set_height(height);
-                for destination in [Destination::Chats, Destination::Calls, Destination::Starred] {
+                for destination in top {
                     destination_button(app, ui, &palette, destination, CELL);
                 }
                 if hidden {
@@ -306,6 +319,15 @@ fn destination_button(
                 "{} ({})",
                 gettext(app.locale, "Calls"),
                 super::keys::label("Ctrl+Shift+2")
+            ),
+        ),
+        Destination::Updates => (
+            Icon::CircleDashed,
+            Stop::Updates,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Updates"),
+                super::keys::label("Ctrl+Shift+3")
             ),
         ),
         Destination::Starred => (

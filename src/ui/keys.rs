@@ -128,6 +128,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             match take_destination(input) {
                 Some(1) => actions.extend(super::rail::Destination::Chats.actions(app)),
                 Some(2) => actions.extend(super::rail::Destination::Calls.actions(app)),
+                Some(3) => actions.extend(super::rail::Destination::Updates.actions(app)),
                 _ => {}
             }
         }
@@ -283,11 +284,16 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::SearchSettings(String::new()));
         } else if app.page == Page::Calls && app.new_call {
             actions.push(Action::ShowNewCall(false));
+        } else if app.page == Page::Updates && app.status_composing {
+            actions.push(Action::ComposeStatus);
+        } else if app.page == Page::Updates && app.status_viewer.is_some() {
+            actions.push(Action::CloseStatusViewer);
         } else if app.page == Page::Calls && super::narrow(ctx) && app.call_picked() {
             // A narrow window shows the picked call's chat over the history:
             // Escape goes back to it, as the chat's Back does.
             actions.push(Action::CloseChat);
-        } else if app.page == Page::Settings || app.page == Page::Calls {
+        } else if app.page == Page::Settings || app.page == Page::Calls || app.page == Page::Updates
+        {
             actions.push(Action::Open(Page::Chats));
         } else if search_focused || !app.search.is_empty() {
             if !app.search.is_empty() {
@@ -455,9 +461,10 @@ fn take_chat_number(input: &mut egui::InputState) -> Option<usize> {
     number
 }
 
-/// Takes Ctrl+Shift+1 or Ctrl+Shift+2 (Cmd on macOS), the rail's Chats and
-/// Calls, and says which. It goes by the key's place on the keyboard: with
-/// Shift held, each layout reports the digit as a symbol of its own.
+/// Takes Ctrl+Shift+1, Ctrl+Shift+2 or Ctrl+Shift+3 (Cmd on macOS), the
+/// rail's Chats, Calls and Updates, and says which. It goes by the key's
+/// place on the keyboard: with Shift held, each layout reports the digit as
+/// a symbol of its own.
 fn take_destination(input: &mut egui::InputState) -> Option<u8> {
     let mut destination = None;
     input.events.retain(|event| {
@@ -474,6 +481,7 @@ fn take_destination(input: &mut egui::InputState) -> Option<u8> {
             destination = match physical_key.unwrap_or(*key) {
                 Key::Num1 => Some(1),
                 Key::Num2 => Some(2),
+                Key::Num3 => Some(3),
                 _ => None,
             };
             return destination.is_none();
@@ -737,6 +745,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ),
     ("Ctrl+Shift+1", crate::i18n::n_("Chats")),
     ("Ctrl+Shift+2", crate::i18n::n_("Calls")),
+    ("Ctrl+Shift+3", crate::i18n::n_("Updates")),
     (
         "Escape",
         crate::i18n::n_(

@@ -32,6 +32,7 @@ pub enum Stop {
     /// Archived, Settings and the menu.
     HeaderProfile,
     Calls,
+    Updates,
     Starred,
     Archived,
     Locked,
