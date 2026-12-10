@@ -953,6 +953,7 @@ fn video(
                 message,
                 path,
                 expanded: true,
+                window: true,
             },
             media,
             status,

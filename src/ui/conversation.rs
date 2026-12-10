@@ -9863,6 +9863,7 @@ fn video(
                         message: &message.id,
                         path,
                         expanded: false,
+                        window: true,
                     };
                     video_controls(ui, &controls, rect, status, actions);
                     expand_button(ui, view.locale, &message.id, path, rect, actions);
@@ -10063,6 +10064,9 @@ pub(crate) struct VideoControls<'a> {
     /// Shown in the full-window viewer: the corner button puts the video
     /// back in its message instead of filling the window.
     pub expanded: bool,
+    /// Whether the switch between the message and the whole window shows:
+    /// a status's video has no message to go back to.
+    pub window: bool,
 }
 
 pub(crate) fn video_controls(
@@ -10079,6 +10083,7 @@ pub(crate) fn video_controls(
         message,
         path,
         expanded,
+        window: switch,
     } = *controls;
     let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 32.0), rect.max);
     ui.painter().rect_filled(
@@ -10121,7 +10126,7 @@ pub(crate) fn video_controls(
     // its message; in a bubble the video's own corner button expands it.
     let window =
         Rect::from_center_size(pos2(bar.right() - 18.0, bar.center().y), Vec2::splat(26.0));
-    if expanded {
+    if expanded && switch {
         theme::paint_icon(ui, Icon::Minimize, window, 16.0, Color32::WHITE);
         if ui
             .interact(window, id.with("window"), Sense::click())
@@ -10132,7 +10137,7 @@ pub(crate) fn video_controls(
             actions.push(Action::CloseImagePreview);
         }
     }
-    let sound = if expanded {
+    let sound = if expanded && switch {
         Rect::from_center_size(
             pos2(window.left() - 15.0, bar.center().y),
             Vec2::splat(26.0),
