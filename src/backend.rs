@@ -1370,10 +1370,14 @@ pub enum Event {
         paths: Vec<PathBuf>,
         documents: bool,
     },
-    /// Live incoming message for desktop notification.
+    /// Live incoming message, for desktop notification when `notify` and
+    /// for ending its sender's typing state either way.
     Incoming {
         chat: ChatId,
         message: Box<Message>,
+        /// Whether it should raise a notification: unread, and not replayed
+        /// during history sync.
+        notify: bool,
     },
     Contacts(Vec<Contact>),
     /// The phone number of each privacy id (`<id>@lid`) that has one, as digits, so a chat or a
