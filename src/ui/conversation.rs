@@ -10438,6 +10438,7 @@ fn attachment(
     let palette = view.palette;
     let cancel_ring = std::cell::Cell::new(None);
     let save_button = std::cell::Cell::new(None);
+    let name_cut = std::cell::Cell::new(false);
     let response = Frame::new()
         .fill(palette.window.gamma_multiply(0.35))
         .corner_radius(CornerRadius::same(8))
@@ -10491,8 +10492,22 @@ fn attachment(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     // Reserve 70 points for the icon, action, and gaps.
-                    ui.set_width((card - 70.0).max(0.0));
-                    widgets::rich_text(ui, title, theme::medium(14.0), palette.text);
+                    let name_width = (card - 70.0).max(0.0);
+                    ui.set_width(name_width);
+                    // The name takes a second line before it is cut, so files
+                    // whose long names share their start can be told apart;
+                    // one still cut shows whole under the pointer.
+                    let name = widgets::line(
+                        ui,
+                        title,
+                        theme::medium(14.0),
+                        palette.text,
+                        name_width.max(1.0),
+                        2,
+                    );
+                    name_cut.set(name.galley.elided);
+                    let (_, rect) = ui.allocate_space(name.size());
+                    name.paint(ui, rect.min, palette.text);
                     let detail = match (&media.state, progress) {
                         (_, Some(percent)) => format!(
                             "{} / {} · {percent}%",
@@ -10547,6 +10562,11 @@ fn attachment(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if name_cut.get() {
+        response.on_hover_text(title)
+    } else {
+        response
+    };
     // Over the card, so it takes the click.
     let cancelled = cancel_ring.get().is_some_and(|ring| {
         ui.interact(
