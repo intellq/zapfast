@@ -2736,7 +2736,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // post, a picture, a picture that failed to download and a video,
             // and the composer for a new status.
             "updates" | "updates-viewer" | "updates-picture" | "updates-retry"
-            | "updates-video" | "updates-composer" => {
+            | "updates-video" | "updates-composer" | "updates-rtl" => {
                 statuses_sample(app);
                 match part {
                     "updates-viewer" => {
