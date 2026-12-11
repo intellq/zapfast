@@ -17019,7 +17019,7 @@ mod tests {
         // runs it: in a pass whose output it reads.
         let ctx = egui::Context::default();
         app.test_tray_shown = Some(true);
-        let mut tick = |app: &mut App| {
+        let tick = |app: &mut App| {
             ctx.begin_pass(egui::RawInput::default());
             let _ = app.headless_frame(&ctx);
             let mut output = ctx.end_pass();
