@@ -1180,8 +1180,10 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         results(app, ui);
         return;
     }
-    let chats: Vec<Chat> = app.visible_chats().into_iter().cloned().collect();
-    if chats.is_empty() {
+    // Positions in the account's chats: only the rows on screen are copied,
+    // since a row's drawing needs the app mutably.
+    let order = app.visible_chat_indices();
+    if order.is_empty() {
         // The favorites title is translated, so it is bound here: the tuple
         // below borrows it for this frame, and every other arm stays a literal.
         let favorites_title;
@@ -1216,7 +1218,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     // Rows touch: one clickable surface from top to bottom, no gaps or rules.
     ui.spacing_mut().item_spacing.y = 0.0;
     let row_height = theme::ROW_HEIGHT;
-    let total = chats.len();
+    let total = order.len();
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("chat-list")
         .auto_shrink([false, false]);
@@ -1230,7 +1232,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     let target_row = app
         .scroll_chat_into_view
         .as_ref()
-        .and_then(|target| chats.iter().position(|chat| chat.id == *target));
+        .and_then(|target| order.iter().position(|&index| app.chats[index].id == *target));
     // The copies a narrow window's slide draws have widget ids of their own:
     // they show the real list's offset instead of keeping one.
     let copy = ui
@@ -1275,7 +1277,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
             );
         }
         for index in range {
-            let chat = &chats[index];
+            let chat = &app.chats[order[index]].clone();
             // Key by chat so an open menu survives list reordering.
             let response = ui
                 .push_id(("chat", &chat.id), |ui| row(app, ui, chat))
@@ -2194,7 +2196,7 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
         compact_locked_entry(app, ui);
         return;
     }
-    let chats: Vec<Chat> = app.visible_chats().into_iter().cloned().collect();
+    let order = app.visible_chat_indices();
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("chat-rail")
         .auto_shrink([false, false]);
@@ -2217,7 +2219,7 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
         .scroll_chat_into_view
         .as_ref()
         .filter(|_| !copy)
-        .and_then(|target| chats.iter().position(|chat| chat.id == *target));
+        .and_then(|target| order.iter().position(|&index| app.chats[index].id == *target));
     if let Some(target_row) = target_row {
         let current = egui::scroll_area::State::load(ui.ctx(), list_id)
             .unwrap_or_default()
@@ -2240,7 +2242,7 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
         app.scroll_route.take(pane)
     };
     // Only the avatars on screen are laid out, however many chats there are.
-    let output = scroll_area.show_rows(ui, COMPACT_CELL, chats.len(), |ui, range| {
+    let output = scroll_area.show_rows(ui, COMPACT_CELL, order.len(), |ui, range| {
         let mut focused = None;
         if carried != 0.0 {
             ui.scroll_with_delta_animation(
@@ -2248,7 +2250,11 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
                 egui::style::ScrollAnimation::none(),
             );
         }
-        for chat in &chats[range] {
+        let shown: Vec<Chat> = order[range]
+            .iter()
+            .map(|&index| app.chats[index].clone())
+            .collect();
+        for chat in &shown {
             let response = ui
                 .push_id(("chat", &chat.id), |ui| compact_row(app, ui, chat))
                 .inner;
