@@ -53,11 +53,7 @@ pub fn show_in_folder(path: &Path) -> Result<(), RevealError> {
     result
         .or_else(|error| {
             let folder = path.parent().ok_or(error)?;
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let result = open::that_detached_with_timeout(folder, linux::LAUNCH_GRACE);
-            #[cfg(not(all(unix, not(target_os = "macos"))))]
-            let result = open::that_detached(folder);
-            result.map_err(|error| error.to_string())
+            open::that_detached(folder).map_err(|error| error.to_string())
         })
         .map_err(RevealError::Other)
 }

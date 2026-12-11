@@ -314,7 +314,7 @@ impl BoundedImageLoader {
         decode_later(Box::new(move |scratch| {
             let result = decode_into(&bytes, bound, cover, side, scratch);
             if let Ok(image) = &result {
-                crate::image_cache::sized(&ctx, &uri, std::mem::size_of_val(image.pixels()));
+                crate::image_cache::sized(&ctx, &uri, std::mem::size_of_val(&image.pixels[..]));
             }
             request.finish(result);
         }));
@@ -988,8 +988,8 @@ mod tests {
         }
         // Up to the side, a picture keeps its own pixels.
         let image = decode_bounded(&encode_png(409, 138), PHOTO, None, 409).unwrap();
-        assert_eq!(image.resolution(), [409, 138]);
-        assert_eq!(image.source_size(), egui::vec2(409.0, 138.0));
+        assert_eq!(image.size, [409, 138]);
+        assert_eq!(image.source_size, egui::vec2(409.0, 138.0));
     }
 
     /// A picture's transparent edge keeps its colour when the picture is
@@ -1006,8 +1006,8 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let image = decode_bounded(&png, PHOTO, None, 1).expect("a picture decodes");
-        assert_eq!(image.resolution(), [1, 1]);
-        let [pixel] = image.pixels()[..] else {
+        assert_eq!(image.size, [1, 1]);
+        let [pixel] = image.pixels[..] else {
             panic!("one pixel fits a side of one");
         };
         assert!(
@@ -1256,15 +1256,15 @@ mod tests {
         let image = decode_bounded(&encode_png(4000, 3000), PHOTO, Some([448, 448]), LARGE)
             .expect("a photo decodes");
         assert_eq!(
-            image.resolution(),
+            image.size,
             [597, 448],
             "the shorter side covers the box"
         );
-        assert_eq!(image.source_size(), egui::vec2(4000.0, 3000.0));
+        assert_eq!(image.source_size, egui::vec2(4000.0, 3000.0));
 
         let small = decode_bounded(&encode_png(200, 100), PHOTO, Some([448, 448]), LARGE).unwrap();
         assert_eq!(
-            small.resolution(),
+            small.size,
             [200, 100],
             "a small picture is never enlarged"
         );
@@ -1276,8 +1276,8 @@ mod tests {
     fn a_scaled_picture_still_fits_the_texture_side() {
         let image = decode_bounded(&encode_png(4000, 1000), PHOTO, Some([2048, 2048]), 1024)
             .expect("a photo decodes");
-        assert_eq!(image.resolution(), [1024, 256]);
-        assert_eq!(image.source_size(), egui::vec2(4000.0, 1000.0));
+        assert_eq!(image.size, [1024, 256]);
+        assert_eq!(image.source_size, egui::vec2(4000.0, 1000.0));
     }
 
     /// Runs `count` pictures through `decoders` and waits for them.
@@ -1351,13 +1351,13 @@ mod tests {
         .copied()
         .collect();
         let image = scaled(&pixels, [4, 2], 4, [2, 1], Orientation::NoTransforms);
-        assert_eq!(image.resolution(), [2, 1]);
+        assert_eq!(image.size, [2, 1]);
         assert_eq!(
-            image.pixels()[0],
+            image.pixels[0],
             egui::Color32::from_rgba_unmultiplied(255, 0, 0, 128),
             "red stays red beside transparency"
         );
-        assert_eq!(image.pixels()[1], egui::Color32::from_gray(150));
+        assert_eq!(image.pixels[1], egui::Color32::from_gray(150));
 
         let turned = scaled(
             &vec![9; 400 * 200 * 3],
@@ -1366,9 +1366,9 @@ mod tests {
             [50, 50],
             Orientation::Rotate90,
         );
-        assert_eq!(turned.source_size(), egui::vec2(200.0, 400.0));
+        assert_eq!(turned.source_size, egui::vec2(200.0, 400.0));
         assert_eq!(
-            turned.resolution(),
+            turned.size,
             [50, 100],
             "the shown width covers the box"
         );
@@ -1408,8 +1408,8 @@ mod tests {
         let uri = scaled_uri(path, egui::vec2(100.0, 100.0), 1.0);
         match resolve(&loader, &ctx, &uri) {
             Ok(ImagePoll::Ready { image }) => {
-                assert_eq!(image.resolution(), [256, 128]);
-                assert_eq!(image.source_size(), egui::vec2(2000.0, 1000.0));
+                assert_eq!(image.size, [256, 128]);
+                assert_eq!(image.source_size, egui::vec2(2000.0, 1000.0));
             }
             Ok(ImagePoll::Pending { .. }) => panic!("the scaled picture timed out decoding"),
             Err(err) => panic!("the scaled picture should decode, got error: {err}"),

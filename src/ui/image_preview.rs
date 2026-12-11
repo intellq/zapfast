@@ -187,6 +187,14 @@ fn panes(window: Rect, strip: bool) -> (Rect, Rect, Rect) {
     (header, stage, strip_rect)
 }
 
+/// The viewer's title: in a group, who sent the picture before the chat's name.
+fn viewer_title(chat_title: String, sender: Option<&str>, group: bool) -> String {
+    match sender.filter(|name| !name.is_empty()) {
+        Some(name) if group => format!("{name} · {chat_title}"),
+        _ => chat_title,
+    }
+}
+
 /// Title, the actions that reach the message, and the zoom controls.
 fn header(
     app: &mut App,
