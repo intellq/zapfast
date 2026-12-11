@@ -4961,10 +4961,13 @@ impl App {
                 // accepts a static key, so unknown errors stay as the worker
                 // wrote them.
                 let shown = match message.as_str() {
-                    "This file is no longer on this computer. Download it again." => crate::i18n::gettext(
-                        self.locale,
-                        "This file is no longer on this computer. Download it again.",
-                    ).into_owned(),
+                    "This file is no longer on this computer. Download it again." => {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "This file is no longer on this computer. Download it again.",
+                        )
+                        .into_owned()
+                    }
                     "This chat already has three pinned messages" => crate::i18n::gettext(
                         self.locale,
                         "This chat already has three pinned messages",

@@ -1229,10 +1229,11 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     if to_top && near_top(ui, "chat-list", row_height) {
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
-    let target_row = app
-        .scroll_chat_into_view
-        .as_ref()
-        .and_then(|target| order.iter().position(|&index| app.chats[index].id == *target));
+    let target_row = app.scroll_chat_into_view.as_ref().and_then(|target| {
+        order
+            .iter()
+            .position(|&index| app.chats[index].id == *target)
+    });
     // The copies a narrow window's slide draws have widget ids of their own:
     // they show the real list's offset instead of keeping one.
     let copy = ui
@@ -2219,7 +2220,11 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
         .scroll_chat_into_view
         .as_ref()
         .filter(|_| !copy)
-        .and_then(|target| order.iter().position(|&index| app.chats[index].id == *target));
+        .and_then(|target| {
+            order
+                .iter()
+                .position(|&index| app.chats[index].id == *target)
+        });
     if let Some(target_row) = target_row {
         let current = egui::scroll_area::State::load(ui.ctx(), list_id)
             .unwrap_or_default()

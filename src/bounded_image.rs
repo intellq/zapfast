@@ -1255,19 +1255,11 @@ mod tests {
     fn a_scaled_picture_decodes_to_cover_its_box() {
         let image = decode_bounded(&encode_png(4000, 3000), PHOTO, Some([448, 448]), LARGE)
             .expect("a photo decodes");
-        assert_eq!(
-            image.size,
-            [597, 448],
-            "the shorter side covers the box"
-        );
+        assert_eq!(image.size, [597, 448], "the shorter side covers the box");
         assert_eq!(image.source_size, egui::vec2(4000.0, 3000.0));
 
         let small = decode_bounded(&encode_png(200, 100), PHOTO, Some([448, 448]), LARGE).unwrap();
-        assert_eq!(
-            small.size,
-            [200, 100],
-            "a small picture is never enlarged"
-        );
+        assert_eq!(small.size, [200, 100], "a small picture is never enlarged");
     }
 
     /// A box can ask for more than the GPU takes, as a long panorama drawn
@@ -1367,11 +1359,7 @@ mod tests {
             Orientation::Rotate90,
         );
         assert_eq!(turned.source_size, egui::vec2(200.0, 400.0));
-        assert_eq!(
-            turned.size,
-            [50, 100],
-            "the shown width covers the box"
-        );
+        assert_eq!(turned.size, [50, 100], "the shown width covers the box");
     }
 
     #[test]
