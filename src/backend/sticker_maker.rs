@@ -57,6 +57,28 @@ pub fn make(
     Ok(crate::sticker_meta::write(&webp, &info).unwrap_or(webp))
 }
 
+/// An animated WebP attached to a message, made into an animated sticker:
+/// sent as a picture it would lose every frame but the first, as WhatsApp
+/// shows a WebP photo still. `None` for anything else, which goes as before.
+pub fn from_animated_webp(bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    if !(bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")) {
+        return None;
+    }
+    let frames = animation(bytes)?;
+    let (width, height) = frames[0].0.dimensions();
+    let crop = StickerCrop::centered(width, height);
+    let webp = match make_animated(bytes, &frames, crop, true) {
+        Ok(webp) => webp,
+        Err(error) => return Some(Err(error)),
+    };
+    let info = crate::sticker_meta::StickerInfo {
+        pack_id: "zapfast".to_owned(),
+        pack_name: "ZapFast".to_owned(),
+        ..Default::default()
+    };
+    Some(Ok(crate::sticker_meta::write(&webp, &info).unwrap_or(webp)))
+}
+
 /// The still sticker: one cropped, scaled frame.
 fn make_still(bytes: &[u8], crop: StickerCrop, transparent: bool) -> Result<Vec<u8>, String> {
     let picture = image::load_from_memory(bytes)
@@ -337,6 +359,29 @@ mod tests {
             .expect("frame")
             .data()[3];
         assert_eq!(first, 255);
+    }
+
+    #[test]
+    fn an_attached_animated_webp_becomes_an_animated_sticker() {
+        let ready = animated_webp(SIDE, 2);
+        let sticker = from_animated_webp(&ready)
+            .expect("animated")
+            .expect("makes");
+        assert_eq!(frame_count(&sticker), 2);
+        let wide = animated_webp(300, 3);
+        let sticker = from_animated_webp(&wide).expect("animated").expect("makes");
+        let decoder =
+            image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&sticker)).expect("webp");
+        assert_eq!(image::ImageDecoder::dimensions(&decoder), (SIDE, SIDE));
+        // A still WebP or another format is left to the picture path.
+        let still = encode(&image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+        .expect("encodes");
+        assert!(from_animated_webp(&still).is_none());
+        assert!(from_animated_webp(&png(8, 8, false)).is_none());
     }
 
     #[test]

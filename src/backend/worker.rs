@@ -14269,6 +14269,17 @@ async fn stage_media(
         mime,
         "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
     );
+    if mime == "image/webp" {
+        let sticker = tokio::task::spawn_blocking({
+            let bytes = bytes.clone();
+            move || super::sticker_maker::from_animated_webp(&bytes)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(sticker) = sticker {
+            return stage_sticker(sticker?).await;
+        }
+    }
     let size = bytes.len() as u64;
     let mime_owned = mime.to_owned();
     let staged = |content, mime: String, bytes| Prepared {
@@ -14474,6 +14485,10 @@ async fn upload_media(
                 proto
             })
         }
+        Content::Sticker { media, animated } => {
+            let upload = upload_counted(client, bytes, MediaType::Sticker, progress).await?;
+            sticker_message(upload, *animated, media.width, media.height)
+        }
         _ => return Err(tr("Could not encode the attachment").to_owned()),
     };
     Ok(staged)
@@ -14657,8 +14672,9 @@ async fn with_poster(path: PathBuf, mut staged: Prepared) -> Prepared {
     staged
 }
 
-/// Uploads a WebP sticker and builds its message without a library builder.
-async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, String> {
+/// A WebP sticker's row, with the bytes to upload; its message is still
+/// empty, as [`stage_media`] leaves it.
+async fn stage_sticker(bytes: Vec<u8>) -> Result<Prepared, String> {
     let (animated, width, height) = tokio::task::spawn_blocking({
         let bytes = bytes.clone();
         move || {
@@ -14671,31 +14687,8 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
     })
     .await
     .map_err(|error| error.to_string())??;
-    let upload = client
-        .upload(bytes.clone(), MediaType::Sticker, UploadOptions::default())
-        .await
-        .map_err(|error| error.to_string())?;
-    let message = {
-        let mut proto2 = wa::Message::default();
-        proto2.sticker_message = MessageField::some({
-            let mut proto = wa::message::StickerMessage::default();
-            proto.url = Some(upload.url);
-            proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_length = Some(upload.file_length);
-            proto.mimetype = Some("image/webp".to_owned());
-            proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.is_animated = Some(animated);
-            proto.width = Some(width);
-            proto.height = Some(height);
-            proto
-        });
-        proto2
-    };
     Ok(Prepared {
-        message,
+        message: wa::Message::default(),
         content: Content::Sticker {
             media: media(
                 Some(&"image/webp".to_owned()),
@@ -14710,6 +14703,51 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
         mime: "image/webp".to_owned(),
         file_name: None,
     })
+}
+
+/// A sticker's message for an uploaded WebP, built without a library builder.
+fn sticker_message(
+    upload: whatsapp_rust::upload::UploadResponse,
+    animated: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> wa::Message {
+    let mut message = wa::Message::default();
+    message.sticker_message = MessageField::some({
+        let mut proto = wa::message::StickerMessage::default();
+        proto.url = Some(upload.url);
+        proto.direct_path = Some(upload.direct_path);
+        proto.media_key = Some(upload.media_key.to_vec());
+        proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        proto.file_sha256 = Some(upload.file_sha256.to_vec());
+        proto.file_length = Some(upload.file_length);
+        proto.mimetype = Some("image/webp".to_owned());
+        proto.media_key_timestamp = Some(upload.media_key_timestamp);
+        proto.is_animated = Some(animated);
+        proto.width = width;
+        proto.height = height;
+        proto
+    });
+    message
+}
+
+/// Uploads a WebP sticker and builds its message.
+async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, String> {
+    let mut staged = stage_sticker(bytes).await?;
+    let upload = client
+        .upload(
+            staged.bytes.clone(),
+            MediaType::Sticker,
+            UploadOptions::default(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let (animated, width, height) = match &staged.content {
+        Content::Sticker { media, animated } => (*animated, media.width, media.height),
+        _ => unreachable!("a staged sticker"),
+    };
+    staged.message = sticker_message(upload, animated, width, height);
+    Ok(staged)
 }
 
 fn percent_encode(text: &str) -> String {
