@@ -1168,6 +1168,7 @@ impl Body<'_> {
         );
         let texture = call_texture(ui, &mut self.textures.local, "zapfast-call-local", &image);
         egui::Image::new((texture, size))
+            .uv(mirrored(WHOLE_PICTURE))
             .corner_radius(CornerRadius::same(10))
             .paint_at(ui, at);
         ui.painter().rect_stroke(
@@ -1294,14 +1295,17 @@ impl Body<'_> {
                         if let Some(kept) = kept {
                             self.textures.members.insert(person.id.clone(), kept);
                         }
-                        video_tile(ui, &person.name, texture, image_size(&image), rect);
+                        let uv = cover_uv(image_size(&image), rect.size());
+                        video_tile(ui, &person.name, texture, uv, rect);
                     }
                     None => person_tile(ui, *locale, palette, person, rect),
                 },
                 Tile::Me(image) => {
                     let texture =
                         call_texture(ui, &mut self.textures.local, "zapfast-call-local", &image);
-                    video_tile(ui, &you, texture, image_size(&image), rect);
+                    // Our own camera shows us as a mirror does.
+                    let uv = mirrored(cover_uv(image_size(&image), rect.size()));
+                    video_tile(ui, &you, texture, uv, rect);
                     if call.muted {
                         muted_badge(ui, palette, rect);
                     }
@@ -2147,11 +2151,11 @@ fn tile_fill(palette: &Palette) -> Color32 {
     )
 }
 
-/// A member's tile while their camera is on: the picture fills it, cropped to its shape as
-/// WhatsApp's grid does, with their name on a plate in the corner.
-fn video_tile(ui: &mut egui::Ui, name: &str, texture: egui::TextureId, size: Vec2, rect: Rect) {
+/// A member's tile while their camera is on: the part of the picture `uv` names fills it, cropped
+/// to its shape as WhatsApp's grid does, with their name on a plate in the corner.
+fn video_tile(ui: &mut egui::Ui, name: &str, texture: egui::TextureId, uv: Rect, rect: Rect) {
     egui::Image::new((texture, rect.size()))
-        .uv(cover_uv(size, rect.size()))
+        .uv(uv)
         .corner_radius(CornerRadius::same(12))
         .paint_at(ui, rect);
     let label = ui
@@ -2175,12 +2179,24 @@ fn video_tile(ui: &mut egui::Ui, name: &str, texture: egui::TextureId, size: Vec
     );
 }
 
-/// The part of a picture of `image` size that covers a tile of `tile` size: the middle of it, cut
-/// down on whichever side is too long.
+/// The texture coordinates of a picture shown whole.
+const WHOLE_PICTURE: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+/// `uv` with its left and right swapped: our own camera shows us as a mirror
+/// does, so moving to one side moves the picture to that side. Only what we
+/// see turns; the video sent to the others is never mirrored.
+fn mirrored(uv: Rect) -> Rect {
+    Rect::from_min_max(
+        egui::pos2(uv.right(), uv.top()),
+        egui::pos2(uv.left(), uv.bottom()),
+    )
+}
+
+/// The part of a picture of `image` size that covers a tile of `tile` size:
+/// the middle of it, cut down on whichever side is too long.
 fn cover_uv(image: Vec2, tile: Vec2) -> Rect {
-    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if image.x <= 0.0 || image.y <= 0.0 || tile.x <= 0.0 || tile.y <= 0.0 {
-        return full;
+        return WHOLE_PICTURE;
     }
     let (picture, frame) = (image.x / image.y, tile.x / tile.y);
     if picture > frame {
