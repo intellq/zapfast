@@ -38,7 +38,6 @@ src/ui/login.rs
 src/ui/mod.rs
 src/ui/polls.rs
 src/ui/update.rs
-src/ui/video_view.rs
 src/wallpaper.rs
 src/main.rs
 src/kwin_rule.rs
@@ -55,3 +54,7 @@ src/backend/worker/archive_chats.rs
 src/ui/voice_bar.rs
 src/backend/worker/disappearing.rs
 src/ui/message_keys.rs
+src/ui/updates.rs
+src/backend/worker/statuses.rs
+src/ui/communities.rs
+src/camera.rs

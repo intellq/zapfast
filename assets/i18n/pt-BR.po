@@ -6437,3 +6437,195 @@ msgstr "Entrar"
 
 msgid "Copy link"
 msgstr "Copiar link"
+
+msgid "Search communities or groups"
+msgstr "Pesquisar comunidades ou grupos"
+
+msgid "New status"
+msgstr "Novo status"
+
+msgid "Refresh communities"
+msgstr "Atualizar comunidades"
+
+msgid "Status"
+msgstr "Status"
+
+msgid "Communities"
+msgstr "Comunidades"
+
+msgid "View community"
+msgstr "Ver comunidade"
+
+msgid "Community: {name}"
+msgstr "Comunidade: {name}"
+
+msgid "Announcements"
+msgstr "Avisos"
+
+msgid "Take photo"
+msgstr "Tirar foto"
+
+msgid "Could not refresh communities: {error}"
+msgstr "Não foi possível atualizar as comunidades: {error}"
+
+msgid "Joined community group."
+msgstr "Você entrou no grupo da comunidade."
+
+msgid "Updates"
+msgstr "Atualizações"
+
+msgid "Olive"
+msgstr "Oliva"
+
+msgid "Gray"
+msgstr "Cinza"
+
+msgid "Color"
+msgstr "Cor"
+
+msgid "My status"
+msgstr "Meu status"
+
+msgid "No updates"
+msgstr "Nenhuma atualização"
+
+msgid "Reading this account's status updates."
+msgstr "Lendo os status desta conta."
+
+msgid "1 update"
+msgstr "1 atualização"
+
+msgid "{count} updates"
+msgstr "{count} atualizações"
+
+msgid "{count} new"
+msgstr "{count} novas"
+
+msgid "Previous"
+msgstr "Anterior"
+
+msgid "Next"
+msgstr "Avançar"
+
+msgid "Downloading the picture…"
+msgstr "Baixando a foto…"
+
+msgid "Could not download the picture"
+msgstr "Não foi possível baixar a foto"
+
+msgid "Downloading the video…"
+msgstr "Baixando o vídeo…"
+
+msgid "Could not download the video"
+msgstr "Não foi possível baixar o vídeo"
+
+msgid "Remove the picture"
+msgstr "Remover a foto"
+
+msgid "Post"
+msgstr "Publicar"
+
+msgid "Caption"
+msgstr "Legenda"
+
+msgid "Type a status"
+msgstr "Digite um status"
+
+msgid "Add a picture"
+msgstr "Adicionar uma foto"
+
+msgid "Your status audience has not reached this device yet"
+msgstr "A privacidade do seu status ainda não chegou a este dispositivo"
+
+msgid "No contacts to share the status with"
+msgstr "Nenhum contato com quem compartilhar o status"
+
+msgid "Choose a picture for your status"
+msgstr "Escolha uma foto para o seu status"
+
+msgid "{} group"
+msgid_plural "{} groups"
+msgstr[0] "{} grupo"
+msgstr[1] "{} grupos"
+
+msgid "Loading communities"
+msgstr "Carregando as comunidades"
+
+msgid "Fetching your WhatsApp Communities and subgroups…"
+msgstr "Buscando suas comunidades do WhatsApp e os grupos delas…"
+
+msgid "No communities yet"
+msgstr "Nenhuma comunidade ainda"
+
+msgid "Communities you participate in on WhatsApp appear here."
+msgstr "As comunidades de que você participa no WhatsApp aparecem aqui."
+
+msgid "No matching communities"
+msgstr "Nenhuma comunidade encontrada"
+
+msgid "Try another community or group name."
+msgstr "Tente outro nome de comunidade ou grupo."
+
+msgid "Community"
+msgstr "Comunidade"
+
+msgid "View all"
+msgstr "Ver todos"
+
+msgid "Not joined"
+msgstr "Você não participa"
+
+msgid "Back to communities"
+msgstr "Voltar às comunidades"
+
+msgid "Choose a community on the left to inspect its announcements and groups."
+msgstr "Escolha uma comunidade à esquerda para ver os avisos e os grupos dela."
+
+msgid "Open Announcements"
+msgstr "Abrir Avisos"
+
+msgid "Refreshing…"
+msgstr "Atualizando…"
+
+msgid "Refresh"
+msgstr "Atualizar"
+
+msgid "Groups you're in"
+msgstr "Grupos de que você participa"
+
+msgid "Groups you can join"
+msgstr "Grupos em que você pode entrar"
+
+msgid "Other groups"
+msgstr "Outros grupos"
+
+
+msgid "Green"
+msgstr "Verde"
+
+msgid "Blue"
+msgstr "Azul"
+
+msgid "Purple"
+msgstr "Roxo"
+
+msgid "Red"
+msgstr "Vermelho"
+
+msgid ""
+"Status updates from your contacts, and the ones you post, appear here for "
+"24 hours."
+msgstr ""
+"Os status dos seus contatos, e os que você publica, aparecem aqui por 24 "
+"horas."
+
+msgid ""
+"Click a person to see their status. Updates disappear after 24 hours."
+msgstr ""
+"Clique em uma pessoa para ver o status dela. Os status somem depois de 24 "
+"horas."
+
+msgid "Your status audience names someone this device does not know yet"
+msgstr ""
+"A privacidade do seu status cita alguém que este dispositivo ainda não "
+"conhece"
