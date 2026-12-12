@@ -543,6 +543,8 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     style.animation_time = 0.12;
     style.url_in_tooltip = false;
     ctx.set_global_style(style);
+    // fastframe-ui's components (the menus it draws) take the palette too.
+    crate::ui::look::install(ctx, palette);
 }
 
 /// The interface's typeface (Settings, Appearance, Font).
@@ -946,7 +948,9 @@ pub fn pill_button(ui: &mut egui::Ui, palette: &Palette, label: &str, primary: b
     } else {
         palette.text
     };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
+    // Right-to-left words read in their own order, as in the messages.
+    let galley =
+        fastframe_ui::bidi::reorder(ui.painter().layout_no_wrap(label.to_string(), font, color));
     let padding = Vec2::new(18.0, 8.0);
     let size = galley.size() + padding * 2.0;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -1585,7 +1589,7 @@ mod tests {
     #[test]
     fn spotifast_palettes_also_colour_the_conversation() {
         let themes: Vec<_> = presets().collect();
-        assert_eq!(themes.len(), 10);
+        assert_eq!(themes.len(), 12);
         for theme in themes {
             let palette = theme.palette;
             assert_eq!(palette.chat, palette.window);
@@ -1616,7 +1620,7 @@ mod tests {
                 palette.dark,
                 !matches!(
                     theme.filename.as_str(),
-                    "Catppuccin Latte.json" | "Rose Pine Dawn.json"
+                    "Alucard.json" | "Catppuccin Latte.json" | "Rose Pine Dawn.json"
                 )
             );
         }

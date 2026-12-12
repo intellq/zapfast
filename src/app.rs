@@ -5786,6 +5786,7 @@ impl App {
     /// Closes the currently open conversation, parking any unsent draft and
     /// attachments before clearing transient reply and composer UI state.
     fn close_open_chat(&mut self) {
+        self.close_info();
         if let Some(chat) = self.open_chat.take() {
             self.save_attachment_draft(&chat);
             self.stop_composing(&chat);
@@ -17542,6 +17543,9 @@ mod tests {
             assert_eq!(asked.indicator, None, "no busy indicator is drawn");
             asked.delay
         };
+        // A new context asks for a couple of passes of its own at first.
+        let settled = (0..4).any(|_| tick(&mut app).is_none());
+        assert!(settled, "nothing due, so the context settles");
         assert_eq!(tick(&mut app), None, "nothing due, so no repaint is asked");
         app.settings_dirty = true;
         app.last_settings_save = Instant::now();
