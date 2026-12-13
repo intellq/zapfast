@@ -26324,7 +26324,7 @@ mod chat_removal_tests {
                     wa_events::DeleteChatUpdate::builder()
                         .jid(CHAT.parse().unwrap())
                         .delete_media(false)
-                        .timestamp((std::time::UNIX_EPOCH + Duration::from_secs(300)).into())
+                        .timestamp(whatsapp_rust::wacore::time::from_secs(300).unwrap())
                         .action(Box::new({
                             let mut proto2 = wa::sync_action_value::DeleteChatAction::default();
                             proto2.message_range = Some({
@@ -26645,7 +26645,7 @@ mod chat_removal_tests {
         let now = whatsapp_rust::wacore::time::now_utc();
         worker
             .archive
-            .star(CHAT, "m1", now.timestamp() + 10_000)
+            .star(CHAT, "m1", now.as_secs() + 10_000)
             .unwrap();
         worker.star_generation.insert((CHAT.into(), "m1".into()), 3);
         let stale = wa_events::StarUpdate::builder()

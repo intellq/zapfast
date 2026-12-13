@@ -613,7 +613,7 @@ fn process_folded_snapshot(
                      authenticated records and skipping the aggregate comparison",
                     collection_name,
                     version,
-                    snapshot.records.len()
+                    count
                 );
                 initial_state.mac_mismatch_fatal = true;
             } else {

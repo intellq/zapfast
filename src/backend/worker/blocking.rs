@@ -59,12 +59,13 @@ struct FetchBlocklist;
 
 impl IqSpec for FetchBlocklist {
     type Response = Blocklist;
+    type Error = std::convert::Infallible;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         GetBlocklistSpec.build_iq()
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> anyhow::Result<Blocklist> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Blocklist, Self::Error> {
         Ok(match response.get_optional_child("list") {
             Some(list) => parse_blocklist(list.get_children_by_tag("item")),
             None => parse_blocklist(response.get_children_by_tag("item")),
