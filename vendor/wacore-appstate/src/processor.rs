@@ -1598,10 +1598,10 @@ mod tests {
         let mut key = wa::KeyId::default();
         key.id = Some(key_id);
         let mut snapshot = wa::SyncdSnapshot::default();
-        snapshot.version = buffa::MessageField::some(version);
+        snapshot.version = waproto::protobuf::MessageField::some(version);
         snapshot.records = vec![record];
         snapshot.mac = Some(vec![9u8; 32]);
-        snapshot.key_id = buffa::MessageField::some(key);
+        snapshot.key_id = waproto::protobuf::MessageField::some(key);
         (snapshot, keys)
     }
 
