@@ -4744,9 +4744,9 @@ impl Worker {
                 } else {
                     None
                 };
-                let applied =
-                    self.archive
-                        .set_muted_at(&chat, until, update.timestamp.as_millis());
+                let applied = self
+                    .archive
+                    .set_muted_at(&chat, until, update.timestamp.as_millis());
                 log::debug!(
                     "app state: mute of a {} until {until:?} (full sync: {}, stored: {})",
                     if chat.ends_with("@g.us") {
@@ -5618,13 +5618,7 @@ impl Worker {
             return;
         }
         if let Some(reaction) = base.reaction_message.as_option() {
-            self.store_plain_reaction(
-                &chat,
-                &sender,
-                from_me,
-                reaction,
-                info.timestamp.as_secs(),
-            );
+            self.store_plain_reaction(&chat, &sender, from_me, reaction, info.timestamp.as_secs());
             return;
         }
         if base.enc_reaction_message.is_set() {
@@ -11222,13 +11216,7 @@ impl Worker {
             .ok()
             .flatten()
             .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
-            .and_then(|message| {
-                message
-                    .base_message()
-                    .sticker_message
-                    .as_option()
-                    .cloned()
-            });
+            .and_then(|message| message.base_message().sticker_message.as_option().cloned());
         let (Some(client), Some(sticker)) = (self.client.clone(), sticker) else {
             self.sticker_posters.remove(&(chat, id));
             return;
