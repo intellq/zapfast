@@ -25,7 +25,7 @@ async fn replacing_status_privacy_releases_the_assembled_copy() {
     );
     let first = {
         let mut proto = wa::sync_action_value::StatusPrivacyAction::default();
-        proto.mode = Some(buffa::EnumValue::Unknown(99));
+        proto.mode = Some(waproto::protobuf::EnumValue::Unknown(99));
         proto.user_jid = vec!["120363000000000042@lid".into()];
         proto
     };
@@ -52,7 +52,7 @@ async fn replacing_status_privacy_releases_the_assembled_copy() {
 
     let second = {
         let mut proto = wa::sync_action_value::StatusPrivacyAction::default();
-        proto.mode = Some(buffa::EnumValue::Unknown(100));
+        proto.mode = Some(waproto::protobuf::EnumValue::Unknown(100));
         proto
     };
     persistence_manager
@@ -387,7 +387,7 @@ async fn test_ack_dispatches_server_ack_event() {
                 if ack.id == "ack-evt-1"
                     && ack.class.as_deref() == Some("message")
                     && ack.from.as_ref().is_some_and(|j| j.to_string() == "123456789@s.whatsapp.net")
-                    && ack.timestamp.is_some_and(|t| t.timestamp() == 1_720_000_000)
+                    && ack.timestamp.is_some_and(|t| t.as_secs() == 1_720_000_000)
                     && ack.error.is_none()
         )),
         "server <ack> should dispatch Event::ServerAck with class/from/t"
@@ -1143,8 +1143,7 @@ async fn test_primary_phone_session_probe_fails_without_pn() {
 
     let err = result.unwrap_err();
     assert!(
-        err.downcast_ref::<ClientError>()
-            .is_some_and(|e| matches!(e, ClientError::NotLoggedIn)),
+        matches!(err, ClientError::NotLoggedIn),
         "Error should be ClientError::NotLoggedIn, got: {}",
         err
     );
@@ -1968,7 +1967,11 @@ async fn temporary_ban_carries_message_url_and_stanza() {
     match &*events.try_recv().expect("402 dispatches TemporaryBan") {
         Event::TemporaryBan(ban) => {
             assert_eq!(ban.code, TempBanReason::SentToTooManyPeople);
-            assert_eq!(ban.expire, chrono::Duration::seconds(3600));
+            assert_eq!(ban.expire, Duration::from_secs(3600));
+            assert_eq!(
+                serde_json::to_value(ban).unwrap()["expire"],
+                serde_json::json!([3600, 0])
+            );
             assert_eq!(ban.message.as_deref(), Some("too many messages"));
             assert_eq!(ban.url.as_deref(), Some("https://faq.example.invalid/ban"));
             assert!(ban.raw.is_some(), "the <failure> stanza must survive");
@@ -3657,16 +3660,22 @@ async fn runtime_cache_config_propagates_nondefault_settings() {
     struct StubStore;
     #[async_trait::async_trait]
     impl crate::cache_store::CacheStore for StubStore {
-        async fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+        async fn get(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
             Ok(None)
         }
-        async fn set(&self, _: &str, _: &str, _: &[u8], _: Option<Duration>) -> Result<()> {
+        async fn set(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: Option<Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
             Ok(())
         }
-        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+        async fn delete(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<()> {
             Ok(())
         }
-        async fn clear(&self, _: &str) -> Result<()> {
+        async fn clear(&self, _: &str) -> crate::cache_store::CacheResult<()> {
             Ok(())
         }
     }
@@ -3757,7 +3766,8 @@ async fn runtime_cache_config_honors_disabled_recent_cache() {
 /// the runtime-retained `RuntimeCacheConfig` (456 B down to 136 B on the
 /// structs). A struct-level delta alone does not prove the per-client saving,
 /// since neighbor-field padding could absorb part of it. The current fixed
-/// client layout is 3256 B after removing the unused Device copy, before
+/// client layout is 3208 B after removing the unused Device copy and the
+/// per-client stanza router, before
 /// feature-sized fields and the 56 B pending
 /// call-offer tracker. The tracker is needed even without the VoIP subsystem:
 /// a terminate must cancel an offer paused on identity learning. It retains
@@ -3776,18 +3786,22 @@ async fn runtime_cache_config_honors_disabled_recent_cache() {
 fn client_size_pins_runtime_cache_config_saving() {
     use std::mem::size_of;
 
-    // Fixed part after removing the duplicate chatstate RwLock<Arc<[handler]>>
-    // table (32 inline bytes on this target); its count remains one pointer.
+    // The fixed part excludes the duplicate chatstate table and the 48-byte
+    // stanza router replaced by static dispatch.
     // Every size-varying attachment is measured in this same build and stacked
     // on top, so only an unaccounted layout move trips the assert.
     // The original fixed base included a 1032 B Device copy in CoreClient.
     // PersistenceManager already owns the authoritative device and snapshots;
     // the SDK now retains only the same event bus. Future core Device layout
     // changes must not change this SDK budget.
-    let mut expected = (4288 - 1032)
+    #[cfg(target_os = "windows")]
+    let base: usize = 4232;
+    #[cfg(not(target_os = "windows"))]
+    let base: usize = 4240;
+    let mut expected = (base - 1032)
         + size_of::<subsystem::Subsystems>()
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
-        + size_of::<Arc<std::sync::Mutex<crate::retry::HistoryPayloadRegistry>>>()
+        + size_of::<crate::retry::HistoryPayloadRegistryCell>()
         + size_of::<Option<Arc<dyn crate::ConnectAdmission>>>();
     // Coalesced reuploads add a 56 B map on x86_64. Moving the two waiter
     // mutex/Vec registries behind Arcs removes 48 inline bytes; their counters
@@ -3811,16 +3825,12 @@ fn client_size_pins_runtime_cache_config_saving() {
     }
     #[cfg(feature = "mobile-core")]
     {
-        // These are separate fields, not an independently aligned tuple. In
-        // the x86_64 test layout the four-byte handshake counter fits existing
-        // scalar/tail padding; only the shared pointer extends Client.
-        expected += size_of::<Option<Arc<crate::RegisteredMobileSession>>>();
+        // Count the primary/companion discriminant together with its session handle.
+        expected += size_of::<Option<crate::mobile_session::MobileSession>>();
     }
     #[cfg(feature = "bench-harness")]
     {
-        // Only the benchmark carries this one-pointer attachment (4368 ->
-        // 4376 B on x86_64 defaults). The fixed base and production budgets
-        // stay unchanged, just as for the other feature-sized attachments.
+        // Only the benchmark carries this one-pointer attachment.
         expected += size_of::<Arc<bench_startup::StartupTasks>>();
     }
     expected += size_of::<AppStateDownloads>();
@@ -3850,6 +3860,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Snapshot recovery state is built on the first recovery reply, so the
     // client carries only its cell; count it rather than raising the base.
     expected += size_of::<std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>>();
+    expected += size_of::<std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>>();
     // The detached storage owner now also owns the reusable arena, replacing
     // its former inline async mutex. Account for the actual attachment rather
     // than raising the fixed Client base; retention includes test-only gates.
@@ -3906,6 +3917,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Pool coordination lives behind an Arc; only the resolved width adds
     // a word to Client compared with the original single-permit design.
     expected += size_of::<usize>();
+    expected += size_of::<std::sync::OnceLock<Box<wasa::WasaRootManager>>>();
+    // This checkpoint exists only in test builds and must not raise the production base.
+    expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
@@ -3930,16 +3944,22 @@ async fn non_group_cache_stores_are_owned_by_live_caches_only() {
     struct StubStore;
     #[async_trait::async_trait]
     impl crate::cache_store::CacheStore for StubStore {
-        async fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+        async fn get(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
             Ok(None)
         }
-        async fn set(&self, _: &str, _: &str, _: &[u8], _: Option<Duration>) -> Result<()> {
+        async fn set(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: Option<Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
             Ok(())
         }
-        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+        async fn delete(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<()> {
             Ok(())
         }
-        async fn clear(&self, _: &str) -> Result<()> {
+        async fn clear(&self, _: &str) -> crate::cache_store::CacheResult<()> {
             Ok(())
         }
     }
@@ -4058,18 +4078,16 @@ async fn held_group_distribution_lane_survives_capacity_pressure() {
 
 #[tokio::test]
 async fn active_chat_lane_survives_capacity_pressure() {
-    fn test_lane() -> (ChatLane, async_channel::Receiver<Box<QueuedChatMessage>>) {
+    fn test_lane() -> (ChatLane, async_channel::Receiver<QueuedChatMessage>) {
         let (queue_tx, queue_rx) = async_channel::unbounded();
         (
             ChatLane {
                 generation: 0,
                 enqueue_lock: Arc::new(Mutex::new(())),
-                queue_tx,
+                queue_tx: queue_tx.into(),
                 byte_budget: Arc::new(crate::inbound_queue::ByteBudget::new(
                     crate::inbound_queue::CHAT_BYTES,
                 )),
-                global_budget: crate::inbound_queue::QueueBudgets::default().chat,
-                work: Arc::default(),
                 worker_running: Arc::new(Mutex::new(())),
             },
             queue_rx,
@@ -4098,7 +4116,9 @@ async fn active_chat_lane_survives_capacity_pressure() {
         .attr("from", first.clone())
         .attr("id", "ACTIVE-LANE-1")
         .build();
-    first_lane.try_enqueue(node_to_owned_ref(node)).unwrap();
+    first_lane
+        .try_enqueue(client.inbound_queues(), node_to_owned_ref(node))
+        .unwrap();
     drop(first_lane);
     let active_message = first_rx.recv().await.unwrap();
 
@@ -4117,7 +4137,7 @@ async fn active_chat_lane_survives_capacity_pressure() {
         .attr("id", "ACTIVE-LANE-2")
         .build();
     first_again
-        .try_enqueue(node_to_owned_ref(next_node))
+        .try_enqueue(client.inbound_queues(), node_to_owned_ref(next_node))
         .unwrap();
     drop(first_again);
     drop(active_message);
@@ -4226,7 +4246,7 @@ async fn assert_teardown_flush_order(reconnect_immediately: Option<bool>) {
 
     #[async_trait]
     impl crate::transport::Transport for BlockingTransport {
-        async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+        async fn send(&self, _data: Bytes) -> Result<(), crate::transport::TransportError> {
             let _ = self.send_started.try_send(());
             let _ = self.release_send.recv().await;
             self.send_done.store(true, Ordering::Release);
@@ -4702,7 +4722,7 @@ async fn raw_bytes_burst_surfaces_transport_then_poisoned_per_frame() {
         .expect("one result")
         .expect_err("the transport is configured to fail");
     assert!(matches!(
-        transport_error.kind,
+        transport_error.kind(),
         EncryptSendErrorKind::Transport
     ));
     assert!(transport_error.is_transport_unavailable());
@@ -4719,7 +4739,7 @@ async fn raw_bytes_burst_surfaces_transport_then_poisoned_per_frame() {
         .expect("one result")
         .expect_err("the sender must reject work after an ambiguous write");
     assert!(matches!(
-        poisoned_error.kind,
+        poisoned_error.kind(),
         EncryptSendErrorKind::Poisoned
     ));
     assert!(poisoned_error.is_transport_unavailable());
@@ -4813,7 +4833,7 @@ async fn raw_bytes_burst_surfaces_a_closed_sender_per_frame() {
         .pop()
         .expect("one result")
         .expect_err("the sender receiver was dropped at construction");
-    assert!(matches!(error.kind, EncryptSendErrorKind::ChannelClosed));
+    assert!(matches!(error.kind(), EncryptSendErrorKind::ChannelClosed));
     assert!(error.is_transport_unavailable());
     assert!(frames.is_empty());
     assert_eq!(frames.capacity(), retained_capacity);
@@ -4834,7 +4854,7 @@ async fn delivery_receipt_worker_sends_and_releases_flush() {
 
     #[async_trait]
     impl crate::transport::Transport for CountingTransport {
-        async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+        async fn send(&self, _data: Bytes) -> Result<(), crate::transport::TransportError> {
             self.sends.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -4962,7 +4982,7 @@ async fn flush_waits_for_queued_delivery_receipts() {
 
     #[async_trait]
     impl crate::transport::Transport for BlockingTransport {
-        async fn send(&self, _data: Bytes) -> Result<(), anyhow::Error> {
+        async fn send(&self, _data: Bytes) -> Result<(), crate::transport::TransportError> {
             let _ = self.send_started.try_send(());
             let _ = self.release_send.recv().await;
             Ok(())
@@ -5608,12 +5628,8 @@ async fn memory_report_counts_the_offline_device_sync_queue() {
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 }
 
-/// The LID/PN cache's side maps grow with the contact list for the process
-/// lifetime, one entry per identifier and one per persisted pair, and were
-/// invisible to the report; the counts must surface and the bytes must be the
-/// table alone, since both maps hold the entry's own strings.
 #[tokio::test]
-async fn memory_report_counts_lid_pn_side_maps() {
+async fn memory_report_counts_lid_pn_hashes_and_persisted_pairs() {
     let client = crate::test_utils::create_test_client_with_name("lid_pn_side_maps").await;
     let before = client.memory_report().await;
     assert_eq!(before.lid_pn_contact_hash_entries.entries, 0);
@@ -5636,10 +5652,8 @@ async fn memory_report_counts_lid_pn_side_maps() {
         "both sides of a pair are hash-indexed"
     );
     assert_eq!(report.lid_pn_persisted_entries.entries, 1);
-    assert!(
-        report.lid_pn_contact_hash_entries.bytes > 0 && report.lid_pn_persisted_entries.bytes > 0,
-        "table structure is charged even though the strings are the entry's"
-    );
+    assert!(report.lid_pn_contact_hash_entries.bytes > 0);
+    assert_eq!(report.lid_pn_persisted_entries.bytes, 0);
     assert!(
         report.lid_pn_contact_hash_entries.bytes < report.lid_pn_lid_entries.bytes,
         "a side map must not re-charge the payload the entry map already counts"
@@ -5665,12 +5679,10 @@ async fn memory_report_sums_chat_lane_backlog() {
     let lane = ChatLane {
         generation: 0,
         enqueue_lock: Arc::new(Mutex::new(())),
-        queue_tx,
+        queue_tx: queue_tx.into(),
         byte_budget: Arc::new(crate::inbound_queue::ByteBudget::new(
             crate::inbound_queue::CHAT_BYTES,
         )),
-        global_budget: Arc::clone(&client.inbound_queues().chat),
-        work: Arc::clone(&client.inbound_queues().work),
         worker_running: Arc::new(Mutex::new(())),
     };
     client.chat_lanes.insert(chat.clone(), lane.clone()).await;
@@ -5679,7 +5691,7 @@ async fn memory_report_sums_chat_lane_backlog() {
             .attr("from", chat.clone())
             .attr("id", id)
             .build();
-        lane.try_enqueue(node_to_owned_ref(node))
+        lane.try_enqueue(client.inbound_queues(), node_to_owned_ref(node))
             .expect("three messages fit the bounded lane");
     }
 
@@ -6317,7 +6329,7 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
             jid: "13135550100@s.whatsapp.net".parse().expect("valid jid"),
             invalidate_group_cache: false,
             dm_devices: None,
-            dm_unreached: Vec::new(),
+            ack_devices: Vec::new(),
             registered_epoch,
         })
     };
@@ -9649,19 +9661,17 @@ async fn reconnect_success_publishes_connected_while_prekey_upload_is_blocked() 
 fn detached_chat_lane(
     client: &Arc<Client>,
     items: usize,
-) -> (ChatLane, async_channel::Receiver<Box<QueuedChatMessage>>) {
+) -> (ChatLane, async_channel::Receiver<QueuedChatMessage>) {
     let (queue_tx, queue_rx) = async_channel::bounded(items);
     (
         ChatLane {
             generation: client.connection_generation.load(Ordering::Acquire),
-            queue_tx,
+            queue_tx: queue_tx.into(),
             enqueue_lock: Arc::default(),
             worker_running: Arc::default(),
             byte_budget: Arc::new(crate::inbound_queue::ByteBudget::new(
                 crate::inbound_queue::CHAT_BYTES,
             )),
-            global_budget: Arc::clone(&client.inbound_queues().chat),
-            work: Arc::default(),
         },
         queue_rx,
     )
@@ -9708,6 +9718,73 @@ fn offline_message(chat: &Jid, id: usize) -> Arc<OwnedNodeRef> {
             .bytes(vec![id as u8; 1024])
             .build(),
     )
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_receipts_wait_for_ack_capacity_before_pulling_a_third_batch() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let (tx, rx) = async_channel::bounded(crate::inbound_queue::ACK_QUEUE_ITEMS);
+    assert!(client.inbound_queues().ack_queue().set(tx).is_ok());
+    let receipt = |id: usize| {
+        const GROUPS: usize = 50;
+        node_to_owned_ref(
+            NodeBuilder::new("receipt")
+                .attr("from", format!("1203630000000{:02}@g.us", id % GROUPS))
+                .attr(
+                    "participant",
+                    format!("1555000{:04}@s.whatsapp.net", id / GROUPS),
+                )
+                .attr("id", format!("OFFLINE-RECEIPT-{id}"))
+                .attr("offline", "1")
+                .build(),
+        )
+    };
+
+    const BATCH: usize = offline_resume::BATCH_SIZE as usize;
+    client
+        .process_node(node_to_owned_ref(offline_preview(3 * BATCH)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    for id in 0..BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    crate::test_utils::poll_until("the second offline batch request", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    for id in BATCH..2 * BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    assert_eq!(rx.len(), 2 * BATCH);
+    assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
+    crate::test_utils::poll_until("the third request to park behind ACK work", || {
+        client.offline_batch.deferred()
+    })
+    .await;
+    assert_eq!(offline_batch_requests(&recorder), vec![BATCH as u32; 2]);
+
+    let in_flight = rx.try_recv().unwrap();
+    for _ in 1..BATCH {
+        drop(rx.try_recv().unwrap());
+    }
+    assert!(client.offline_batch.deferred());
+    drop(in_flight);
+    crate::test_utils::poll_until("ACK completion to release the third request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    for id in 2 * BATCH..3 * BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    assert_eq!(rx.len(), 2 * BATCH);
+    assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
 }
 
 /// The review case of whatsapp-rust#1814: a 1,000-item backlog pulled in
@@ -9916,8 +9993,11 @@ async fn offline_admissions_are_settled_by_every_way_a_queued_message_ends() {
     let node = offline_message(&chat, 4);
     let offline = client.offline_batch.admit(generation, &node);
     assert_eq!(client.offline_batch.admitted(), 3);
+    let enqueue = lane.enqueue_lock.lock().await;
     match lane
         .enqueue_scoped(
+            client.inbound_queues(),
+            &enqueue,
             node,
             client.connection_shutdown_signal(),
             &*client.runtime,
@@ -9929,6 +10009,7 @@ async fn offline_admissions_are_settled_by_every_way_a_queued_message_ends() {
         Err(async_channel::TrySendError::Closed(_)) => panic!("the queue is still open"),
         Ok(()) => panic!("a full lane must refuse the message"),
     }
+    drop(enqueue);
     assert_eq!(
         (
             client.offline_batch.admitted(),
@@ -10087,7 +10168,10 @@ async fn group_notifications_queued_in_a_lane_obey_the_same_bound() {
     struct Durable;
     #[async_trait::async_trait]
     impl crate::GroupNotificationDurabilityHook for Durable {
-        async fn on_notification(&self, _: Arc<OwnedNodeRef>) -> Result<()> {
+        async fn on_notification(
+            &self,
+            _: Arc<OwnedNodeRef>,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }

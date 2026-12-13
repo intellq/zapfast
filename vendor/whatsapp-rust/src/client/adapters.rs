@@ -1,7 +1,6 @@
 //! Signal/sender-key store adapters, per-session locks and noise socket access.
 
 use super::*;
-use anyhow::Context as _;
 
 /// Own the receive quiescence before acquiring session/mapping/registry locks.
 /// Pending rows are committed before this scope is exposed, so its flushes
@@ -22,22 +21,24 @@ impl SignalMaintenance<'_> {
         (self.connection_generation, self.semaphore_generation)
     }
 
-    pub(crate) fn ensure_current(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.client.connection_generation.load(Ordering::Acquire) == self.connection_generation
-                && self
-                    .client
-                    .message_semaphore_generation
-                    .load(Ordering::SeqCst)
-                    == self.semaphore_generation,
-            "connection or processing permit changed during Signal maintenance"
-        );
+    pub(crate) fn ensure_current(&self) -> Result<(), SignalMaintenanceError> {
+        if self.client.connection_generation.load(Ordering::Acquire) != self.connection_generation
+            || self
+                .client
+                .message_semaphore_generation
+                .load(Ordering::SeqCst)
+                != self.semaphore_generation
+        {
+            return Err(SignalMaintenanceError::ConnectionChanged);
+        }
         Ok(())
     }
 
     // Keep the cache-flush polling body shared by recovery and notifications.
     #[inline(never)]
-    pub(crate) fn flush(&self) -> wacore::runtime::BoxFuture<'_, Result<()>> {
+    pub(crate) fn flush(
+        &self,
+    ) -> wacore::runtime::BoxFuture<'_, Result<(), SignalMaintenanceError>> {
         Box::pin(async move {
             self.ensure_current()?;
             self.client.flush_signal_cache().await?;
@@ -50,7 +51,7 @@ impl SignalMaintenance<'_> {
         &'a self,
         user: &'a str,
         record: &'a wacore::store::traits::DeviceListRecord,
-    ) -> wacore::runtime::BoxFuture<'a, Result<()>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), SignalMaintenanceError>> {
         Box::pin(async move {
             self.ensure_current()?;
             let _change = self
@@ -91,7 +92,7 @@ impl Client {
     #[inline(never)]
     pub(crate) fn begin_signal_maintenance(
         self: &Arc<Self>,
-    ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>>> {
+    ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
         // Share this state machine across recovery, refresh and notification
         // callers instead of duplicating the commit/permit polling branches.
         Box::pin(async move {
@@ -100,24 +101,23 @@ impl Client {
             loop {
                 let (semaphore_generation, _) = self.read_message_semaphore();
                 let permits = self.acquire_message_quiescence().await;
-                anyhow::ensure!(
-                    self.connection_generation.load(Ordering::Acquire) == connection_generation,
-                    "connection changed while entering Signal maintenance"
-                );
+                if self.connection_generation.load(Ordering::Acquire) != connection_generation {
+                    return Err(SignalMaintenanceError::ConnectionChanged);
+                }
                 if self.message_semaphore_generation.load(Ordering::SeqCst) != semaphore_generation
                 {
                     drop(permits);
                     continue;
                 }
-                anyhow::ensure!(
-                    self.commit_inbound_batch_quiesced(Some(connection_generation))
-                        .await,
-                    "pending inbound rows could not commit before Signal maintenance"
-                );
-                anyhow::ensure!(
-                    self.connection_generation.load(Ordering::Acquire) == connection_generation,
-                    "connection changed while committing Signal maintenance rows"
-                );
+                if !self
+                    .commit_inbound_batch_quiesced(Some(connection_generation))
+                    .await
+                {
+                    return Err(SignalMaintenanceError::DrainCommitFailed);
+                }
+                if self.connection_generation.load(Ordering::Acquire) != connection_generation {
+                    return Err(SignalMaintenanceError::ConnectionChanged);
+                }
                 // Completing a deferred drain can widen the semaphore. Re-enter
                 // on the new instance before exposing a permit ownership proof.
                 if self.message_semaphore_generation.load(Ordering::SeqCst) != semaphore_generation
@@ -218,7 +218,9 @@ impl Client {
     /// Flush the in-memory signal cache to the database backend. Invoked by the
     /// send path (synchronously, pre-wire), the receive-path coalescer, and the
     /// drain/retry/teardown recovery paths — not unconditionally per message.
-    pub(crate) async fn flush_signal_cache(&self) -> Result<(), anyhow::Error> {
+    pub(crate) async fn flush_signal_cache(
+        &self,
+    ) -> Result<(), wacore::store::signal_cache::SignalCacheFlushError> {
         // Clone the backend before awaiting so a slow write cannot retain the
         // device guard and stall every concurrent Device write.
         let backend = self
@@ -226,10 +228,7 @@ impl Client {
             .get_device_snapshot()
             .backend
             .clone();
-        self.signal_cache
-            .flush(&*backend)
-            .await
-            .context("Failed to flush signal cache")
+        self.signal_cache.flush(&*backend).await
     }
 
     /// Signal-cache flush that is safe while the offline drain is active.
@@ -259,10 +258,10 @@ impl Client {
         // deactivated while we waited for the permit.
         let drain_active = self.inbound_commit_batch.is_active();
         if drain_active && let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) {
-            return if client
-                .flush_inbound_commits_under_permit(false, None, None)
-                .await
-            {
+            // Boxed: the commit future is ~1.3 KB and would otherwise be inlined
+            // into every caller's state, including the flush worker that each
+            // receive spawns, while only the drain branch ever polls it.
+            return if Box::pin(client.flush_inbound_commits_under_permit(false, None, None)).await {
                 Ok(())
             } else {
                 Err(SignalMaintenanceError::DrainCommitFailed)
@@ -292,21 +291,36 @@ impl Client {
     /// A failure must abort the send — transmitting a ciphertext whose lease
     /// could not be persisted reintroduces the counter-reuse window.
     ///
-    /// The gate is deliberately a GLOBAL predicate, not one scoped to the
-    /// addresses this stanza encrypted for: the send path does not carry them
-    /// back up, and erring toward an extra flush is the safe direction (it can
-    /// over-flush, never under-flush). The cost is a sharp edge under a failing
-    /// backend: another session's pending lease makes this send flush, and that
-    /// flush's failure aborts this send too — the same collateral every send
-    /// took before leases existed, now limited to the window where some lease
-    /// is actually unpersisted. So "a lease-covered send needs no flush" is a
-    /// statement about what this send REQUIRES, not a promise it never flushes.
+    /// A memoized DM fanout carries the full set of possible Signal addresses.
+    /// Other sends still use the global predicate because their session and
+    /// sender-key dependencies are not carried through publication.
     pub(crate) async fn confirm_signal_state_pre_wire(
         &self,
-    ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, anyhow::Error> {
+        dm_devices: Option<&wacore::send::ResolvedDmDevices>,
+    ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, SignalMaintenanceError>
+    {
         use wacore::session_engine::publication::SignalCommitOutcome;
-        if self.signal_cache.needs_pre_wire_flush().await {
-            self.flush_signal_cache_batch_safe().await?;
+        let immediate = match dm_devices {
+            Some(devices) => self.signal_cache.try_needs_pre_wire_flush_for_dm(devices),
+            None => self.signal_cache.try_needs_pre_wire_flush(),
+        };
+        let needs_flush = match immediate {
+            Some(needs_flush) => needs_flush,
+            // A rare deferred check must not grow every send's future.
+            None => {
+                Box::pin(async {
+                    match dm_devices {
+                        Some(devices) => {
+                            self.signal_cache.needs_pre_wire_flush_for_dm(devices).await
+                        }
+                        None => self.signal_cache.needs_pre_wire_flush().await,
+                    }
+                })
+                .await
+            }
+        };
+        if needs_flush {
+            Box::pin(self.flush_signal_cache_batch_safe()).await?;
             return Ok(SignalCommitOutcome::CommittedWrite);
         }
         self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
@@ -348,16 +362,13 @@ mod tests {
         crate::test_utils::seed_peer_session(&client, &peer).await;
         backend.set_fail_session_writes(true);
 
+        use crate::error::ErrorChainExt;
         let error = client
             .flush_signal_cache()
             .await
             .expect_err("injected backend failure must propagate");
-        let chain: Vec<String> = error.chain().map(ToString::to_string).collect();
+        let chain: Vec<String> = error.sources().map(ToString::to_string).collect();
 
-        assert_eq!(
-            chain.first().map(String::as_str),
-            Some("Failed to flush signal cache")
-        );
         assert!(
             chain
                 .iter()

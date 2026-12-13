@@ -2,7 +2,7 @@
 
 Cópia do crate principal de
 [oxidezap/whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) no commit
-`719f29498124acaede51c555c8f1c7a1c423fb3d` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
+`8d17998a49e08ffbc3d7ff24ba0df88819928572` (o mesmo que o `Cargo.toml` fixa), ligada pelo `[patch]` do
 `Cargo.toml` do ZapFast. O manifesto foi gerado sem o workspace: os campos
 herdados viraram os valores desse commit e os crates irmãos (`wacore`,
 `wacore-binary`, `wacore-noise`, `waproto` e os de armazenamento, transporte e

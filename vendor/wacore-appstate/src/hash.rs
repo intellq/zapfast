@@ -23,8 +23,8 @@ pub struct HashState {
     /// Mirrors WA Web's `isCollectionInMacMismatchFatal`
     /// (`WAWebGetCollectionVersion`): set the first time a *patch* fails the
     /// snapshotMac comparison, after which the comparison is skipped entirely
-    /// (`WAWebSyncdAntiTampering`, `if (E && k) return null`). `patchMac` - the
-    /// only MAC that proves authorship, since the server cannot compute it -
+    /// (`WAWebSyncdAntiTampering`, `if (E && k) return null`). `patchMac` — the
+    /// only MAC that proves authorship, since the server cannot compute it —
     /// stays enforced on every patch either way.
     ///
     /// Unlike WA Web, which merges the flag forward forever, a snapshot resets it:
@@ -132,17 +132,17 @@ pub struct HashUpdateResult {
 ///
 /// Mirrors `MAC_DEDUP_SCAN_LIMIT` in `wacore`'s appstate sync, which measured
 /// the same trade-off over the same kind of key (#856).
-const MAC_DEDUP_SCAN_LIMIT: usize = 64;
+pub(crate) const MAC_DEDUP_SCAN_LIMIT: usize = 64;
 
 /// Where a value blob's MAC starts, by WA Web's arithmetic rather than by ours.
 ///
 /// `valueMacFromIndexAndValueCipherText` is
 /// `new Uint8Array(v).slice(t - MAC_LENGTH)` with `t = v.byteLength`
 /// (`WAWebSyncdCrypto`), and that subtraction goes negative on a blob shorter
-/// than a MAC - where `Array.prototype.slice` counts a negative start *from the
+/// than a MAC — where `Array.prototype.slice` counts a negative start *from the
 /// end again*, so the length is subtracted twice. A 31-byte blob is therefore
-/// not folded whole; `slice(-1)` folds its last byte. The obvious reading -
-/// "a negative start means the whole buffer" - is right for exactly the lengths
+/// not folded whole; `slice(-1)` folds its last byte. The obvious reading —
+/// "a negative start means the whole buffer" — is right for exactly the lengths
 /// at or below 16, which is why it survived being written down once: 16 and 0
 /// agree with it and 31 does not.
 ///
@@ -164,9 +164,9 @@ impl HashState {
         &mut self,
         mutations: &[wa::SyncdMutation],
         mut get_prev_set_value_mac: F,
-    ) -> (HashUpdateResult, anyhow::Result<()>)
+    ) -> (HashUpdateResult, Result<(), AppStateError>)
     where
-        F: FnMut(&[u8], usize) -> anyhow::Result<Option<Vec<u8>>>,
+        F: FnMut(&[u8], usize) -> Result<Option<Vec<u8>>, AppStateError>,
     {
         // WA Web index-mode (WAWebSyncdAntiTampering, gate `d`): when every mutation
         // carries an index, a SET whose index is also REMOVEd in the same patch must
@@ -185,7 +185,7 @@ impl HashState {
         let index_mode = mutations.iter().all(|m| index_mac_of(m).is_some());
         // Membership set over REMOVE index_macs, which are HMAC outputs (uniformly
         // random). A linear-scan Vec beats a SipHash HashSet at the patch sizes seen
-        // in practice - the same trade-off as detect_duplicate_index_in_patch and
+        // in practice — the same trade-off as detect_duplicate_index_in_patch and
         // collect_unique_index_macs (#856). Only `.contains()` is queried below, so an
         // unconditional push is membership-equivalent to the set (a malformed duplicate
         // REMOVE is rejected by the duplicate-index guard regardless).
@@ -216,9 +216,7 @@ impl HashState {
                     let Some(op) = v.as_known() else {
                         return (
                             result,
-                            Err(anyhow::anyhow!(AppStateError::UnsupportedSyncdOperation(
-                                v.to_i32()
-                            ))),
+                            Err(AppStateError::UnsupportedSyncdOperation(v.to_i32())),
                         );
                     };
                     op
@@ -250,7 +248,7 @@ impl HashState {
                             );
                         }
                     }
-                    Err(e) => return (result, Err(anyhow::anyhow!(e))),
+                    Err(e) => return (result, Err(e)),
                 }
             }
         }
@@ -273,13 +271,13 @@ impl HashState {
     /// and folds `[...map.values()]` (`WAWebSyncdAntiTampering`), so when a
     /// snapshot carries the same index twice only the last record counts.
     /// Folding both instead leaves the ltHash one value MAC heavier than the one
-    /// the server signed, and the snapshotMac can then never match - the
+    /// the server signed, and the snapshotMac can then never match — the
     /// collection is unsyncable for good, every recovery path answering
     /// `snapshot MAC mismatch`. The store already keys the same way
     /// (`put_mutation_macs`, `on_conflict((name, index_mac, device_id))`), so
     /// before this the ltHash and the store disagreed about the same snapshot.
     ///
-    /// The key is `hex(index.blob)`, and hex of nothing is the empty string -
+    /// The key is `hex(index.blob)`, and hex of nothing is the empty string —
     /// so a record with no index message, one whose index message carries no
     /// blob, and one whose blob is present but empty are *one* key in that Map,
     /// and only the last of them in list order survives it. Executed against
@@ -294,7 +292,7 @@ impl HashState {
     /// A value blob shorter than a MAC is folded rather than dropped, for the
     /// same reason: `valueMacFromIndexAndValueCipherText` is
     /// `new Uint8Array(v).slice(len - MAC_LENGTH)`, which neither throws nor
-    /// yields 32 bytes on a short buffer - it answers *something*, WA Web folds
+    /// yields 32 bytes on a short buffer — it answers *something*, WA Web folds
     /// it, and the server signed a snapshot that includes it. Dropping it here
     /// is the ltHash disagreeing with the MAC it will be checked against, which
     /// is a judgement about what a MAC ought to look like paid for with the
@@ -307,12 +305,11 @@ impl HashState {
     /// restating the rule, which is how a count and a fold drift apart.
     pub fn update_hash_from_records(&mut self, records: &[wa::SyncdRecord]) -> FoldReport {
         // Borrow the MAC tails; no Vec<u8> allocation per MAC.
-        let mut added: Vec<&[u8]> = Vec::with_capacity(records.len());
         let mut indexed: Vec<(&[u8], &[u8])> = Vec::with_capacity(records.len());
         // Counted here rather than recomputed by a caller, for the reason the
         // fold reports its own total: an unkeyed record is what a snapshot
         // looks like when something upstream lost the index, and after this
-        // fix it is invisible in `folded` - several of them contribute one
+        // fix it is invisible in `folded` — several of them contribute one
         // value MAC between them, exactly as they do at the far end.
         let mut unkeyed = 0usize;
         let mut valueless = 0usize;
@@ -346,34 +343,37 @@ impl HashState {
             indexed.push((index_mac, value_mac));
         }
 
-        if indexed.len() <= MAC_DEDUP_SCAN_LIMIT {
+        let folded = if indexed.len() <= MAC_DEDUP_SCAN_LIMIT {
             // Index MACs are HMAC outputs (uniformly random), so at these sizes a
-            // linear scan beats a SipHash set - the same trade-off as
+            // linear scan beats a SipHash set — the same trade-off as
             // collect_unique_index_macs (#856). Walking backwards makes the first
             // hit the last record, which is the one WA Web's Map keeps.
             let mut seen: Vec<&[u8]> = Vec::with_capacity(indexed.len());
-            for (index_mac, value_mac) in indexed.iter().rev() {
-                if !seen.contains(index_mac) {
-                    seen.push(index_mac);
-                    added.push(value_mac);
-                }
-            }
+            let winners = indexed
+                .into_iter()
+                .rev()
+                .filter_map(|(index_mac, value_mac)| {
+                    if !seen.contains(&index_mac) {
+                        seen.push(index_mac);
+                        Some(value_mac)
+                    } else {
+                        None
+                    }
+                });
+            WAPATCH_INTEGRITY.add_from_iter(&mut self.hash, winners)
         } else {
             // Above the scan limit the sort wins despite ordering every entry.
-            // `sort_by` is stable, so within one index the encounter order - and
-            // therefore which record is last - survives.
+            // `sort_by` is stable, so within one index the encounter order — and
+            // therefore which record is last — survives.
             indexed.sort_by(|a, b| a.0.cmp(b.0));
-            let mut rest = indexed.as_slice();
-            while let Some((index_mac, _)) = rest.first() {
-                let run = rest.partition_point(|(candidate, _)| candidate == index_mac);
-                added.push(rest[run - 1].1);
-                rest = &rest[run..];
-            }
-        }
+            let winners = indexed
+                .chunk_by(|a, b| a.0 == b.0)
+                .map(|run| run[run.len() - 1].1);
+            WAPATCH_INTEGRITY.add_from_iter(&mut self.hash, winners)
+        };
 
-        WAPATCH_INTEGRITY.subtract_then_add_in_place(&mut self.hash, &[] as &[&[u8]], &added);
         FoldReport {
-            folded: added.len(),
+            folded,
             unkeyed,
             valueless,
         }
@@ -399,7 +399,7 @@ pub fn generate_patch_mac(patch: &wa::SyncdPatch, name: &str, key: &[u8], versio
         mac.update(sm);
     }
     for m in &patch.mutations {
-        // `m.record.is_set()` is a field-presence check (buffa's `MessageField`),
+        // `m.record.is_set()` checks the presence of the message field,
         // not a filter on the SET operation: WA Web folds every mutation's value
         // blob in, REMOVE included, so narrowing this to SET would change the MAC
         // of every patch carrying a removal.
@@ -422,13 +422,13 @@ pub fn generate_patch_mac(patch: &wa::SyncdPatch, name: &str, key: &[u8], versio
 /// same blob, and two spellings of one rule are how they come to disagree. The
 /// patch path used to require `blob.len() >= 32` and drop the mutation when it
 /// was not met, which made a patch carrying a short blob MAC as though that
-/// mutation were absent - for a single-mutation patch, the empty patch's MAC.
+/// mutation were absent — for a single-mutation patch, the empty patch's MAC.
 pub(crate) fn value_mac_tail(blob: &[u8]) -> &[u8] {
     &blob[value_mac_start(blob.len())..]
 }
 
 /// Encodes an app-state collection version the way WA Web's
-/// `to64BitNetworkOrder` does - which, despite the name, is *not* a 64-bit
+/// `to64BitNetworkOrder` does — which, despite the name, is *not* a 64-bit
 /// big-endian integer:
 ///
 /// ```js
@@ -442,7 +442,7 @@ pub(crate) fn value_mac_tail(blob: &[u8]) -> &[u8] {
 /// takes its argument modulo 2^32 (WebIDL `unsigned long` conversion). So the
 /// top four bytes are always zero and the version rides in the low four:
 /// `version mod 2^32`, not the version. Same shape as the `octetLength` buffer
-/// in `generate_content_mac` below - eight zero bytes with only the tail
+/// in `generate_content_mac` below — eight zero bytes with only the tail
 /// written.
 ///
 /// Verified by executing the bundle's own function: version `2^32` yields
@@ -454,7 +454,7 @@ pub(crate) fn value_mac_tail(blob: &[u8]) -> &[u8] {
 /// than swallowed. It is not an error: refusing would desynchronize us from a
 /// server whose own client accepts the value, and the MAC we produce is still
 /// the correct one. Real collection versions are small (57, 88, 234, 253
-/// observed), so the branch is never taken in practice - it exists so that if
+/// observed), so the branch is never taken in practice — it exists so that if
 /// it ever is, there is a line saying why the version in the log stopped
 /// agreeing with the version in the MAC.
 fn version_to_64_bit_network_order(version: u64) -> [u8; 8] {
@@ -477,6 +477,20 @@ pub fn generate_content_mac(
     key_id: &[u8],
     key: &[u8],
 ) -> [u8; 32] {
+    content_mac_with(
+        operation,
+        data,
+        key_id,
+        Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts any key length"),
+    )
+}
+
+pub(crate) fn content_mac_with(
+    operation: wa::syncd_mutation::SyncdOperation,
+    data: &[u8],
+    key_id: &[u8],
+    mut mac: Hmac<Sha512>,
+) -> [u8; 32] {
     let op_byte = [operation as u8 + 1];
     // WA Web (WAWebSyncdMutationKeyApi.Crypto) packs the associated-data length as
     // a single u8 at the low byte of an 8-byte zero buffer:
@@ -487,7 +501,6 @@ pub fn generate_content_mac(
     // Typed HMACs rather than `CryptographicMac::new("...")`: these two run per
     // decoded record, and the string-dispatched enum costs a name compare chain
     // plus a Sha512-sized stack object on every call. Output is byte-identical.
-    let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(&op_byte);
     mac.update(key_id);
     mac.update(data);
@@ -499,7 +512,13 @@ pub fn generate_content_mac(
 }
 
 fn index_mac_array(index_json_bytes: &[u8], key: &[u8; 32]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    index_mac_with(
+        index_json_bytes,
+        Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length"),
+    )
+}
+
+fn index_mac_with(index_json_bytes: &[u8], mut mac: Hmac<Sha256>) -> [u8; 32] {
     mac.update(index_json_bytes);
     mac.finalize().into_bytes().into()
 }
@@ -513,9 +532,21 @@ pub fn validate_index_mac(
     expected_mac: &[u8],
     key: &[u8; 32],
 ) -> Result<(), AppStateError> {
+    validate_index_mac_with(
+        index_json_bytes,
+        expected_mac,
+        Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length"),
+    )
+}
+
+pub(crate) fn validate_index_mac_with(
+    index_json_bytes: &[u8],
+    expected_mac: &[u8],
+    mac: Hmac<Sha256>,
+) -> Result<(), AppStateError> {
     // Compare against the stack array: no heap allocation per validated record.
     if !bool::from(
-        index_mac_array(index_json_bytes, key)
+        index_mac_with(index_json_bytes, mac)
             .as_slice()
             .ct_eq(expected_mac),
     ) {
@@ -541,27 +572,27 @@ mod tests {
         });
 
         let value = if let Some(b) = value_blob {
-            buffa::MessageField::some({
+            waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdValue::default();
                 proto.blob = Some(b);
                 proto
             })
         } else {
-            buffa::MessageField::none()
+            waproto::protobuf::MessageField::none()
         };
 
         {
             let mut proto = wa::SyncdMutation::default();
             proto.operation = Some(operation.into());
-            proto.record = buffa::MessageField::some({
+            proto.record = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdRecord::default();
-                proto.index = buffa::MessageField::some({
+                proto.index = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdIndex::default();
                     proto.blob = Some(index_mac);
                     proto
                 });
                 proto.value = value;
-                proto.key_id = buffa::MessageField::some({
+                proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
                     proto.id = Some(b"test_key_id".to_vec());
                     proto
@@ -777,19 +808,19 @@ mod tests {
                 .map(|(operation, blob)| {
                     let mut proto = wa::SyncdMutation::default();
                     proto.operation = Some((*operation).into());
-                    proto.record = buffa::MessageField::some({
+                    proto.record = waproto::protobuf::MessageField::some({
                         let mut proto = wa::SyncdRecord::default();
-                        proto.index = buffa::MessageField::some({
+                        proto.index = waproto::protobuf::MessageField::some({
                             let mut proto = wa::SyncdIndex::default();
                             proto.blob = Some(vec![0u8; 32]);
                             proto
                         });
-                        proto.value = buffa::MessageField::some({
+                        proto.value = waproto::protobuf::MessageField::some({
                             let mut proto = wa::SyncdValue::default();
                             proto.blob = Some(hex::decode(blob).expect("vector hex"));
                             proto
                         });
-                        proto.key_id = buffa::MessageField::some({
+                        proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
                             proto.id = Some(b"test_key_id".to_vec());
                             proto
@@ -927,7 +958,7 @@ mod tests {
     }
 
     /// A 31-byte blob contributes its last *one* byte, and a 0-byte blob nothing
-    /// - the two ends of the negative-slice rule, both between full-length
+    /// — the two ends of the negative-slice rule, both between full-length
     /// neighbours so a wrong length shifts the whole HMAC input.
     ///
     /// Vectors `short-blob-31-between-two-normal` and
@@ -1025,7 +1056,7 @@ mod tests {
         blob.extend_from_slice(value_mac);
         {
             let mut proto = wa::SyncdRecord::default();
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdValue::default();
                 proto.blob = Some(blob);
                 proto
@@ -1039,17 +1070,17 @@ mod tests {
         blob.extend_from_slice(value_mac);
         {
             let mut proto = wa::SyncdRecord::default();
-            proto.index = buffa::MessageField::some({
+            proto.index = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdIndex::default();
                 proto.blob = Some(index_mac.to_vec());
                 proto
             });
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdValue::default();
                 proto.blob = Some(blob);
                 proto
             });
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(b"test_key_id".to_vec());
                 proto
@@ -1312,17 +1343,17 @@ mod tests {
     fn vector_record(index: Option<&str>, value: &str) -> wa::SyncdRecord {
         {
             let mut proto = wa::SyncdRecord::default();
-            proto.index = buffa::MessageField::some({
+            proto.index = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdIndex::default();
                 proto.blob = index.map(hex_to_bytes);
                 proto
             });
-            proto.value = buffa::MessageField::some({
+            proto.value = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdValue::default();
                 proto.blob = Some(hex_to_bytes(value));
                 proto
             });
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(b"unit-3".to_vec());
                 proto
@@ -1496,7 +1527,7 @@ mod tests {
             // The last version a u32 can hold, and the last one that survives
             // the round trip.
             (u32::MAX as u64, "00000000ffffffff"),
-            // 2^32 wraps to zero - the whole of this bug.
+            // 2^32 wraps to zero — the whole of this bug.
             (1u64 << 32, "0000000000000000"),
             ((1u64 << 32) + 1, "0000000000000001"),
             (1u64 << 40, "0000000000000000"),
@@ -1643,19 +1674,19 @@ mod tests {
             proto.mutations = vec![{
                 let mut proto = wa::SyncdMutation::default();
                 proto.operation = Some(wa::syncd_mutation::SyncdOperation::SET.into());
-                proto.record = buffa::MessageField::some({
+                proto.record = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdRecord::default();
-                    proto.index = buffa::MessageField::some({
+                    proto.index = waproto::protobuf::MessageField::some({
                         let mut proto = wa::SyncdIndex::default();
                         proto.blob = Some(vec![0u8; 32]);
                         proto
                     });
-                    proto.value = buffa::MessageField::some({
+                    proto.value = waproto::protobuf::MessageField::some({
                         let mut proto = wa::SyncdValue::default();
                         proto.blob = Some(hex_to_bytes(BLOB));
                         proto
                     });
-                    proto.key_id = buffa::MessageField::some({
+                    proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
                         proto.id = Some(b"conformance".to_vec());
                         proto

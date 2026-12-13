@@ -381,6 +381,11 @@ impl Client {
     pub async fn memory_report(&self) -> MemoryReport {
         use wacore::stats::{CollectionStats, HeapSize};
 
+        let (wasa_roots, wasa_pending_updates, wasa_history_entries, wasa_locks) = self
+            .wasa
+            .get()
+            .map(Box::as_ref)
+            .map_or((0, 0, 0, 0), wasa::WasaRootManager::memory_counts);
         let (signal_sessions, signal_identities, signal_sender_keys) =
             self.signal_cache.memory_stats().await;
         let lid_pn = self.lid_pn_cache.memory_stats().await;
@@ -399,11 +404,9 @@ impl Client {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len();
-        let history_payload_ids = self
-            .history_payload_ids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len() as u64;
+        let history_payload_ids = self.history_payload_ids.get().map_or(0, |registry| {
+            registry.lock().unwrap_or_else(|p| p.into_inner()).len() as u64
+        });
 
         // `get()`, not `get_group_cache()`: a report must not be what builds the
         // cache, so an un-warmed client still reports zero entries.
@@ -602,6 +605,10 @@ impl Client {
             .unwrap_or_default();
 
         MemoryReport {
+            wasa_roots,
+            wasa_pending_updates,
+            wasa_history_entries,
+            wasa_locks,
             group_cache,
             device_registry_cache: self.device_registry_cache.memory_stats().await,
             lid_pn_lid_entries: lid_pn.lid,
@@ -857,23 +864,17 @@ impl Client {
         }
     }
 
-    pub(crate) fn require_pn(&self) -> Result<Jid> {
-        self.pn().ok_or(ClientError::NotLoggedIn.into())
+    pub(crate) fn require_pn(&self) -> Result<Jid, ClientError> {
+        self.pn().ok_or(ClientError::NotLoggedIn)
     }
 
     /// Resolve our own JID for a group, respecting its addressing mode.
     ///
     /// Returns LID for LID-addressing groups, PN otherwise.
     /// Matches WhatsApp Web's `getMeUserLidOrJidForChat`.
-    pub(crate) async fn get_own_jid_for_group(
-        &self,
-        group_jid: &Jid,
-    ) -> Result<Jid, anyhow::Error> {
+    pub(crate) async fn get_own_jid_for_group(&self, group_jid: &Jid) -> Result<Jid, ClientError> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let own_pn = device_snapshot
-            .pn
-            .clone()
-            .ok_or_else(|| anyhow::Error::from(ClientError::NotLoggedIn))?;
+        let own_pn = device_snapshot.pn.clone().ok_or(ClientError::NotLoggedIn)?;
 
         let addressing_mode = self
             .groups()
@@ -1002,62 +1003,29 @@ impl Client {
         drop(removed);
     }
 
-    fn should_downgrade_sync_error(&self, err: &anyhow::Error) -> bool {
+    fn should_downgrade_sync_error(&self, err: &(dyn std::error::Error + 'static)) -> bool {
         if self.is_shutting_down() {
             return true;
         }
 
-        matches!(
-            err.downcast_ref::<crate::request::IqError>(),
-            Some(
-                crate::request::IqError::NotConnected
-                    | crate::request::IqError::InternalChannelClosed
+        crate::error::ErrorChainExt::sources(err).any(|cause| {
+            matches!(
+                cause.downcast_ref::<crate::request::IqError>(),
+                Some(
+                    crate::request::IqError::NotConnected
+                        | crate::request::IqError::InternalChannelClosed
+                )
             )
-        )
+        })
     }
 
     /// Log a sync error, downgrading to debug level during shutdown/disconnect.
-    pub(crate) fn log_sync_error(&self, context: &str, err: &anyhow::Error) {
+    pub(crate) fn log_sync_error(&self, context: &str, err: &(dyn std::error::Error + 'static)) {
         if self.should_downgrade_sync_error(err) {
             debug!("Skipping {context} during shutdown: {err}");
         } else {
             warn!("Failed {context}: {err}");
         }
-    }
-
-    /// Create and configure the stanza router with all the handlers.
-    pub(crate) fn create_stanza_router() -> crate::handlers::router::StanzaRouter {
-        use crate::handlers::{
-            basic::{AckHandler, FailureHandler, StreamErrorHandler, SuccessHandler},
-            chatstate::ChatstateHandler,
-            ib::IbHandler,
-            iq::IqHandler,
-            message::MessageHandler,
-            notification::NotificationHandler,
-            receipt::ReceiptHandler,
-            router::StanzaRouter,
-        };
-
-        let mut router = StanzaRouter::new();
-
-        // Register all handlers
-        router.register(Arc::new(MessageHandler));
-        router.register(Arc::new(ReceiptHandler));
-        router.register(Arc::new(IqHandler));
-        router.register(Arc::new(SuccessHandler));
-        router.register(Arc::new(FailureHandler));
-        router.register(Arc::new(StreamErrorHandler));
-        router.register(Arc::new(IbHandler));
-        router.register(Arc::new(NotificationHandler));
-        router.register(Arc::new(AckHandler));
-        router.register(Arc::new(ChatstateHandler));
-
-        router.register(Arc::new(crate::handlers::call::CallHandler));
-
-        // Register unimplemented handlers
-        router.register(Arc::new(crate::handlers::presence::PresenceHandler));
-
-        router
     }
 }
 
