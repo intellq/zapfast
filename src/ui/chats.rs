@@ -418,6 +418,9 @@ enum HeaderButton {
     Archived,
     Settings,
     Menu,
+    /// The red X that takes the menu's place on the Updates page without the
+    /// rail, back to the chats.
+    CloseUpdates,
 }
 
 /// The gap between the header's buttons when it carries four of them.
@@ -480,7 +483,14 @@ fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
 /// Settings, Archived (while something is archived, and outside the archive,
 /// whose Back leads out) and Calls.
 fn top_buttons(app: &App) -> Vec<HeaderButton> {
-    let mut buttons = vec![HeaderButton::Menu, HeaderButton::Settings];
+    // On the Updates page the menu gives way to the red X that leads back
+    // to the chats, as Settings and the archive close.
+    let first = if app.page == Page::Updates {
+        HeaderButton::CloseUpdates
+    } else {
+        HeaderButton::Menu
+    };
+    let mut buttons = vec![first, HeaderButton::Settings];
     if !app.show_archived && !app.locked_folder && app.archived_count() > 0 {
         buttons.push(HeaderButton::Archived);
     }
@@ -492,7 +502,7 @@ fn top_buttons(app: &App) -> Vec<HeaderButton> {
 /// their tooltips when `macos`.
 fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton], macos: bool) {
     let palette = app.palette;
-    if buttons.contains(&HeaderButton::Menu) {
+    if buttons.contains(&HeaderButton::Menu) || buttons.contains(&HeaderButton::CloseUpdates) {
         ui.spacing_mut().item_spacing.x = TOP_SPACING;
     }
     for button in buttons {
@@ -582,6 +592,15 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 }
             }
             HeaderButton::Menu => menu_button(app, ui, macos),
+            HeaderButton::CloseUpdates => {
+                if theme::close_button(ui, HEADER_ICON, tr("Back to the chats"))
+                    .tab_stop(Stop::Menu)
+                    .clicked()
+                {
+                    let actions = super::rail::Destination::Chats.actions(app);
+                    app.actions.extend(actions);
+                }
+            }
             HeaderButton::NewChat => {
                 if theme::icon_button(
                     ui,
@@ -684,7 +703,7 @@ fn header_buttons_width(ui: &egui::Ui, buttons: &[HeaderButton]) -> f32 {
     row_width(
         buttons.len(),
         HEADER_ICON + theme::ICON_BUTTON_PAD,
-        if buttons.contains(&HeaderButton::Menu) {
+        if buttons.contains(&HeaderButton::Menu) || buttons.contains(&HeaderButton::CloseUpdates) {
             TOP_SPACING
         } else {
             ui.spacing().item_spacing.x
@@ -2930,6 +2949,29 @@ mod tests {
         app.page = Page::Chats;
         app.show_starred = true;
         assert!(list_header_buttons(&app, &ctx).is_empty());
+    }
+
+    /// Without the rail, the Updates page trades the menu for the red X back
+    /// to the chats; every other page keeps the menu.
+    #[test]
+    fn the_updates_page_without_the_rail_closes_with_a_red_x() {
+        use HeaderButton::{CloseUpdates, Menu, NewStatus};
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        app.settings.rail_layout = false;
+        let ctx = egui::Context::default();
+        app.page = Page::Updates;
+        let buttons = list_header_buttons(&app, &ctx);
+        assert_eq!(buttons.first(), Some(&CloseUpdates));
+        assert!(!buttons.contains(&Menu));
+        assert_eq!(buttons.last(), Some(&NewStatus));
+        app.page = Page::Chats;
+        let buttons = list_header_buttons(&app, &ctx);
+        assert_eq!(buttons.first(), Some(&Menu));
+        assert!(!buttons.contains(&CloseUpdates));
     }
 
     use crate::paths::AppDirs;
