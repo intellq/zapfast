@@ -364,8 +364,14 @@ after WhatsApp accepts the change. If syncing fails, ZapFast shows an error
 and keeps the last confirmed archive state so you can try again. Failed
 changes are not queued. Click the chat header to see its picture, number, and group members.
 
+A group's details list its first ten members; when it has more, **View all**
+opens a page with every member and a search by name or number. Click a
+member to see their details. A person's details also list the groups you are
+both in: the first five show at first, and **View all** shows the rest.
+
 Group info also shows the group's description above its members. You can
-select and copy its text, and a long description scrolls. To change the
+select and copy its text, and a long description shows its first six lines
+and **Read more** for the rest. To change the
 description, use your phone.
 
 ## Labels

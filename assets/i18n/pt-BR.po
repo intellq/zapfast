@@ -6629,3 +6629,17 @@ msgid "Your status audience names someone this device does not know yet"
 msgstr ""
 "A privacidade do seu status cita alguém que este dispositivo ainda não "
 "conhece"
+
+#: src/ui/info.rs
+msgid "Members"
+msgstr "Membros"
+
+#: src/ui/info.rs
+msgid "Read more"
+msgstr "Ler mais"
+
+#: src/ui/info.rs
+msgid "View all ({} more)"
+msgid_plural "View all ({} more)"
+msgstr[0] "Ver todos (mais {})"
+msgstr[1] "Ver todos (mais {})"
