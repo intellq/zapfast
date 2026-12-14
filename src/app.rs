@@ -2342,8 +2342,8 @@ impl App {
     }
 
     /// How long until the soonest work a hidden tick notices only by reading
-    /// the clock: the end of a hidden start's wait for a panel, a debounced
-    /// settings save, and on Windows the next look at the taskbar's colour.
+    /// the clock: the end of a hidden start's wait for a panel and a
+    /// debounced settings save.
     /// The check for vanished profile pictures is not among them: nothing
     /// draws one while the window is hidden, and the check runs with the
     /// next tick anything else brings.
@@ -2352,13 +2352,7 @@ impl App {
         let settings = self
             .settings_dirty
             .then(|| self.last_settings_save + SETTINGS_SAVE_DELAY);
-        #[cfg(windows)]
-        let tray_colour = self
-            .tray_colour_checked
-            .map(|checked| checked + TRAY_COLOUR_EVERY);
-        #[cfg(not(windows))]
-        let tray_colour = None;
-        [tray_wait, settings, tray_colour]
+        [tray_wait, settings]
             .into_iter()
             .flatten()
             .min()
