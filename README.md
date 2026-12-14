@@ -23,8 +23,8 @@ See **[zapfast.rocks](https://zapfast.rocks)** for downloads and guides.
 ## Alterações deste fork (`intellq`)
 
 Este fork acompanha o [projeto original](https://github.com/crmne/zapfast)
-até o commit [`4595721`](https://github.com/crmne/zapfast/commit/4595721)
-(29/11/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
+até o commit [`88786e7`](https://github.com/crmne/zapfast/commit/88786e7)
+(13/12/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
 já fazia de outro jeito ou ainda não foi trazido fica de fora.
 Além das novidades do upstream, esta branch inclui as seguintes mudanças:
 
@@ -649,6 +649,15 @@ Da sincronização com o upstream 0.18.2:
 - **Responder (citar)** uma mensagem de qualquer ponto do histórico rola até o
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
+
+Na 0.19.12, além do que veio desde a 0.19.11 (lista seguinte):
+
+- **Status e Comunidades:** páginas novas de Status (com vídeo e textos da direita para a esquerda) e de Comunidades; no modo horizontal, o X vermelho fecha Status e volta às conversas.
+- **Grupos:** painel de informações com os dez primeiros membros, página Membros com pesquisa, "Ler mais" na descrição e "Ver todos" nos grupos em comum.
+- **Mídia:** foto pela câmera no campo de mensagem, figurinhas animadas mantidas ao fazer figurinha e ao anexar WebP animado, remetente no visualizador e arquivo selecionado em "Mostrar na pasta".
+- **Desempenho:** fotos decodificadas no tamanho exibido, menos trabalho por quadro e janela oculta que só acorda quando precisa.
+- **Base:** egui 0.38, fastframe 0.19 e protocolo do WhatsApp atualizados, com os ajustes do fork mantidos.
+- **Correções:** conversa apagada volta silenciada, saída do grupo ao ser removido, fixadas do histórico, nomes longos de documentos, chamadas sem cortes de áudio e primeira chamada para contato sem histórico.
 
 Na 0.19.11, além do que veio desde a 0.19.10 (lista seguinte):
 
