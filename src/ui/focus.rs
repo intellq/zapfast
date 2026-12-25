@@ -11,7 +11,7 @@ pub enum Stop {
     Emoji,
     /// One stop for the message list; arrows move within it.
     Messages,
-    PhoneLink(u32),
+    MessageLink(u32),
     /// The chat header's Search, then the search pane's controls in reading
     /// order. The arrows walk its results from the field.
     ChatSearch,
@@ -24,6 +24,7 @@ pub enum Stop {
     /// pointer and accessibility targets, like chat rows.
     InfoClose,
     InfoControl(u8),
+    /// The link that asks the phone for an empty or short chat's history.
     /// The rail on the left, top to bottom, then the list header's Back
     /// and buttons. Show the chat list takes the rail's top while the
     /// list is hidden, and keeps Hide the chat list's place in the order.
@@ -41,6 +42,7 @@ pub enum Stop {
     Menu,
     Profile,
     Back,
+    ClearCallLog,
     NewChat,
     Sidebar,
     Search,
@@ -107,21 +109,21 @@ impl TabStop for Response {
     }
 }
 
-/// Register each phone link in draw order so Tab can reach every link,
+/// Register each inline link in draw order so Tab can reach every link,
 /// including multiple wrapped hit regions in a conversation.
-pub(crate) fn phone_link(response: Response) -> Response {
+pub(crate) fn message_link(response: Response) -> Response {
     let index = response.ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Order>(order_id())
             .controls
             .iter()
             .filter_map(|(stop, _)| match stop {
-                Stop::PhoneLink(index) => Some(*index),
+                Stop::MessageLink(index) => Some(*index),
                 _ => None,
             })
             .max()
             .map_or(0, |index| index.saturating_add(1))
     });
-    response.tab_stop(Stop::PhoneLink(index))
+    response.tab_stop(Stop::MessageLink(index))
 }
 
 /// The widget last registered for `stop`, such as an icon button without

@@ -237,6 +237,8 @@ fn script() -> Vec<Cue> {
     add(0.0, Key(egui::Key::K, command(), "Ctrl + K · Search chats"));
     add(0.8, Move(Label("Rust Berlin")));
     add(1.15, Click(left));
+    // While typing, Escape closes only what sits above the composer.
+    add(1.5, Key(egui::Key::K, command(), "Ctrl + K · Search chats"));
     add(
         1.7,
         Key(

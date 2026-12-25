@@ -209,7 +209,7 @@ fn actions(app: &App, message: &Message, modifier: Modifiers, key: Key) -> Vec<A
             .map(|text| Action::CopyText(crate::markup::plain(&text, &app.mention_list(message))))
             .into_iter()
             .collect(),
-        Key::F if crate::app::can_forward(&message.content) => {
+        Key::F if crate::app::can_forward(message) => {
             vec![Action::ShowDialog(Dialog::Forward {
                 chat: chat.clone(),
                 messages: vec![id.clone()],
@@ -327,7 +327,15 @@ pub fn menu_finish(
         let inside = ctx
             .memory(|memory| memory.focused())
             .and_then(|id| ctx.read_response(id))
-            .is_some_and(|response| response.layer_id == layer);
+            .is_some_and(|response| {
+                // A submenu, such as the pin durations, is part of the menu.
+                response.layer_id == layer
+                    || ctx.data(|data| {
+                        data.get_temp::<egui::LayerId>(super::conversation::submenu_layer_key(
+                            popup,
+                        ))
+                    }) == Some(response.layer_id)
+            });
         if !pending && !inside && ctx.memory(|memory| memory.focused()).is_some() {
             egui::Popup::close_id(ctx, popup);
             ctx.data_mut(|data| data.remove::<bool>(state));

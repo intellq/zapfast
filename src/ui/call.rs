@@ -74,6 +74,8 @@ const BARS_HEIGHT: f32 = 24.0;
 const LEVEL_STEP: Duration = Duration::from_millis(50);
 /// The height of one warning line under the status.
 const WARNING_LINE: f32 = 18.0;
+/// How much taller the window gets for the warning that a call skips the proxy.
+const PROXY_WARNING: f32 = 76.0;
 /// The buttons in the call window's top corner: the pin, and expand.
 const PIN: f32 = 26.0;
 /// How much of a video call's picture our own camera's corner may take.
@@ -113,6 +115,8 @@ pub struct CallView {
     pub answerable: bool,
     /// Whether Accept was already clicked for this incoming call.
     pub answering: bool,
+    /// The proxy a ringing call would skip, once Accept asked about it.
+    pub skipped_proxy: Option<crate::proxy::CallProxyKey>,
 }
 
 /// The newest pictures of a video call, as the app last handed them over: the other side's, our
@@ -282,6 +286,50 @@ pub(crate) fn incoming_text(locale: Locale, call: &CallUpdate, caller: Option<&s
     }
 }
 
+/// What Accept asks first when calls would skip the account's proxy: the warning, then the two
+/// answers.
+fn confirm_answer_without_proxy(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: Locale,
+    generation: u64,
+    proxy: crate::proxy::CallProxyKey,
+    enabled: bool,
+    actions: &mut Vec<Action>,
+) {
+    theme::paragraph(
+        ui,
+        gettext(locale, "Answer without the proxy?"),
+        theme::semibold(14.0),
+        palette.text,
+    );
+    ui.add_space(4.0);
+    theme::paragraph(
+        ui,
+        super::dialogs::proxy_skipped_by_calls(locale),
+        theme::regular(12.5),
+        palette.text,
+    );
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let size = fastframe_ui::Size::Medium;
+        let decline = gettext(locale, "Decline");
+        if theme::pill_button_with_size(ui, palette, &decline, false, size).clicked() {
+            actions.push(Action::DeclineCall);
+        }
+        let answer = gettext(locale, "Answer anyway");
+        let response = ui
+            .add_enabled_ui(enabled, |ui| {
+                theme::pill_button_with_size(ui, palette, &answer, true, size)
+            })
+            .inner;
+        if response.clicked() {
+            actions.push(Action::AnswerCallWithoutProxy(generation, proxy));
+        }
+    });
+}
+
 /// The card in the bottom-left corner: who is calling, and Decline and Accept (with or without
 /// video, for a video call). A call that rang and was never answered keeps the card for a moment
 /// to say how it ended.
@@ -293,9 +341,16 @@ fn card(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
     let caller = app.call_caller_name();
     let ringing = call.phase == CallPhase::Incoming;
     // Anonymous, the card only says who is calling.
-    let answerable = ringing && app.call_answerable();
+    let can_answer = ringing && app.call_answerable();
+    let proxy = app.call_proxy_confirmation().filter(|_| can_answer);
+    // The proxy warning brings its own two answers.
+    let answerable = can_answer && proxy.is_none();
     let video = answerable && call.video;
-    let card_width = if video { CARD_WIDTH_VIDEO } else { CARD_WIDTH };
+    let screen = ctx.content_rect().size();
+    let card_width =
+        (if video { CARD_WIDTH_VIDEO } else { CARD_WIDTH }).min((screen.x - 32.0).max(180.0));
+    // In the smallest window the warning needs the room of the avatar.
+    let tight = proxy.is_some() && screen.y < 260.0;
     let mut actions = Vec::new();
     egui::Area::new(egui::Id::unique(CARD))
         .order(egui::Order::Foreground)
@@ -319,66 +374,86 @@ fn card(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
                 .show(ui, |ui| {
                     let width = card_width - 28.0;
                     ui.set_width(width);
-                    ui.horizontal(|ui| {
-                        if call.group.as_ref().is_some_and(|group| group.link) {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                            paint_link_avatar(ui, &palette, rect);
-                        } else {
-                            widgets::avatar(
-                                ui,
-                                &palette,
-                                &peer,
-                                &call.chat,
-                                44.0,
-                                picture.as_deref(),
-                            );
-                        }
-                        ui.add_space(10.0);
-                        let count = match (answerable, video) {
-                            (false, _) => 0.0,
-                            (true, false) => 2.0,
-                            (true, true) => 3.0,
-                        };
-                        let buttons = count * CARD_CONTROL + (count - 1.0).max(0.0) * 10.0 + 8.0;
-                        let text = (width - 54.0 - buttons).max(60.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(text, CARD_CONTROL),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(text);
-                                theme::text(ui, &peer, theme::semibold(15.0), palette.text);
-                                let (line, color) = if ringing && !answerable {
-                                    (
-                                        gettext(locale, "Anonymous mode: the call is only logged")
+                    if tight {
+                        theme::text(ui, &peer, theme::semibold(13.0), palette.text);
+                    } else {
+                        ui.horizontal(|ui| {
+                            if call.group.as_ref().is_some_and(|group| group.link) {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                                paint_link_avatar(ui, &palette, rect);
+                            } else {
+                                widgets::avatar(
+                                    ui,
+                                    &palette,
+                                    &peer,
+                                    &call.chat,
+                                    44.0,
+                                    picture.as_deref(),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            let count = match (answerable, video) {
+                                (false, _) => 0.0,
+                                (true, false) => 2.0,
+                                (true, true) => 3.0,
+                            };
+                            let buttons =
+                                count * CARD_CONTROL + (count - 1.0).max(0.0) * 10.0 + 8.0;
+                            let text = (width - 54.0 - buttons).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(text, CARD_CONTROL),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(text);
+                                    theme::text(ui, &peer, theme::semibold(15.0), palette.text);
+                                    let (line, color) = if ringing && !can_answer {
+                                        (
+                                            gettext(
+                                                locale,
+                                                "Anonymous mode: the call is only logged",
+                                            )
                                             .into_owned(),
-                                        palette.secondary,
-                                    )
-                                } else if ringing {
-                                    (
-                                        incoming_text(locale, call, caller.as_deref()),
-                                        palette.secondary,
-                                    )
-                                } else {
-                                    (status(locale, call), status_color(call, &palette))
-                                };
-                                theme::text(ui, line, theme::medium(12.5), color);
-                            },
-                        );
-                        if answerable {
-                            ui.add_space(8.0);
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            answers(
-                                ui,
-                                &palette,
-                                locale,
-                                call.video,
-                                CARD_CONTROL,
-                                !app.call_being_answered(),
-                                &mut actions,
+                                            palette.secondary,
+                                        )
+                                    } else if ringing {
+                                        (
+                                            incoming_text(locale, call, caller.as_deref()),
+                                            palette.secondary,
+                                        )
+                                    } else {
+                                        (status(locale, call), status_color(call, &palette))
+                                    };
+                                    theme::text(ui, line, theme::medium(12.5), color);
+                                },
                             );
-                        }
-                    });
+                            if answerable {
+                                ui.add_space(8.0);
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                answers(
+                                    ui,
+                                    &palette,
+                                    locale,
+                                    call.video,
+                                    CARD_CONTROL,
+                                    !app.call_being_answered(),
+                                    &mut actions,
+                                );
+                            }
+                        });
+                    }
+                    if let Some(proxy) = proxy {
+                        ui.add_space(if tight { 4.0 } else { 10.0 });
+                        confirm_answer_without_proxy(
+                            ui,
+                            &palette,
+                            locale,
+                            call.generation,
+                            proxy,
+                            !app.call_being_answered(),
+                            &mut actions,
+                        );
+                    }
                 });
         });
     app.actions.extend(actions);
@@ -728,7 +803,12 @@ fn voice_height(view: &CallView, devices_open: bool) -> f32 {
     } else {
         0.0
     };
-    base_height(faces) + warnings(&view.call) as f32 * WARNING_LINE + devices
+    let proxy = if view.skipped_proxy.is_some() {
+        PROXY_WARNING
+    } else {
+        0.0
+    };
+    base_height(faces) + proxy + warnings(&view.call) as f32 * WARNING_LINE + devices
 }
 
 /// Closes the call window as its close button does. Closing the window is hanging up: the call has
@@ -1007,6 +1087,22 @@ impl Body<'_> {
                 notes(ui, *locale, call, palette, palette.warning);
                 ui.add_space(14.0);
                 if call.phase == CallPhase::Incoming {
+                    if let Some(proxy) = view.skipped_proxy.filter(|_| view.answerable) {
+                        let mut actions = Vec::new();
+                        confirm_answer_without_proxy(
+                            ui,
+                            palette,
+                            *locale,
+                            call.generation,
+                            proxy,
+                            !view.answering,
+                            &mut actions,
+                        );
+                        for action in actions {
+                            self.push(action);
+                        }
+                        return;
+                    }
                     ui.horizontal(|ui| self.ringing_controls(ui));
                     return;
                 }
@@ -1420,7 +1516,7 @@ impl Body<'_> {
         // turn a group's voice call into one, so no button offers it.
         let camera = call.group.is_none() || call.video;
         let switch = call.video && call.camera_on && devices.cameras.len() > 1;
-        let count = 3 + usize::from(camera) + usize::from(switch);
+        let count = 4 + usize::from(camera) + usize::from(switch);
         let n = count as f32;
         let available = ui.available_width();
         let diameter = CONTROL.min((available - (n - 1.0) * CONTROL_GAP) / n);
@@ -1508,14 +1604,34 @@ impl Body<'_> {
             }
         }
 
-        // The speaker button shows and hides the device pickers.
+        // Silences what the call plays here; the peer is not told.
+        let (icon, tip, fill, tint) = if call.speaker_muted {
+            (
+                Icon::VolumeX,
+                gettext(locale, "Turn the speaker on"),
+                palette.danger,
+                Color32::WHITE,
+            )
+        } else {
+            (
+                Icon::Volume2,
+                gettext(locale, "Turn the speaker off"),
+                palette.surface_active,
+                palette.text,
+            )
+        };
+        if control(ui, icon, diameter, fill, tint, &tip, connected).clicked() {
+            self.push(Action::SetCallSpeakerMuted(!call.speaker_muted));
+        }
+
+        // Shows and hides the device pickers.
         let tip = gettext(locale, "Speaker and devices").into_owned();
         let (fill, tint) = if *self.devices_open {
             (palette.accent, palette.on_accent)
         } else {
             (palette.surface_active, palette.text)
         };
-        if control(ui, Icon::Volume2, diameter, fill, tint, &tip, live).clicked() {
+        if control(ui, Icon::Settings, diameter, fill, tint, &tip, live).clicked() {
             *self.devices_open = !*self.devices_open;
         }
 

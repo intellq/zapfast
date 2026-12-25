@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::app::App;
+use crate::calls::DeviceKind;
 use crate::i18n::Locale;
 use crate::model::{Action, Dialog, Page};
 use crate::privacy::{PrivacyChoice, PrivacyKind};
@@ -421,6 +422,39 @@ fn search(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// What the Theme row says: the themes' status or the Omarchy line, then,
+/// with several accounts linked, that each keeps its own theme.
+fn theme_detail(
+    locale: Locale,
+    status: Option<fastframe_theme::Status>,
+    omarchy: bool,
+    accounts: usize,
+) -> Text {
+    let detail = if let Some(status) = status {
+        translated(locale, theme::theme_status(status))
+    } else if omarchy {
+        translated(locale, "Follow system uses your Omarchy colours.")
+    } else {
+        Text::default()
+    };
+    if accounts < 2 {
+        return detail;
+    }
+    // Said after whatever else the row says, never instead of it.
+    let note = translated(locale, "Each account keeps its own theme.");
+    let join = |first: &str, note: &str| {
+        if first.is_empty() {
+            note.to_owned()
+        } else {
+            format!("{first} {note}")
+        }
+    };
+    Text {
+        shown: join(&detail.shown, &note.shown).into(),
+        source: join(&detail.source, &note.source).into(),
+    }
+}
+
 /// Every settings section, in page order, with the rows this setup offers.
 fn sections(app: &App) -> Vec<Section> {
     let locale = app.locale;
@@ -430,13 +464,12 @@ fn sections(app: &App) -> Vec<Section> {
     let status = app
         .custom_themes
         .status(app.settings.custom_theme.as_deref());
-    let detail = if let Some(status) = status {
-        translated(locale, theme::theme_status(status))
-    } else if app.custom_themes.follows_omarchy() {
-        translated(locale, "Follow system uses your Omarchy colours.")
-    } else {
-        Text::default()
-    };
+    let detail = theme_detail(
+        locale,
+        status,
+        app.custom_themes.follows_omarchy(),
+        app.accounts.len(),
+    );
     // The menu's two buttons sit side by side, so the control is as wide as
     // they are in this language.
     let title = translated(locale, "Theme");
@@ -598,26 +631,28 @@ fn sections(app: &App) -> Vec<Section> {
     );
     let (source, shown) = match app.spelling.status() {
         crate::spell::Status::Off => {
-            let source = "Spell checking is off.";
+            let source = crate::i18n::n_("Spell checking is off.");
             (source, crate::i18n::gettext(locale, source).into_owned())
         }
         crate::spell::Status::Loading => {
-            let source = "Loading the dictionary…";
+            let source = crate::i18n::n_("Loading the dictionary…");
             (source, crate::i18n::gettext(locale, source).into_owned())
         }
         crate::spell::Status::Ready(path) => {
-            let source = "Using {path}.";
+            let source = crate::i18n::n_("Using {path}.");
             (
                 source,
                 crate::i18n::gettext(locale, source).replace("{path}", &path.display().to_string()),
             )
         }
         crate::spell::Status::Missing => {
-            let source = "No dictionary found, so spell checking is off. Put pt_BR.aff and pt_BR.dic in this folder, or install the system's Hunspell dictionary for Brazilian Portuguese, then turn spell checking off and on.";
+            let source = crate::i18n::n_(
+                "No dictionary found, so spell checking is off. Put pt_BR.aff and pt_BR.dic in this folder, or install the system's Hunspell dictionary for Brazilian Portuguese, then turn spell checking off and on.",
+            );
             (source, crate::i18n::gettext(locale, source).into_owned())
         }
         crate::spell::Status::Failed(error) => {
-            let source = "Could not read the dictionary: {error}";
+            let source = crate::i18n::n_("Could not read the dictionary: {error}");
             (
                 source,
                 crate::i18n::gettext(locale, source).replace("{error}", &error),
@@ -948,6 +983,26 @@ fn sections(app: &App) -> Vec<Section> {
         notifications.row(title, description, |ui, app| sound_control(ui, app, true));
     }
 
+    let mut devices = Section::new(translated(locale, "Audio and video"));
+    devices.row(
+        translated(locale, "Microphone"),
+        translated(locale, "For voice messages and calls."),
+        |ui, app| device_picker(ui, app, DeviceKind::Microphone),
+    );
+    devices.row(
+        translated(locale, "Speaker"),
+        translated(
+            locale,
+            "For voice messages, videos, sounds and calls. A sound already playing finishes where it started.",
+        ),
+        |ui, app| device_picker(ui, app, DeviceKind::Speaker),
+    );
+    devices.row(
+        translated(locale, "Camera"),
+        translated(locale, "For video calls."),
+        |ui, app| device_picker(ui, app, DeviceKind::Camera),
+    );
+
     let mut privacy = Section::new(translated(locale, "Privacy"));
     let receipts_note = if app.account_receipts_off {
         translated(
@@ -1072,6 +1127,12 @@ fn sections(app: &App) -> Vec<Section> {
             keyed(translated(locale, "Quit from the tray or with Ctrl+Q.")),
             |settings| &mut settings.keep_running_in_background,
         );
+        // The macOS menu bar already draws its icon black or white to match.
+        system.row(
+            translated(locale, "Tray icon"),
+            translated(locale, "White or black can match your panel or taskbar."),
+            tray_icon_choice,
+        );
     }
     if app.start_with_system.is_some() {
         // Only a switch, so the text keeps the width the other switches leave it.
@@ -1164,19 +1225,23 @@ fn sections(app: &App) -> Vec<Section> {
         .is_empty()
         .then(crate::proxy::for_whatsapp)
         .flatten();
-    let description = match environment {
-        Some(proxy) => {
-            let redacted = proxy.redacted();
-            let text = translated(locale, "Using {proxy} from the environment.");
-            Text {
-                shown: text.shown.replace("{proxy}", &redacted).into(),
-                source: text.source.replace("{proxy}", &redacted).into(),
-            }
+    let description = if crate::proxy::downloads_blocked() {
+        translated(
+            locale,
+            "This proxy address can't be used for downloads, so they are blocked. Check the user name and password.",
+        )
+    } else if let Some(proxy) = environment {
+        let redacted = proxy.redacted();
+        let text = translated(locale, "Using {proxy} from the environment.");
+        Text {
+            shown: text.shown.replace("{proxy}", &redacted).into(),
+            source: text.source.replace("{proxy}", &redacted).into(),
         }
-        None => translated(
+    } else {
+        translated(
             locale,
             "For WhatsApp, media, and updates. Empty uses ALL_PROXY or HTTPS_PROXY.",
-        ),
+        )
     };
     system.row(translated(locale, "Proxy"), description, move |ui, app| {
         let id = egui::Id::unique("settings-proxy-draft");
@@ -1368,6 +1433,7 @@ fn sections(app: &App) -> Vec<Section> {
         chats,
         transcription,
         notifications,
+        devices,
         privacy,
         system,
         account_section,
@@ -1576,7 +1642,8 @@ fn blocked_contacts(app: &App, privacy: &mut Section) {
             "Nobody. Block a contact from its chat menu or its info.",
         ),
         Some(count) => {
-            let source = "Blocked: {count}. They cannot call you or send you messages.";
+            let source =
+                crate::i18n::n_("Blocked: {count}. They cannot call you or send you messages.");
             Text {
                 shown: crate::i18n::gettext(locale, source)
                     .replace("{count}", &count.to_string())
@@ -2606,6 +2673,55 @@ fn custom_titlebar_switch(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// The Tray icon setting's three buttons, side by side where they fit and
+/// one under another where long labels leave no room.
+fn tray_icon_choice(ui: &mut egui::Ui, app: &mut App) {
+    use crate::settings::TrayIcon;
+    const GAP: f32 = 6.0;
+    let palette = app.palette;
+    let locale = app.locale;
+    let choices = [
+        (
+            TrayIcon::Colour,
+            crate::i18n::pgettext(locale, "tray icon", "Colour"),
+        ),
+        (
+            TrayIcon::White,
+            crate::i18n::pgettext(locale, "tray icon", "White"),
+        ),
+        (
+            TrayIcon::Black,
+            crate::i18n::pgettext(locale, "tray icon", "Black"),
+        ),
+    ];
+    let width = choices
+        .iter()
+        .map(|(_, label)| theme::soft_button_width(ui, label, false))
+        .sum::<f32>()
+        + GAP * (choices.len() - 1) as f32;
+    let mut choose = |ui: &mut egui::Ui, icon: TrayIcon, label: &str| {
+        let chosen = app.settings.tray_icon == icon;
+        if theme::soft_button(ui, &palette, None, label, chosen).clicked() && !chosen {
+            app.settings.tray_icon = icon;
+            app.actions.push(Action::SettingsChanged);
+        }
+    };
+    if ui.available_width() >= width {
+        ui.spacing_mut().item_spacing.x = GAP;
+        // The row is laid out right to left, so the last choice goes first.
+        for (icon, label) in choices.iter().rev() {
+            choose(ui, *icon, label);
+        }
+    } else {
+        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            for (icon, label) in &choices {
+                choose(ui, *icon, label);
+            }
+        });
+    }
+}
+
 fn toggle(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -2796,6 +2912,102 @@ fn privacy_control(ui: &mut egui::Ui, app: &mut App, kind: PrivacyKind) {
     });
 }
 
+/// The devices of one kind the machine reports, as `(id, name)`.
+fn listed_devices(app: &App, kind: DeviceKind) -> Vec<(String, String)> {
+    let list = &app.call_devices;
+    match kind {
+        DeviceKind::Microphone => list
+            .microphones
+            .iter()
+            .map(|device| (device.id.clone(), device.label.clone()))
+            .collect(),
+        DeviceKind::Speaker => list
+            .speakers
+            .iter()
+            .map(|device| (device.id.clone(), device.label.clone()))
+            .collect(),
+        DeviceKind::Camera => list
+            .cameras
+            .iter()
+            .map(|device| (device.id.clone(), device.label.clone()))
+            .collect(),
+    }
+}
+
+/// What a device picker shows for the current choice: the device's name, the
+/// default, or, for a device that is not plugged in now, the name saved when
+/// it was picked or last seen (its id, for a choice saved before names were)
+/// and that it is not connected.
+fn device_label(
+    locale: Locale,
+    devices: &crate::settings::DevicePreferences,
+    kind: DeviceKind,
+    listed: &[(String, String)],
+) -> String {
+    let Some(id) = devices.get(kind) else {
+        return default_device_label(locale, kind);
+    };
+    if let Some((_, name)) = listed.iter().find(|(known, _)| known == id) {
+        return name.clone();
+    }
+    let saved = devices.name(kind).unwrap_or(id).to_owned();
+    // An empty list means discovery has not answered yet, not that nothing is
+    // plugged in.
+    if listed.is_empty() {
+        return saved;
+    }
+    format!(
+        "{saved} ({})",
+        crate::i18n::gettext(locale, "not connected")
+    )
+}
+
+/// The picker's first entry: the system default for sound, the first camera
+/// for video, since a camera has no system default.
+fn default_device_label(locale: Locale, kind: DeviceKind) -> String {
+    match kind {
+        DeviceKind::Camera => crate::i18n::gettext(locale, "First camera").into_owned(),
+        DeviceKind::Microphone | DeviceKind::Speaker => {
+            crate::i18n::gettext(locale, "System default").into_owned()
+        }
+    }
+}
+
+/// A picker for the microphone, speaker or camera every recording, sound and
+/// call uses, from the devices the machine reports.
+fn device_picker(ui: &mut egui::Ui, app: &mut App, kind: DeviceKind) {
+    let palette = app.palette;
+    let listed = listed_devices(app, kind);
+    let current = app.settings.devices.get(kind).map(str::to_owned);
+    let salt = match kind {
+        DeviceKind::Microphone => "settings-microphone",
+        DeviceKind::Speaker => "settings-speaker",
+        DeviceKind::Camera => "settings-camera",
+    };
+    let response = egui::ComboBox::from_id_salt(salt)
+        .selected_text(device_label(
+            app.locale,
+            &app.settings.devices,
+            kind,
+            &listed,
+        ))
+        .width(240.0_f32.min(ui.available_width()))
+        .truncate()
+        .show_ui(ui, |ui| {
+            let default = default_device_label(app.locale, kind);
+            if theme_option(ui, &palette, &default, current.is_none()) {
+                app.actions.push(Action::SetPreferredDevice(kind, None));
+            }
+            for (id, name) in &listed {
+                if theme_option(ui, &palette, name, current.as_deref() == Some(id.as_str())) {
+                    app.actions
+                        .push(Action::SetPreferredDevice(kind, Some(id.clone())));
+                }
+            }
+        });
+    theme::reveal_focus(&response.response);
+}
+
 /// Theme filenames can contain emoji, so paint them through the shared line renderer.
 fn theme_option(ui: &mut egui::Ui, palette: &theme::Palette, text: &str, selected: bool) -> bool {
     let response = ui.add(
@@ -2826,6 +3038,39 @@ fn theme_option(ui: &mut egui::Ui, palette: &theme::Palette, text: &str, selecte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picked device that is not plugged in shows the name saved for it,
+    /// or its id when it was picked before names were saved; one that is
+    /// listed shows its name now, and before the list arrives nothing is
+    /// called unplugged.
+    #[test]
+    fn an_unplugged_device_is_shown_by_its_saved_name() {
+        let locale = Locale::English;
+        let listed = vec![("0".to_owned(), "Integrated Camera".to_owned())];
+        let mut devices = crate::settings::DevicePreferences {
+            camera: Some("usb-webcam".into()),
+            camera_name: Some("USB Webcam".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            device_label(locale, &devices, DeviceKind::Camera, &listed),
+            "USB Webcam (not connected)"
+        );
+        assert_eq!(
+            device_label(locale, &devices, DeviceKind::Camera, &[]),
+            "USB Webcam"
+        );
+        devices.camera_name = None;
+        assert_eq!(
+            device_label(locale, &devices, DeviceKind::Camera, &listed),
+            "usb-webcam (not connected)"
+        );
+        devices.camera = Some("0".into());
+        assert_eq!(
+            device_label(locale, &devices, DeviceKind::Camera, &listed),
+            "Integrated Camera"
+        );
+    }
 
     fn titles(section: Section, filter: &Filter) -> Vec<String> {
         let (_, rows) = section.visible(filter);
@@ -2875,6 +3120,36 @@ mod tests {
         let german = |query| titles(window(Locale::German), &Filter::new(query));
         assert_eq!(german("Nachrichtenton"), ["Nachrichtenton"]);
         assert_eq!(german("message sound"), ["Nachrichtenton"]);
+    }
+
+    /// With several accounts linked the Theme row says each keeps its own
+    /// theme, after the themes' status or the Omarchy line rather than in
+    /// their place, and in English too for the search.
+    #[test]
+    fn the_theme_row_says_each_account_keeps_its_own_theme() {
+        use fastframe_theme::Status;
+        let note = "Each account keeps its own theme.";
+        let loading = "Loading local themes…";
+        let omarchy = "Follow system uses your Omarchy colours.";
+        let german =
+            |source: &'static str| crate::i18n::gettext(Locale::German, source).into_owned();
+
+        let one = theme_detail(Locale::German, None, false, 1);
+        assert!(one.shown.is_empty() && one.source.is_empty());
+        let one = theme_detail(Locale::German, Some(Status::Loading), false, 1);
+        assert_eq!(one.source, loading);
+
+        let two = theme_detail(Locale::German, None, false, 2);
+        assert_eq!(two.source, note);
+        assert_eq!(two.shown, german(note));
+
+        let two = theme_detail(Locale::German, Some(Status::Loading), false, 2);
+        assert_eq!(two.source, format!("{loading} {note}"));
+        assert_eq!(two.shown, format!("{} {}", german(loading), german(note)));
+
+        let two = theme_detail(Locale::German, None, true, 2);
+        assert_eq!(two.source, format!("{omarchy} {note}"));
+        assert_eq!(two.shown, format!("{} {}", german(omarchy), german(note)));
     }
 
     #[test]

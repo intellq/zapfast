@@ -713,7 +713,7 @@ fn hit_row(
             pos2(x, line_y),
             (right - x).max(0.0),
             &snippet,
-            found,
+            &found,
             &palette,
         );
     }
@@ -728,78 +728,94 @@ fn hit_row(
     false
 }
 
-/// The part of `line` a one-line preview shows, and where `query` sits in
-/// it. A match deep in a long line keeps a little context before it behind
-/// an ellipsis, so it is not cut off at the end.
-fn snippet(line: &str, query: &str) -> (String, Option<Range<usize>>) {
-    let Some(found) = find_ignoring_case(line, query) else {
-        return (line.to_owned(), None);
+/// The part of `line` a one-line preview shows, and where the words of
+/// `query` sit in it. A match deep in a long line keeps a little context
+/// before it behind an ellipsis, so it is not cut off at the end.
+fn snippet(line: &str, query: &str) -> (String, Vec<Range<usize>>) {
+    let found = find_words(line, query);
+    let Some(first) = found.first().map(|range| range.start) else {
+        return (line.to_owned(), found);
     };
-    let before = line[..found.start].chars().count();
+    let before = line[..first].chars().count();
     if before <= LEAD {
-        return (line.to_owned(), Some(found));
+        return (line.to_owned(), found);
     }
     // Start at a word within the lead when there is one.
     let skip = before - LEAD;
     let mut start = line
         .char_indices()
         .nth(skip)
-        .map_or(found.start, |(index, _)| index);
-    if let Some(space) = line[start..found.start].find(char::is_whitespace) {
+        .map_or(first, |(index, _)| index);
+    if let Some(space) = line[start..first].find(char::is_whitespace) {
         start += space;
     }
     let kept = line[start..].trim_start();
     let start = line.len() - kept.len();
     let ellipsis = '…'.len_utf8();
-    let found = found.start - start + ellipsis..found.end - start + ellipsis;
-    (format!("…{kept}"), Some(found))
+    let found = found
+        .into_iter()
+        .map(|range| range.start - start + ellipsis..range.end - start + ellipsis)
+        .collect();
+    (format!("…{kept}"), found)
 }
 
-/// Where `needle` first appears in `text`, compared as the search compares
-/// ([`crate::util::search_key`]: no case, no accents), as a byte range of
-/// `text`. Folding can change a letter's length, so the comparison walks
-/// `text` instead of searching a folded copy.
-fn find_ignoring_case(text: &str, needle: &str) -> Option<Range<usize>> {
-    let needle = crate::util::search_key(needle.trim());
-    if needle.is_empty() {
-        return None;
-    }
-    let fold = |letter: char| crate::util::search_key(letter.encode_utf8(&mut [0; 4]));
-    for (start, first) in text.char_indices() {
-        // A combining accent belongs to the letter before it.
-        if fold(first).is_empty() {
-            continue;
+/// Where each word of `query` first appears in `text`, ignoring case and
+/// accents as `util::search_key` does, as byte ranges of `text` in order,
+/// merged where they overlap. Folding can change a letter's length, so
+/// `text` is folded once, letter by letter, remembering where each folded
+/// byte came from: ß compares as ss, so "WEISS" finds "Weiß", and "voce"
+/// finds "Você". Accents written as separate marks stay inside the range.
+fn find_words(text: &str, query: &str) -> Vec<Range<usize>> {
+    let mut folded = String::with_capacity(text.len());
+    // For each byte of `folded`, where its letter starts in `text`.
+    let mut origin = Vec::with_capacity(text.len());
+    for (at, letter) in text.char_indices() {
+        if letter.is_ascii() {
+            folded.push(letter.to_ascii_lowercase());
+        } else {
+            folded.push_str(&crate::util::search_key(letter.encode_utf8(&mut [0; 4])));
         }
-        let mut folded = String::new();
-        for (offset, letter) in text[start..].char_indices() {
-            folded.push_str(&fold(letter));
-            if !needle.starts_with(&folded) {
-                break;
-            }
-            if folded.len() == needle.len() {
-                // Take the accents that follow the last letter along.
-                let mut end = start + offset + letter.len_utf8();
-                for mark in text[end..].chars() {
-                    if !fold(mark).is_empty() {
-                        break;
-                    }
-                    end += mark.len_utf8();
-                }
-                return Some(start..end);
-            }
-        }
+        origin.resize(folded.len(), at);
     }
-    None
+    let mut ranges: Vec<Range<usize>> = crate::util::search_terms(query)
+        .iter()
+        .filter_map(|word| {
+            // A match can begin or end inside a letter that folds to several,
+            // such as the second s of a ß: "se" in "Straße", "weis" in "Weiß".
+            let found = folded.find(word.as_str())?;
+            let after = found + word.len();
+            let last = origin[after - 1];
+            let last_end = last + text[last..].chars().next().map_or(0, char::len_utf8);
+            // Letters that fold to nothing, such as separate marks, belong to
+            // the letter before them, so the range runs to the next letter
+            // that does not.
+            let end = origin[after..]
+                .iter()
+                .copied()
+                .find(|&next| next >= last_end)
+                .unwrap_or(text.len());
+            Some(origin[found]..end)
+        })
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup_by(|next, kept| {
+        let overlap = next.start < kept.end;
+        if overlap {
+            kept.end = kept.end.max(next.end);
+        }
+        overlap
+    });
+    ranges
 }
 
-/// One line of preview with the match in bold, colour emoji, and
+/// One line of preview with the matches in bold, colour emoji, and
 /// right-to-left runs in reading order.
 fn paint_snippet(
     ui: &egui::Ui,
     pos: egui::Pos2,
     width: f32,
     text: &str,
-    found: Option<Range<usize>>,
+    found: &[Range<usize>],
     palette: &Palette,
 ) {
     let mut job = egui::text::LayoutJob::default();
@@ -810,22 +826,18 @@ fn paint_snippet(
     let plain = egui::TextFormat::simple(theme::regular(13.5), palette.secondary);
     let strong = egui::TextFormat::simple(theme::semibold(13.5), palette.text);
     let mut placements = Vec::new();
-    match found {
-        Some(found) => {
-            for (part, format) in [
-                (&text[..found.start], &plain),
-                (&text[found.clone()], &strong),
-                (&text[found.end..], &plain),
-            ] {
-                if !part.is_empty() {
-                    emoji::append(ui, &mut job, &mut placements, part, format);
-                }
-            }
+    let mut append = |part: &str, format: &egui::TextFormat| {
+        if !part.is_empty() {
+            emoji::append(ui, &mut job, &mut placements, part, format);
         }
-        None => {
-            emoji::append(ui, &mut job, &mut placements, text, &plain);
-        }
+    };
+    let mut at = 0;
+    for range in found {
+        append(&text[at..range.start], &plain);
+        append(&text[range.clone()], &strong);
+        at = range.end;
     }
+    append(&text[at..], &plain);
     let galley = bidi::layout_job(ui, job);
     ui.painter().galley(pos, galley.clone(), palette.secondary);
     emoji::paint(ui, &galley, pos, &placements);
@@ -845,40 +857,65 @@ mod tests {
         assert_eq!(month_step(january, -1).year(), 2025);
     }
 
+    fn first_match(text: &str, query: &str) -> Option<Range<usize>> {
+        find_words(text, query).first().cloned()
+    }
+
+    #[test]
+    fn every_word_is_found_in_the_order_of_the_line() {
+        let found = |text: &str, query: &str| -> Vec<String> {
+            let (shown, found) = snippet(text, query);
+            found.into_iter().map(|at| shown[at].to_owned()).collect()
+        };
+        assert_eq!(
+            found("O boleto de MARÇO já foi", "marco boleto"),
+            ["boleto", "MARÇO"]
+        );
+        // Words that overlap are one match.
+        assert_eq!(found("ana banana", "ban nana"), ["banana"]);
+        assert_eq!(found("The engine", "engine ENGINE"), ["engine"]);
+        // Behind an ellipsis, each range still covers its word.
+        let line = "We talked for a very long time about everything before the engine failed";
+        assert_eq!(found(line, "failed engine"), ["engine", "failed"]);
+    }
+
     #[test]
     fn a_match_is_found_whatever_its_case_and_letters() {
-        assert_eq!(find_ignoring_case("The Engine room", "engine"), Some(4..10));
-        assert_eq!(find_ignoring_case("ÜBER alles", "über"), Some(0..5));
+        assert_eq!(first_match("The Engine room", "engine"), Some(4..10));
+        assert_eq!(first_match("ÜBER alles", "über"), Some(0..5));
+        assert_eq!(first_match("Herr Weiß", "WEISS"), Some(5..10));
+        assert_eq!(first_match("Weiß", "weis"), Some(0..5));
+        assert_eq!(first_match("Straße", "se"), Some(4..7));
+        assert_eq!(first_match("STRASSE", "straße"), Some(0..7));
         // "İ" lowercases to two characters; the range still covers the
         // original letter.
-        assert_eq!(find_ignoring_case("İstanbul", "i\u{307}s"), Some(0..3));
-        assert_eq!(find_ignoring_case("مرحبا بالعالم", "بالعالم"), Some(11..25));
-        assert_eq!(find_ignoring_case("nothing here", "engine"), None);
+        assert_eq!(first_match("İstanbul", "i\u{307}s"), Some(0..3));
+        assert_eq!(first_match("مرحبا بالعالم", "بالعالم"), Some(11..25));
+        assert_eq!(first_match("nothing here", "engine"), None);
         // Accents are ignored both ways, precomposed or combining.
-        assert_eq!(find_ignoring_case("Falei com Délio", "delio"), Some(10..16));
-        assert_eq!(find_ignoring_case("cafe\u{301} ok", "CAFÉ"), Some(0..6));
-        assert_eq!(find_ignoring_case("anything", "  "), None);
+        assert_eq!(first_match("Falei com Délio", "delio"), Some(10..16));
+        assert_eq!(first_match("cafe\u{301} ok", "CAFÉ"), Some(0..6));
+        assert_eq!(first_match("anything", "  "), None);
     }
 
     #[test]
     fn a_match_deep_in_a_long_line_keeps_a_little_context() {
         let line = "We talked for a very long time about everything before the engine failed";
         let (shown, found) = snippet(line, "engine");
-        let found = found.expect("a match");
+        let found = found.first().cloned().expect("a match");
         assert!(shown.starts_with('…'), "{shown}");
         assert_eq!(&shown[found.clone()], "engine");
         let lead = shown[..found.start].chars().count();
         assert!(lead <= LEAD + 1, "{lead} characters before the match");
         assert_eq!(shown, "…before the engine failed", "from a word");
         // A match near the start shows the line as it is.
-        assert_eq!(
-            snippet("The engine failed", "engine"),
-            ("The engine failed".to_owned(), Some(4..10))
-        );
+        let (shown, found) = snippet("The engine failed", "engine");
+        assert_eq!(shown, "The engine failed");
+        assert_eq!(found.first(), Some(&(4..10)));
         // Emoji and right-to-left text keep their characters whole.
         let (shown, found) = snippet("🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉 party 🎉", "party");
-        assert_eq!(&shown[found.expect("a match")], "party");
+        assert_eq!(&shown[found[0].clone()], "party");
         let (shown, found) = snippet("שלום לכולם, היום נדבר הרבה מאוד על המנוע החדש", "המנוע");
-        assert_eq!(&shown[found.expect("a match")], "המנוע");
+        assert_eq!(&shown[found[0].clone()], "המנוע");
     }
 }

@@ -24,8 +24,9 @@ use crate::model::{LinkCard, LinkImage, LinkPreview};
 const PAUSE: Duration = Duration::from_millis(500);
 /// The whole of a request, answer included.
 const TIMEOUT: Duration = Duration::from_secs(8);
-/// How much of a page is read: the tags are in its head.
-const PAGE_LIMIT: u64 = 512 * 1024;
+/// How much of a page is read at most: the tags are in its head, which some
+/// sites fill with a megabyte of scripts first.
+const PAGE_LIMIT: usize = 2 * 1024 * 1024;
 const IMAGE_LIMIT: u64 = 8 * 1024 * 1024;
 /// Larger pictures are not decoded at all.
 const IMAGE_MAX_SIDE: u32 = 8192;
@@ -120,17 +121,166 @@ pub(super) async fn upload_image(client: &Client, message: &mut wa::Message, ima
     }
 }
 
+/// Reads a page up to the end of its head, or to [`PAGE_LIMIT`]. A page that
+/// stalls, breaks off or is cut there keeps only its whole tags, so it still
+/// gives what its head named. One that simply ends loses only a tag it left
+/// unfinished, so the text of a title it never closed stays.
+fn read_head(mut reader: impl Read) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut chunk = vec![0; 16 * 1024];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => {
+                if let Some(start) = scan_tags(&body).open_tag {
+                    body.truncate(start);
+                }
+                break;
+            }
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                body.truncate(whole_tags_end(&body));
+                break;
+            }
+        };
+        let scanned = body.len();
+        body.extend_from_slice(&chunk[..read]);
+        if let Some(end) = head_end_after(&body, scanned).filter(|&end| end <= PAGE_LIMIT) {
+            body.truncate(end);
+            break;
+        }
+        if body.len() >= PAGE_LIMIT {
+            body.truncate(PAGE_LIMIT);
+            body.truncate(whole_tags_end(&body));
+            break;
+        }
+    }
+    body
+}
+
+/// Where `</head>` or `<body` first starts in `body` after its first `scanned`
+/// bytes, including a marker split across that point.
+fn head_end_after(body: &[u8], scanned: usize) -> Option<usize> {
+    const MARKERS: [&[u8]; 2] = [b"</head>", b"<body"];
+    let from = scanned.saturating_sub(b"</head>".len() - 1);
+    (from..body.len()).find(|&at| {
+        MARKERS.iter().any(|marker| {
+            body.get(at..at + marker.len())
+                .is_some_and(|found| found.eq_ignore_ascii_case(marker))
+        })
+    })
+}
+
+/// How much of `head` runs through the last `>` that closes a tag. A `>`
+/// inside a quoted attribute value closes nothing, so a cut there cannot leave
+/// half a value for `Tags::parse` to read as a title. The text of a script, a
+/// style, a title or a comment is not markup, so its `<` and quotes open
+/// nothing either.
+fn whole_tags_end(head: &[u8]) -> usize {
+    scan_tags(head).whole
+}
+
+/// Where a head's markup stands at its last byte.
+struct TagScan {
+    /// How much runs through the last `>` that closes a tag.
+    whole: usize,
+    /// Where a tag still open at the end starts.
+    open_tag: Option<usize>,
+}
+
+fn scan_tags(head: &[u8]) -> TagScan {
+    let mut whole = 0;
+    let mut tag_start = None;
+    // As `attributes` reads them: a quote opens a value only right after `=`.
+    let mut after_equals = false;
+    let mut quote = None;
+    let mut at = 0;
+    while let Some(&byte) = head.get(at) {
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+        } else if let Some(start) = tag_start {
+            if byte == b'>' {
+                tag_start = None;
+                after_equals = false;
+                whole = at + 1;
+                if let Some(name) = text_element(&head[start..]) {
+                    match end_tag_in(&head[at + 1..], name) {
+                        // Resume at the closing tag's `<`.
+                        Some(length) => at += length,
+                        // The rest is that element's text, not a tag.
+                        None => break,
+                    }
+                }
+            } else if after_equals && matches!(byte, b'"' | b'\'') {
+                quote = Some(byte);
+                after_equals = false;
+            } else if byte == b'=' {
+                after_equals = true;
+            } else if !byte.is_ascii_whitespace() {
+                after_equals = false;
+            }
+        } else if head[at..].starts_with(b"<!--") {
+            // A comment's text is not markup: skip it through its `-->`.
+            match head[at + 2..].windows(3).position(|found| found == b"-->") {
+                Some(length) => {
+                    at += 2 + length + 3;
+                    whole = at;
+                    continue;
+                }
+                // The rest is the comment's text, not a tag.
+                None => break,
+            }
+        } else if byte == b'<' {
+            tag_start = Some(at);
+        }
+        at += 1;
+    }
+    TagScan {
+        whole,
+        open_tag: tag_start,
+    }
+}
+
+/// The name of the element `tag`, from its `<`, starts if its text is not
+/// markup: `script` and `style` (raw text) and `title` (escapable raw text).
+fn text_element(tag: &[u8]) -> Option<&'static [u8]> {
+    [&b"script"[..], b"style", b"title"]
+        .into_iter()
+        .find(|name| {
+            tag.get(1..1 + name.len())
+                .is_some_and(|found| found.eq_ignore_ascii_case(name))
+                && tag.get(1 + name.len()).copied().is_some_and(ends_name)
+        })
+}
+
+/// Where the end tag `</name`, followed by the end of its name, first starts
+/// in `text`; `</scripture` does not end a script.
+fn end_tag_in(text: &[u8], name: &[u8]) -> Option<usize> {
+    let length = name.len() + 3;
+    text.windows(length).position(|found| {
+        found.starts_with(b"</")
+            && found[2..2 + name.len()].eq_ignore_ascii_case(name)
+            && ends_name(found[length - 1])
+    })
+}
+
+fn ends_name(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/')
+}
+
 /// Reads the page behind `link` and its picture. `None` when the page cannot
 /// be read, is not HTML, or says nothing about itself.
 fn fetch(link: &str) -> Option<LinkCard> {
     let url = crate::safety::preview_url(link)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(crate::proxy::ureq_proxy())
-        .timeout_global(Some(TIMEOUT))
-        .max_redirects(5)
-        .user_agent(USER_AGENT)
-        .build()
-        .into();
+    let agent = crate::proxy::agent_from(
+        ureq::Agent::config_builder()
+            .tls_config(crate::tls::ureq_config())
+            .timeout_global(Some(TIMEOUT))
+            .max_redirects(5)
+            .user_agent(USER_AGENT),
+    );
     let mut response = agent
         .get(&url)
         .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")
@@ -146,13 +296,7 @@ fn fetch(link: &str) -> Option<LinkCard> {
     if !content_type.is_empty() && !content_type.contains("html") {
         return None;
     }
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(PAGE_LIMIT)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = read_head(response.body_mut().as_reader());
     let tags = Tags::parse(&decode(&bytes, &content_type));
     let (thumbnail, image) = tags
         .image
@@ -484,6 +628,113 @@ fn accented(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives its bytes a few at a time and then fails, as a stalled page does.
+    struct Stalls<'a>(&'a [u8]);
+
+    impl std::io::Read for Stalls<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.0.len().min(buffer.len()).min(5);
+            if count == 0 {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            buffer[..count].copy_from_slice(&self.0[..count]);
+            self.0 = &self.0[count..];
+            Ok(count)
+        }
+    }
+
+    /// A page with a large script before its tags still names itself, and
+    /// nothing after its head is read.
+    #[test]
+    fn a_large_head_is_read_to_its_end_and_no_further() {
+        let mut page = b"<head><script>".to_vec();
+        page.resize(1024 * 1024, b'x');
+        page.extend_from_slice(b"</script><meta property='og:title' content='Late'></head>");
+        let head = page.len() - "</head>".len();
+        page.extend_from_slice(b"<body>text</body>");
+        let read = read_head(&page[..]);
+        assert_eq!(read.len(), head);
+        let tags = Tags::parse(&String::from_utf8(read).unwrap());
+        assert_eq!(tags.title.as_deref(), Some("Late"));
+    }
+
+    /// Whole tags survive a page that stalls; a tag cut in half does not.
+    #[test]
+    fn a_stalled_page_keeps_only_its_whole_tags() {
+        let page =
+            b"<meta property='og:title' content='Kept'><meta name='description' content='a > b";
+        let read = read_head(Stalls(page));
+        assert_eq!(read, b"<meta property='og:title' content='Kept'>");
+    }
+
+    #[test]
+    fn whole_tags_end_ignores_a_quoted_close() {
+        fn end(html: &str) -> &str {
+            &html[..whole_tags_end(html.as_bytes())]
+        }
+        assert_eq!(end("<a><meta content=\"Tom > Jer"), "<a>");
+        assert_eq!(end("<a><meta content='Tom > Jer"), "<a>");
+        assert_eq!(end("<title>Tom > Jer"), "<title>");
+        assert_eq!(end("<meta content=it's><b"), "<meta content=it's>");
+        assert_eq!(end("<meta content = \"a>b\">x"), "<meta content = \"a>b\">");
+        assert_eq!(end("no tags"), "");
+    }
+
+    #[test]
+    fn whole_tags_end_reads_script_text_as_text() {
+        fn end(html: &str) -> &str {
+            &html[..whole_tags_end(html.as_bytes())]
+        }
+        // In script, `<b` and an escaped quote would open a value that never closes.
+        let page = "<script>if (a<b) c = 'it\\'s';</script>\
+                    <meta content=\"ok\"><meta content=\"cut";
+        assert_eq!(
+            end(page),
+            &page[..page.find("<meta content=\"cut").unwrap()]
+        );
+        assert_eq!(
+            end("<SCRIPT type=\"x\">a<b='</Script><a><b"),
+            "<SCRIPT type=\"x\">a<b='</Script><a>"
+        );
+        assert_eq!(end("<script>a<b='<meta>"), "<script>");
+        assert_eq!(
+            end("<script>a</scripture><b c='</script><meta>"),
+            "<script>a</scripture><b c='</script><meta>"
+        );
+        assert_eq!(end("<scripts><a x='>"), "<scripts>");
+        assert_eq!(end("<script>a</script ><b c='"), "<script>a</script >");
+    }
+
+    #[test]
+    fn whole_tags_end_reads_style_and_title_text_as_text() {
+        fn end(html: &str) -> &str {
+            &html[..whole_tags_end(html.as_bytes())]
+        }
+        let page = "<style>a[href='x</style><meta content=\"ok\"><meta content=\"cut";
+        assert_eq!(
+            end(page),
+            &page[..page.find("<meta content=\"cut").unwrap()]
+        );
+        assert_eq!(
+            end("<STYLE>a<b='</Style ><a><b"),
+            "<STYLE>a<b='</Style ><a>"
+        );
+        assert_eq!(
+            end("<title>a<b c='</title><a><b"),
+            "<title>a<b c='</title><a>"
+        );
+        assert_eq!(end("<styles><a x='>"), "<styles>");
+    }
+
+    /// `</head>` split between two reads still ends the page.
+    #[test]
+    fn a_head_end_split_between_reads_is_found() {
+        assert_eq!(
+            read_head(Stalls(b"<title>A</title></HEAD><body>")),
+            b"<title>A</title>"
+        );
+    }
 
     #[test]
     fn open_graph_tags_come_before_the_title_and_description() {

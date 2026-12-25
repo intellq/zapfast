@@ -54,7 +54,7 @@ ZapFast does not currently support:
   works).
 - Interactive forms, payments, shopping flows, carousel selections, or forwarding
   interactive messages. Use these in WhatsApp Web or on your phone. Embedded
-  videos, documents, and templates without readable text
+  videos, carousel documents, and templates without readable text
   also need another client.
 - Colour emoji on Windows: Segoe UI Emoji is not a bitmap font, so emoji
   stay monochrome there for now.

@@ -206,6 +206,19 @@ impl Archive {
             .collect()
     }
 
+    /// Our group messages, by chat and id, with a receipt or an audience
+    /// entry kept under `recipient`.
+    pub fn group_messages_received_by(&self, recipient: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT r.chat, r.id FROM group_receipts r
+             JOIN messages m ON m.chat = r.chat AND m.id = r.id AND m.from_me = 1
+             WHERE r.recipient = ?1 AND r.chat LIKE '%@g.us'",
+        )?;
+        statement
+            .query_map([recipient], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
     /// A read on the phone or another of our devices that names an incoming
     /// message not archived yet. On reconnecting, the offline backlog brings
     /// these receipts ahead of the messages, which are still being decrypted;
@@ -277,6 +290,16 @@ impl Archive {
         let moved = Self::move_receipts(&transaction, chat, edit, id)?;
         transaction.commit()?;
         Ok(moved)
+    }
+
+    /// Forgets any edit-id alias recorded under `edit`, for when that id is
+    /// archived as its own message.
+    pub fn remove_edit_id(&self, chat: &str, edit: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM edit_ids WHERE chat = ?1 AND edit = ?2",
+            params![chat, edit],
+        )?;
+        Ok(())
     }
 
     /// Refiles the receipts kept under `edit` under message `id`. Returns

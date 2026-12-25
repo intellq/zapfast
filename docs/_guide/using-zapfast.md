@@ -59,6 +59,9 @@ The sticker tab works like WhatsApp's: a row of tabs holds **Recent**
 adding more. ZapFast adds **Received** (the speech bubble) after Favorites.
 Click a sticker to send it. Animated stickers play on hover.
 
+The emoji button opens the picker on Emoji, GIFs or Stickers, whichever you
+used last.
+
 **Recent** holds the stickers you sent, not the ones you received.
 Right-click one to take it out of Recent here and on your phone. A sticker
 you sent long ago may be gone from WhatsApp's servers: it joins Recent once
@@ -147,10 +150,11 @@ clip follows the same download limit.
 
 ## Interactive messages
 
-Business templates and button messages show their image above the formatted
-text, with options in separate rows below the timestamp. Lists open a grouped
-choice dialog, and carousels show separate image cards in a horizontal strip. You can select the message body, use **Copy text** to
-include its option labels, and find these messages through search.
+Business templates and button messages show their image or document above the
+formatted text, with options in separate rows below the timestamp. Lists open a
+grouped choice dialog, and carousels show separate image cards in a horizontal
+strip. You can select the message body, use **Copy text** to include its option
+labels, and find these messages through search.
 
 - **Web links** have an external-link icon. Click one to open it in your browser,
   or focus it with the keyboard and press Enter.
@@ -176,8 +180,10 @@ attempt.
 **Replies from your other devices** appear as ordinary replies, with a quote
 when the original message is included.
 
-Images follow the same automatic-download setting, size limit, and retry
-behavior as other photos. Click a downloaded image to open it.
+Images and documents follow the same automatic-download setting, size limit,
+and retry behavior as other photos and files. Click a downloaded image or
+document to open it. Documents, including PDFs, show their filename; supported
+files open in your default app, and other files can be shown in their folder.
 
 | Dark theme | Light theme |
 | --- | --- |
@@ -190,9 +196,10 @@ All screenshots use offline demo content.
 Previously unsupported messages are recovered automatically from the local
 archive when their original data is available and they have not been edited.
 Existing cards gain their supported actions too. You do not need to link again.
-Edited messages keep their current text, and downloaded images stay available.
+Edited messages keep their current text, and downloaded images and documents
+stay available.
 
-Embedded videos, documents, and templates containing only
+Embedded videos, carousel documents, and templates containing only
 a reference to server-side text still need another client. A **More content in
 WhatsApp Web or on your phone** note marks content ZapFast cannot display.
 Interactive messages cannot yet be forwarded from ZapFast.
@@ -253,11 +260,13 @@ Starting a reply before recording includes the quoted message.
 **Updates** in the rail (`Ctrl+Shift+3`, Command on macOS) shows the
 number's status updates, the stories WhatsApp keeps for 24 hours. Each person
 who posted appears once, **My status** first and the rest by their newest
-post, with a green ring while there is something you have not seen. Click a
-row to open their posts and step through them with the arrows on the post or
-the left and right arrow keys. A post you see on screen is marked seen here,
-and the read receipt goes to the poster when read receipts are on for the
-number and its privacy setting allows them, as for chat messages. A status you
+post, with a green ring while there is something you have not seen. Both the
+list and the viewer use the name saved in your contacts, if there is one.
+Click a row to open their posts and step through them with the arrows on the
+post or the left and right arrow keys. A post you see on screen is marked seen
+here, and the read receipt goes to the poster when read receipts are on for the
+number and its privacy setting allows them, as for chat messages. One you watch
+on your phone is marked seen here too. A status you
 posted from any of your devices appears under **My status**. A post's picture
 downloads in the background. A video downloads once you open its post and
 then plays there, with the controls a video in a chat has (pause, seek, sound
@@ -304,6 +313,16 @@ word you type matches the start of a word in the name, in order: `will shak`
 finds William Shakespeare, and `j d` finds John Doe. A plain part of the name
 also works, such as `liam`.
 
+A narrow window shows the chat list or the open chat, not both. The **Back**
+arrow at the left of the chat's header, before its picture, returns to the list,
+as Escape does.
+
+You can paste a WhatsApp chat link into **New chat** or the search bar: a
+`wa.me`, `api.whatsapp.com`, `web.whatsapp.com/send` or `whatsapp://send` link
+with a phone number. **Open chat with** that number appears at the top; click it
+or press Enter. The link's `text=` template lands in the composer without being
+sent, and never replaces a draft you wrote.
+
 To message someone without saving their number, open **New chat**, choose
 **Add contact**, enter the number with its country code, leave the name blank,
 and choose **Message**. A leading `+`, spaces, hyphens and brackets are fine;
@@ -347,6 +366,8 @@ minutes old, and the details panel does the same for the full-size picture the
 first time it opens for a chat. A changed picture replaces the old one in
 place, so the cached copy stays visible until the new one arrives. Each size is
 checked at most once every 15 minutes, so reopening chats does not keep asking.
+Pictures are asked for a few at a time, and all of them wait a while when
+WhatsApp asks to slow down.
 
 The contact or group details, opened from the chat header or by right-clicking
 a chat in the list, show a chat's disappearing-messages timer, or **Off** once
@@ -413,6 +434,11 @@ the button under **Starred** brings the full list back.
 In a short window, scroll the rail to reach its lower buttons. Tab and
 Shift+Tab bring the focused button into view, too.
 
+Each row in the chat list previews the latest message with a small icon for
+calls, documents, photos, videos, voice messages, and other media, dropping
+redundant prefixes such as `Document: ` when a file name or caption follows.
+Missed and unanswered calls show a red missed-call icon and label.
+
 ## Communities
 
 **Communities** in the rail lists the WhatsApp Communities you belong to:
@@ -428,8 +454,9 @@ account's archive; the refresh button in the list's header reads them again.
   in the chat's header switches between its groups or opens the community,
   and **Group info** (or **Community info**) shows a **Community** card.
 - In the chat list, a community's groups and Announcements carry a small
-  badge with the community's name at the end of their name line. The
-  community itself is not a chat, so it appears only under **Communities**.
+  badge with the community's name at the end of their name line; hovering a
+  shortened badge shows the full name. The community itself is not a chat, so
+  it appears only under **Communities**.
 - ZapFast cannot create communities.
 
 ## Notifications and the tray
@@ -461,7 +488,11 @@ window is open behind others also highlights ZapFast in the taskbar until you
 switch to it. Muted chats do not send notifications, and
 archived chats stay quiet until you unarchive them. You can change both settings.
 To keep messages off the screen, turn off **Show message content in
-notifications** in Settings: notifications then say only "New message".
+notifications** in Settings: notifications then say only "New message". A chat
+with a sound of its own keeps it, except while ZapFast is locked.
+Messages that arrive within 5 seconds of a chat's notification make no new
+notification or sound, so a burst of messages announces itself once; in a group,
+a mention of you or a reply to you still makes its own notification.
 To hear less from busy chats, set **Limit repeat notifications** in
 **Settings > Notifications** to direct messages, groups, or both: a chat then
 sends one notification, then stays quiet for 10 minutes or until you read it,

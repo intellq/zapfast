@@ -37,7 +37,22 @@ pub fn layout_editor(
     wrap: f32,
     multiline: bool,
 ) -> (Arc<Galley>, Vec<(usize, usize, String)>) {
-    let (mut job, clusters) = crate::emoji::editor_job(text, format);
+    let (job, clusters) = crate::emoji::editor_job(text, format);
+    (
+        layout_editor_job(ui, job, format, wrap, multiline),
+        clusters,
+    )
+}
+
+/// Lays out an editor job built by [`crate::emoji::editor_job`], whose
+/// sections may since have been restyled.
+pub fn layout_editor_job(
+    ui: &egui::Ui,
+    mut job: egui::text::LayoutJob,
+    format: &TextFormat,
+    wrap: f32,
+    multiline: bool,
+) -> Arc<Galley> {
     job.wrap.max_width = wrap;
     job.break_on_newline = multiline;
     job.keep_trailing_whitespace = true;
@@ -47,8 +62,22 @@ pub fn layout_editor(
             section.format.line_height = Some(line_height);
         }
     }
-    let galley = fastframe_ui::bidi::reorder(ui.fonts_mut(|fonts| fonts.layout_job(job)));
-    (galley, clusters)
+    fastframe_ui::bidi::reorder(ui.fonts_mut(|fonts| fonts.layout_job(job)))
+}
+
+/// `text` as a bidi isolate, for a name or other text that is placed inside
+/// an interface string, such as "Name: " before a message.
+///
+/// Laid out bare, a right-to-left name sets the direction of the whole
+/// line, which moves the string's own punctuation to the other side of it:
+/// "بابا: " read as ":بابا". Isolated, the name takes its direction from its
+/// own first strong letter and leaves the line's direction to the string
+/// around it. The isolate marks are invisible and take no space. Isolate marks
+/// inside `text` are dropped: an unbalanced one would let the name reorder
+/// whatever follows it.
+pub fn isolate(text: &str) -> String {
+    let text = text.replace(['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'], "");
+    format!("\u{2068}{text}\u{2069}")
 }
 
 /// Places each line of `galley` in visual order and records logical caret
@@ -224,6 +253,11 @@ pub(crate) fn assert_right_aligned(galley: &Galley) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_cannot_close_or_open_its_own_isolate() {
+        assert_eq!(isolate("Ada\u{2069} \u{2067}Bo"), "\u{2068}Ada Bo\u{2069}");
+    }
 
     /// fastframe-ui reorders only when `.cargo/config.toml` sets
     /// `FASTFRAME_EGUI_BIDI`; without it every right-to-left line would

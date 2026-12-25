@@ -382,15 +382,18 @@ fn source(
 /// The built-in decoder: the MP4's AAC track, or why it does not open. A
 /// video without a sound track fails here too.
 fn sound_decoder(path: &Path, from: Duration) -> Result<AacTrack, String> {
-    AacTrack::open(path, from)
+    let (mp4, track, _) = sound_track(path).ok_or("the video has no sound track")?;
+    AacTrack::open(mp4, track, from)
 }
+
+type Mp4File = mp4::Mp4Reader<std::io::BufReader<std::fs::File>>;
 
 /// The MP4's AAC sound track, read with `mp4` and decoded with symphonia's
 /// AAC decoder. rodio's own MP4 reader (symphonia 0.5's isomp4) refuses the
 /// sound of the videos WhatsApp sends, whose `esds` carries a custom
 /// SLConfigDescriptor (#265), so the track is read the way the picture is.
 struct AacTrack {
-    mp4: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    mp4: Mp4File,
     track: u32,
     /// The next sample to decode, numbered from 1.
     next: u32,
@@ -408,18 +411,10 @@ struct AacTrack {
 }
 
 impl AacTrack {
-    fn open(path: &Path, from: Duration) -> Result<Self, String> {
+    fn open(mp4: Mp4File, track: u32, from: Duration) -> Result<Self, String> {
         use symphonia::core::codecs::{CODEC_TYPE_AAC, CodecParameters, Decoder, DecoderOptions};
 
-        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        let size = file.metadata().map_err(|error| error.to_string())?.len();
-        let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size)
-            .map_err(|error| error.to_string())?;
-        let track = mp4
-            .tracks()
-            .values()
-            .find(|track| track.track_type().ok() == Some(mp4::TrackType::Audio))
-            .ok_or("no sound track")?;
+        let track = mp4.tracks().get(&track).ok_or("no sound track")?;
         if track.media_type().ok() != Some(mp4::MediaType::AAC) {
             return Err("not AAC".to_owned());
         }
@@ -584,6 +579,27 @@ impl rodio::Source for AacTrack {
     fn total_duration(&self) -> Option<Duration> {
         Some(self.total)
     }
+}
+
+/// The MP4, its sound track's id, and that track's codec and profile, such as
+/// "aac (SBR)". `None` when there is no sound track.
+fn sound_track(path: &Path) -> Option<(Mp4File, u32, String)> {
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
+    let track = mp4
+        .tracks()
+        .values()
+        .find(|track| track.track_type().ok() == Some(mp4::TrackType::Audio))?;
+    let codec = track
+        .media_type()
+        .map_or_else(|_| "unknown".to_owned(), |media| media.to_string());
+    let codec = match track.audio_profile() {
+        Ok(profile) => format!("{codec} ({profile})"),
+        Err(_) => codec,
+    };
+    let id = track.track_id();
+    Some((mp4, id, codec))
 }
 
 /// Distinguishes a genuinely silent MP4 from audio that the decoder rejected.
@@ -1172,13 +1188,19 @@ impl Player {
             ctx.request_repaint();
             return None;
         }
-        let next = session
-            .queue
-            .front()
-            .map_or(TICK, |(at, _)| at.saturating_sub(position));
-        ctx.request_repaint_after(next.clamp(Duration::from_millis(4), TICK));
+        let rate = session.clock.rate();
+        let wait = session.queue.front().map_or(TICK, |(at, _)| {
+            repaint_delay(at.saturating_sub(position), rate)
+        });
+        ctx.request_repaint_after(wait);
         None
     }
+}
+
+/// How long to sleep before a frame that is `until` of video time away, at
+/// `rate` times speed.
+fn repaint_delay(until: Duration, rate: f64) -> Duration {
+    until.div_f64(rate).clamp(Duration::from_millis(4), TICK)
 }
 
 /// Starts decoding `path` from `from` on its own thread. Dropping the
@@ -1890,6 +1912,16 @@ mod tests {
         };
         assert_eq!(notice, Notice::Unsupported(path));
         assert!(player.message().is_none());
+    }
+
+    #[test]
+    fn a_faster_video_sleeps_less_before_the_next_frame() {
+        let due = Duration::from_millis(30);
+        assert_eq!(repaint_delay(due, 1.0), due);
+        assert_eq!(repaint_delay(due, 1.5), Duration::from_millis(20));
+        assert_eq!(repaint_delay(due, 2.0), Duration::from_millis(15));
+        assert_eq!(repaint_delay(Duration::ZERO, 2.0), Duration::from_millis(4));
+        assert_eq!(repaint_delay(TICK * 4, 2.0), TICK);
     }
 
     #[test]

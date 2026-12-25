@@ -58,3 +58,16 @@ src/ui/updates.rs
 src/backend/worker/statuses.rs
 src/ui/communities.rs
 src/camera.rs
+src/audio/microphone.rs
+src/backend/picture_edit.rs
+src/backend/worker/calls.rs
+src/backend/worker/group_invites.rs
+src/call_audio.rs
+src/calls.rs
+src/opener.rs
+src/ui/image_editor.rs
+src/ui/info.rs
+src/ui/locations.rs
+src/ui/rail.rs
+src/ui/viewfinder.rs
+src/wa_link.rs

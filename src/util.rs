@@ -317,6 +317,26 @@ pub fn copy_stamp(unix_seconds: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The name Save as offers a file without one of its own: its kind and local
+/// send time, after the names WhatsApp Web gives its downloads (#801), such as
+/// `WhatsApp Audio 2026-08-06 at 20.07.49.ogg`. Always a 24-hour clock with
+/// dots between the fields, so files of one kind sort by date and every file
+/// system takes the name. The cached file lends its extension. A message
+/// whose time history left unknown (filed as 0) gets none, rather than a
+/// 1970 name.
+pub fn saved_file_name(kind: &str, unix_seconds: i64, cached: &std::path::Path) -> Option<String> {
+    if unix_seconds <= 0 {
+        return None;
+    }
+    let stamp = zoned(unix_seconds)?.strftime("%Y-%m-%d at %H.%M.%S");
+    Some(
+        match cached.extension().and_then(|extension| extension.to_str()) {
+            Some(extension) => format!("WhatsApp {kind} {stamp}.{extension}"),
+            None => format!("WhatsApp {kind} {stamp}"),
+        },
+    )
+}
+
 /// Chat-row timestamp: time today, weekday this week, or date.
 pub fn chat_stamp(locale: Locale, unix_seconds: i64) -> String {
     let Some(when) = zoned(unix_seconds) else {
@@ -414,12 +434,16 @@ pub fn disappearing_change(locale: Locale, name: &str, seconds: u32) -> String {
     if seconds == 0 {
         gettext(locale, "{name} turned off disappearing messages").replace("{name}", name)
     } else {
-        gettext(
-            locale,
-            "{name} changed the disappearing messages setting to {duration}",
+        crate::i18n::fill(
+            &gettext(
+                locale,
+                "{name} changed the disappearing messages setting to {duration}",
+            ),
+            &[
+                ("name", name),
+                ("duration", &disappearing_value(locale, seconds)),
+            ],
         )
-        .replace("{name}", name)
-        .replace("{duration}", &disappearing_value(locale, seconds))
     }
 }
 
@@ -789,11 +813,31 @@ pub fn search_key(text: &str) -> String {
             .filter(|c| marks.get(*c) != GeneralCategory::NonspacingMark),
     );
     // A word-final Σ lowercases to ς, which would never match a query typed
-    // with Σ: both forms become σ so one sigma matches the other.
+    // with Σ: both forms become σ so one sigma matches the other. ß becomes
+    // ss, as full case folding does, so "Weiß" matches "WEISS" typed. The
+    // Turkish dotless ı becomes i, as İ already does once its dot is
+    // stripped, so "Aydın" matches "aydin" or "AYDIN" typed on any layout.
     stripped
         .to_lowercase()
+        .replace('ß', "ss")
         .chars()
-        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .map(|c| match c {
+            'ς' => 'σ',
+            'ı' => 'i',
+            _ => c,
+        })
+        .collect()
+}
+
+/// The words of a message search, each once, folded by [`search_key`]. A
+/// message matches when it holds every one, in any order and inside longer
+/// words.
+pub fn search_terms(query: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    query
+        .split_whitespace()
+        .map(search_key)
+        .filter(|term| !term.is_empty() && seen.insert(term.clone()))
         .collect()
 }
 
@@ -908,39 +952,83 @@ pub fn call_duration(seconds: u64) -> String {
 
 /// Formats a phone number with a plus sign and country-appropriate grouping.
 pub fn phone(digits: &str) -> String {
-    const E164_MAX_DIGITS: usize = 15;
-    // The crate keeps only 100 compiled patterns, so numbers from many
-    // countries cost a millisecond or more each, every time: the chat list
-    // asks every frame. Starts over when full: a number seen again is
-    // parsed once more.
-    const CACHED_NUMBERS: usize = 4096;
-    static FORMATTED: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, String>>,
-    > = std::sync::LazyLock::new(Default::default);
-    let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return String::new();
+    formatted_phone(digits).to_string()
+}
+
+/// Whether a phone chat without a name matches `needle` (a search key) by its
+/// displayed number. Keeps the formatted title's `+` and word-prefix rules
+/// while caching the formatting, so a phone search does not parse every
+/// number every frame.
+pub fn phone_title_matches(digits: &str, needle: &str) -> bool {
+    if digits.contains(needle) || needle == "+" {
+        return true;
     }
-    if let Some(formatted) = brazilian_phone(&digits) {
-        return formatted;
+    if !needle
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_whitespace() || c.is_ascii_punctuation())
+    {
+        return false;
+    }
+    search_matches(&formatted_phone(digits), needle)
+}
+
+/// The formatted number, remembered in a FIFO cache: the crate keeps only
+/// 100 compiled patterns, so numbers from many countries cost a millisecond
+/// or more each, every time.
+fn formatted_phone(input: &str) -> std::sync::Arc<str> {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+    const E164_MAX_DIGITS: usize = 15;
+    const CACHED_NUMBERS: usize = 16_384;
+    struct Cache {
+        map: HashMap<Arc<str>, Arc<str>>,
+        order: VecDeque<Arc<str>>,
+    }
+    static FORMATTED: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
+        Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    });
+    let cleaned;
+    let digits = if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
+        input
+    } else {
+        cleaned = input
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>();
+        cleaned.as_str()
+    };
+    if digits.is_empty() {
+        return Arc::from("");
     }
     if digits.len() > E164_MAX_DIGITS {
-        return grouped(&digits);
+        return Arc::from(grouped(digits));
     }
-    let cache = || {
-        FORMATTED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    if let Some(known) = cache().get(&digits) {
-        return known.clone();
+    let cache = || FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = cache().map.get(digits) {
+        return Arc::clone(known);
     }
-    let formatted = international_format(&digits).unwrap_or_else(|| grouped(&digits));
+    let formatted: Arc<str> = Arc::from(
+        brazilian_phone(digits)
+            .or_else(|| international_format(digits))
+            .unwrap_or_else(|| grouped(digits)),
+    );
     let mut cache = cache();
-    if cache.len() >= CACHED_NUMBERS {
-        cache.clear();
+    if let Some(known) = cache.map.get(digits) {
+        return Arc::clone(known);
     }
-    cache.entry(digits).or_insert(formatted).clone()
+    if cache.map.len() >= CACHED_NUMBERS
+        && let Some(old) = cache.order.pop_front()
+    {
+        cache.map.remove(&old);
+    }
+    let key: Arc<str> = Arc::from(digits);
+    cache.order.push_back(Arc::clone(&key));
+    cache.map.insert(key, Arc::clone(&formatted));
+    formatted
 }
 
 /// Reads libphonenumber's metadata on a thread of its own, so the first
@@ -1110,6 +1198,18 @@ pub fn tray_template_rgba(size: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_name_in_the_disappearing_messages_notice_stays_as_written() {
+        let line = disappearing_change(Locale::English, "{duration}", 604_800);
+        assert_eq!(
+            line,
+            format!(
+                "{{duration}} changed the disappearing messages setting to {}",
+                disappearing_value(Locale::English, 604_800)
+            )
+        );
+    }
+
     /// A title ending in Σ and a query typed with Σ compare as the same letter.
     #[test]
     fn one_sigma_matches_the_other() {
@@ -1117,6 +1217,45 @@ mod tests {
         assert_eq!(key("ΟΣ"), key("Οσ"));
         assert_eq!(key("ΜΆΙΟΣ"), "μαιοσ");
         assert!(key("ΜΆΙΟΣ").contains(&key("Σ")));
+    }
+
+    /// Save as names a file by its kind and local send time, as WhatsApp Web
+    /// does, on a 24-hour clock whatever the system's, so a folder sorts by
+    /// date (#801).
+    #[test]
+    fn a_saved_file_is_named_by_kind_and_local_send_time() {
+        use std::path::Path;
+        let berlin = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").expect("a zone");
+        let _clock = super::fixed_clock::set(super::fixed_clock::Clock {
+            now: 0,
+            zone: berlin,
+            twelve_hour: true,
+        });
+        let sent = "2026-08-06T18:07:49Z"
+            .parse::<jiff::Timestamp>()
+            .expect("a timestamp")
+            .as_second();
+        let cached = Path::new("/cache/media/15550101234_s_whatsapp_net-AB1C23.ogg");
+        assert_eq!(
+            super::saved_file_name("Audio", sent, cached).as_deref(),
+            Some("WhatsApp Audio 2026-08-06 at 20.07.49.ogg")
+        );
+        assert_eq!(
+            super::saved_file_name("Image", sent - 12 * 3600, Path::new("/cache/a.jpg")).as_deref(),
+            Some("WhatsApp Image 2026-08-06 at 08.07.49.jpg"),
+            "the morning keeps its leading zero and no AM"
+        );
+        assert_eq!(
+            super::saved_file_name("Video", sent, Path::new("/cache/clip")).as_deref(),
+            Some("WhatsApp Video 2026-08-06 at 20.07.49"),
+            "a file without an extension gets no trailing dot"
+        );
+        assert_eq!(super::saved_file_name("Audio", i64::MAX, cached), None);
+        assert_eq!(
+            super::saved_file_name("Audio", 0, cached),
+            None,
+            "history files a message of unknown time at 0"
+        );
     }
 
     #[test]
@@ -1300,6 +1439,18 @@ mod tests {
         assert_eq!(initials("ada"), "A");
         assert_eq!(initials("  "), "#");
         assert_eq!(initials("🎉 Party Planning"), "PP");
+    }
+
+    #[test]
+    fn a_message_search_is_its_folded_words_once_each() {
+        use super::search_terms;
+        assert_eq!(
+            search_terms("  Reunião   AMANHÃ reuniao "),
+            ["reuniao", "amanha"]
+        );
+        // A lone accent folds to nothing and is no word.
+        assert_eq!(search_terms("\u{301} engine"), ["engine"]);
+        assert!(search_terms(" \u{301} ").is_empty());
     }
 
     #[test]

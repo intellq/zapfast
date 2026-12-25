@@ -65,17 +65,20 @@ impl Archive {
             Self::move_message_metadata(transaction, &from, &to)?;
             return Ok(false);
         }
+        // Before the messages move: each chat counts its newest ones, which are
+        // the other chat's as well when both ids carried them.
+        let unread = self.unread_of_both(&from, &to)?;
         // The chat under the number takes the newer activity and the unread count, or is made from
         // the privacy id's row when there is none yet.
         transaction.execute(
             "UPDATE chats SET
                  last_activity = MAX(last_activity,
                      (SELECT last_activity FROM chats WHERE id = ?1)),
-                 unread = unread + (SELECT unread FROM chats WHERE id = ?1),
+                 unread = MAX(unread, (SELECT unread FROM chats WHERE id = ?1), ?3),
                  name = CASE WHEN name = '' THEN (SELECT name FROM chats WHERE id = ?1)
                      ELSE name END
              WHERE id = ?2 AND EXISTS (SELECT 1 FROM chats WHERE id = ?1)",
-            params![from, to],
+            params![from, to, unread],
         )?;
         let columns = {
             let mut statement =
@@ -116,6 +119,12 @@ impl Archive {
             params![from, to],
         )?;
         transaction.execute("DELETE FROM messages WHERE chat = ?1", [&from])?;
+        // Keep the old key too: the phone can replay a call under either id.
+        transaction.execute(
+            "INSERT OR IGNORE INTO cleared_calls (chat, id)
+             SELECT ?2, id FROM cleared_calls WHERE chat = ?1",
+            params![from, to],
+        )?;
         for table in CHAT_ROWS.into_iter().filter(|table| *table != "messages") {
             transaction.execute(
                 &format!("UPDATE OR IGNORE {table} SET chat = ?2 WHERE chat = ?1"),

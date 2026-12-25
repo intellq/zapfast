@@ -17,11 +17,21 @@ pub struct Line {
     pub galley: std::sync::Arc<egui::Galley>,
     placements: Vec<String>,
     accessible_text: String,
+    elided: bool,
 }
 
 impl Line {
     pub fn size(&self) -> Vec2 {
         self.galley.size()
+    }
+
+    pub fn is_elided(&self) -> bool {
+        self.elided
+    }
+
+    pub fn with_accessible_text(mut self, text: impl Into<String>) -> Self {
+        self.accessible_text = text.into();
+        self
     }
 
     pub fn paint(&self, ui: &Ui, pos: egui::Pos2, fallback: Color32) {
@@ -73,10 +83,13 @@ pub fn paragraph(
     let mut placements = Vec::new();
     let format = egui::TextFormat::simple(font, color);
     emoji::append(ui, &mut job, &mut placements, text, &format);
+    let galley = bidi::layout_job(ui, job);
+    let elided = galley.elided;
     Line {
-        galley: bidi::layout_job(ui, job),
+        galley,
         placements,
         accessible_text: text.to_owned(),
+        elided,
     }
 }
 
@@ -109,10 +122,12 @@ pub fn line(
         &format,
     );
     let galley = bidi::layout_job(ui, job);
+    let elided = galley.elided;
     Line {
         galley,
         placements,
         accessible_text: text.to_owned(),
+        elided,
     }
 }
 
@@ -140,7 +155,8 @@ fn rtl_line(
         (bidi::layout_job(ui, job), placements)
     };
     let (mut galley, mut placements) = layout(single);
-    if galley.size().x > width {
+    let elided = galley.size().x > width;
+    if elided {
         let ends: Vec<usize> = single
             .char_indices()
             .map(|(at, _)| at)
@@ -167,6 +183,7 @@ fn rtl_line(
         galley,
         placements,
         accessible_text: text.to_owned(),
+        elided,
     }
 }
 
@@ -341,6 +358,19 @@ pub fn file_image(ui: &Ui, path: &Path) -> egui::Image<'static> {
     egui::Image::new(uri)
 }
 
+/// An image for a local file loaded with custom texture options, registered
+/// so egui's caches for it can be released once it leaves the screen without
+/// marking it as resident under default texture options.
+pub fn file_image_with_options(
+    ui: &Ui,
+    path: &Path,
+    options: egui::TextureOptions,
+) -> egui::Image<'static> {
+    let uri = crate::util::image_uri(path);
+    crate::image_cache::touch_with_options(ui.ctx(), &uri, options);
+    egui::Image::new(uri).texture_options(options)
+}
+
 /// An image for a local file shown at no more than `size` points, decoded
 /// only as large as that needs ([`crate::bounded_image::scaled_uri`]) and
 /// registered like [`file_image`].
@@ -501,8 +531,9 @@ pub fn badge(ui: &Ui, palette: &Palette, at: egui::Pos2, count: u32, muted: bool
     let rect = Rect::from_center_size(at, vec2(width, 20.0));
     let fill = if muted { palette.dim } else { palette.accent };
     ui.painter().rect_filled(rect, 10.0, fill);
+    let top = optical_top(&galley, rect.center().y, 11.0);
     ui.painter().galley(
-        rect.center() - galley.size() / 2.0,
+        pos2(rect.center().x - galley.size().x / 2.0, top),
         galley,
         palette.on_accent,
     );
@@ -543,8 +574,9 @@ pub fn icon_badge(
         painter.rect_filled(outer, outer.height() / 2.0, ring);
     }
     painter.rect_filled(rect, rect.height() / 2.0, palette.accent);
+    let top = optical_top(&galley, rect.center().y, 9.0);
     painter.galley(
-        rect.center() - galley.size() / 2.0,
+        pos2(rect.center().x - galley.size().x / 2.0, top),
         galley,
         palette.on_accent,
     );
@@ -693,6 +725,13 @@ pub fn submenu<R>(
             galley,
             palette.text,
         );
+    }
+    let in_menu = ui
+        .stack()
+        .iter()
+        .any(|stack| matches!(stack.kind(), Some(egui::UiKind::Menu | egui::UiKind::Popup)));
+    if !in_menu {
+        return None;
     }
     egui::containers::menu::SubMenu::new().show(ui, &response, |ui| {
         ui.set_width(submenu_width);
@@ -1474,13 +1513,13 @@ pub fn dotted_chip(
         }
         let mut pos = pos2(
             rect.left() + 9.0 + dot_width,
-            rect.center().y - text.size().y / 2.0,
+            optical_top(&text, rect.center().y, 12.5),
         );
         let advance = text.size().x + gap;
         ui.painter().galley(pos, text, color);
         if let Some(number) = number {
             pos.x += advance;
-            pos.y = rect.center().y - number.size().y / 2.0;
+            pos.y = optical_top(&number, rect.center().y, 11.5);
             ui.painter().galley(pos, number, color);
         }
     }
@@ -1495,6 +1534,20 @@ pub fn dotted_chip(
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Where to put one line of text of `size` points so its letters, not its
+/// line box, sit on `center_y`. A font's line box keeps room for descenders
+/// and the platform's line gap (Segoe UI's is large), so centring the box
+/// left short labels sitting low in their pills; the middle of the capital
+/// letters, about 0.35 em above the baseline, is what the eye centres.
+pub fn optical_top(galley: &egui::Galley, center_y: f32, size: f32) -> f32 {
+    let baseline = galley
+        .rows
+        .first()
+        .and_then(|row| Some(row.pos.y + row.row.glyphs.first()?.pos.y))
+        .unwrap_or(galley.size().y * 0.8);
+    center_y + 0.35 * size - baseline
 }
 
 /// A file's kind, from its extension, for the page it is drawn as.
@@ -1873,6 +1926,44 @@ mod tests {
                 .iter()
                 .any(|shape| matches!(shape, egui::Shape::Path(_)))
         );
+    }
+
+    /// The ink of a count's digits sits in the middle of its badge, not
+    /// low, as centring the font's line box left it.
+    #[test]
+    fn a_badge_count_sits_in_the_middle_of_its_badge() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let palette = Palette::light();
+        let at = pos2(60.0, 40.0);
+        let icon = Rect::from_min_size(pos2(100.0, 100.0), vec2(24.0, 24.0));
+        let mut ring = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            badge(ui, &palette, at, 2, false);
+            ring = Some(icon_badge(ui, &palette, icon, 2, None, 400.0));
+        });
+        output.textures_delta.clear();
+        let ink: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let row = text.galley.rows.first()?;
+                    let glyph = row.row.glyphs.first()?;
+                    let top = text.pos.y + row.pos.y + glyph.pos.y + glyph.uv_rect.offset.y;
+                    Some(top + glyph.uv_rect.size.y / 2.0)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ink.len(), 2, "both badges draw their count");
+        let icon_middle = ring.expect("drawn").center().y;
+        for (middle, centre) in ink.into_iter().zip([at.y, icon_middle]) {
+            assert!(
+                (middle - centre).abs() <= 1.0,
+                "the digits' middle {middle} is off the badge's {centre}"
+            );
+        }
     }
 
     /// The knob radius and the track outline a switch paints in one state.

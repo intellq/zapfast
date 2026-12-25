@@ -41,7 +41,6 @@ const TAB_STOP: u8 = 20;
 const LEAVE_STOP: u8 = 30;
 const RETRY_STOP: u8 = 31;
 const TIMER_STOP: u8 = 32;
-const BLOCK_STOP: u8 = 32;
 const GROUPS_STOP: u8 = 40;
 /// The members the overview lists before View all opens the Members page.
 const MEMBERS_SHOWN: usize = 10;
@@ -669,9 +668,14 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                 );
             }
         }
-        if app.can_block(id) {
+        if app.can_block(id) && app.is_blocked(id) {
             ui.add_space(8.0);
-            block_button(app, ui, id);
+            theme::text(
+                ui,
+                crate::i18n::gettext(app.locale, "You blocked this contact."),
+                theme::regular(12.5),
+                app.palette.secondary,
+            );
         }
     });
     if let Some((first, last)) = saved {
@@ -832,6 +836,25 @@ fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable
             ],
         ));
     }
+    // Blocks the contact after asking, or unblocks it at once, as the phone
+    // does. Nothing is offered while a change is on its way or offline.
+    let blocks = app.can_block(id).then_some(buttons.len());
+    let can_change = app.is_connected() && !app.blocking.contains(id);
+    if blocks.is_some() {
+        buttons.push(if app.is_blocked(id) {
+            (
+                Icon::Ban,
+                tr("Unblock"),
+                vec![Action::SetBlocked(id.to_owned(), false)],
+            )
+        } else {
+            (
+                Icon::Ban,
+                tr("Block"),
+                vec![Action::ShowDialog(Dialog::ConfirmBlock(id.to_owned()))],
+            )
+        });
+    }
     let spacing = ui.spacing().item_spacing.x;
     let available = ui.available_width();
     let mut fired: Option<Vec<Action>> = None;
@@ -856,7 +879,12 @@ fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable
         ui.horizontal(|ui| {
             ui.add_space((available - total).max(0.0) / 2.0);
             for (index, (icon, label, actions)) in buttons[start..end].iter().enumerate() {
-                if theme::soft_button(ui, &palette, Some(*icon), label, false)
+                let enabled = blocks != Some(start + index) || can_change;
+                if ui
+                    .add_enabled_ui(enabled, |ui| {
+                        theme::soft_button(ui, &palette, Some(*icon), label, false)
+                    })
+                    .inner
                     .tab_stop(Stop::InfoControl(ACTION_STOP + (start + index) as u8))
                     .clicked()
                 {
@@ -871,22 +899,77 @@ fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable
     }
 }
 
-/// The shown group's members in display order, sorted once per change of
-/// the chat list or the contacts rather than every frame. Taken for the
-/// frame rather than cloned (the rows only push actions): put it back with
-/// `app.info_members`.
-fn take_members(app: &mut App, id: &str) -> Vec<(String, String)> {
-    if app.info_members.as_ref().is_none_or(|(chat, _)| chat != id) {
-        let list = app
-            .chat(id)
-            .map(|chat| app.participant_list(chat))
-            .unwrap_or_default();
-        app.info_members = Some((id.to_owned(), list));
+/// The group in the info panel. Dropping its sorted rows also drops the
+/// search results that index them, even if the query stays the same.
+pub(crate) struct MemberList {
+    chat: String,
+    rows: Vec<(String, String)>,
+    query: String,
+    /// None shows every row directly. An empty vector means no matches.
+    matches: Option<Vec<usize>>,
+}
+
+impl MemberList {
+    pub(crate) fn new(chat: &str, rows: Vec<(String, String)>) -> Self {
+        Self {
+            chat: chat.to_owned(),
+            rows,
+            query: String::new(),
+            matches: None,
+        }
     }
-    app.info_members
-        .take()
-        .map(|(_, members)| members)
-        .unwrap_or_default()
+
+    /// Scrolling and repainting need only the rows in view, not another
+    /// pass over every name and number in the group.
+    fn filter(&mut self, query: &str) {
+        let typed = query.trim();
+        if self.query == typed {
+            return;
+        }
+        self.query = typed.to_owned();
+        let needle = crate::util::search_key(typed);
+        if needle.is_empty() {
+            self.matches = None;
+            return;
+        }
+        let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
+        let matches = self.matches.get_or_insert_with(Vec::new);
+        matches.clear();
+        matches.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, name))| member_matches(id, name, &needle, &digits))
+                .map(|(index, _)| index),
+        );
+    }
+
+    fn shown(&self) -> usize {
+        self.matches.as_ref().map_or(self.rows.len(), Vec::len)
+    }
+
+    fn row(&self, position: usize) -> &(String, String) {
+        let index = self
+            .matches
+            .as_ref()
+            .map_or(position, |rows| rows[position]);
+        &self.rows[index]
+    }
+}
+
+/// Take the list for the frame rather than clone it. The member rows only
+/// push actions; put the list back in `app.info_members` after drawing.
+fn take_members(app: &mut App, id: &str) -> MemberList {
+    if let Some(list) = app.info_members.take()
+        && list.chat == id
+    {
+        return list;
+    }
+    let rows = app
+        .chat(id)
+        .map(|chat| app.participant_list(chat))
+        .unwrap_or_default();
+    MemberList::new(id, rows)
 }
 
 /// The member a frame's rows asked to open in their own panel.
@@ -964,7 +1047,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
     let members = take_members(app, id);
     theme::text(
         ui,
-        tr("Members ({count})").replace("{count}", &members.len().to_string()),
+        tr("Members ({count})").replace("{count}", &members.rows.len().to_string()),
         theme::medium(12.5),
         palette.secondary,
     );
@@ -972,12 +1055,12 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
     let mut picks = MemberPicks::default();
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (member, name) in members.iter().take(MEMBERS_SHOWN) {
+        for (member, name) in members.rows.iter().take(MEMBERS_SHOWN) {
             member_row(app, ui, member, name, &mut picks);
         }
     });
-    let more = members.len().saturating_sub(MEMBERS_SHOWN);
-    app.info_members = Some((id.to_owned(), members));
+    let more = members.rows.len().saturating_sub(MEMBERS_SHOWN);
+    app.info_members = Some(members);
     if more > 0 {
         ui.add_space(4.0);
         let label = crate::i18n::ngettext(
@@ -1030,7 +1113,7 @@ fn members_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         Action::ShowInfo(InfoView::Overview),
         focus_back,
     );
-    let members = take_members(app, chat);
+    let mut members = take_members(app, chat);
     let mut picks = MemberPicks::default();
     Frame::new()
         .inner_margin(Margin {
@@ -1048,23 +1131,12 @@ fn members_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
             app.info_member_search = search;
         });
     ui.add_space(8.0);
-    let typed = app.info_member_search.trim();
-    let needle = crate::util::search_key(typed);
-    let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
-    let shown: Vec<usize> = if needle.is_empty() {
-        (0..members.len()).collect()
-    } else {
-        members
-            .iter()
-            .enumerate()
-            .filter(|(_, (id, name))| member_matches(id, name, &needle, &digits))
-            .map(|(index, _)| index)
-            .collect()
-    };
+    members.filter(&app.info_member_search);
+    let shown = members.shown();
     #[cfg(any(test, feature = "demo"))]
     ui.ctx()
-        .data_mut(|data| data.insert_temp(member_matches_id(), shown.len()));
-    if shown.is_empty() {
+        .data_mut(|data| data.insert_temp(member_matches_id(), shown));
+    if shown == 0 {
         Frame::new()
             .inner_margin(Margin::symmetric(MARGIN as i8, 4))
             .show(ui, |ui| {
@@ -1081,18 +1153,18 @@ fn members_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         egui::ScrollArea::vertical()
             .id_salt(("group-members", chat))
             .auto_shrink([false, false])
-            .show_rows(ui, MEMBER_ROW, shown.len(), |ui, range| {
+            .show_rows(ui, MEMBER_ROW, shown, |ui, range| {
                 Frame::new()
                     .inner_margin(Margin::symmetric(MARGIN as i8, 0))
                     .show(ui, |ui| {
-                        for &index in &shown[range] {
-                            let (member, name) = &members[index];
+                        for position in range {
+                            let (member, name) = members.row(position);
                             member_row(app, ui, member, name, &mut picks);
                         }
                     });
             });
     }
-    app.info_members = Some((chat.to_owned(), members));
+    app.info_members = Some(members);
     picks.apply(app);
 }
 
@@ -1888,41 +1960,6 @@ pub fn member_matches_id() -> egui::Id {
 }
 
 /// Where the pencil that renames a group was drawn, for interaction tests.
-/// Blocks the contact after asking, or unblocks it at once, as the phone
-/// does. Nothing is offered while a change is on its way or offline.
-fn block_button(app: &mut App, ui: &mut egui::Ui, id: &str) {
-    let blocked = app.is_blocked(id);
-    let enabled = app.is_connected() && !app.blocking.contains(id);
-    ui.add_enabled_ui(enabled, |ui| {
-        if blocked {
-            let label = crate::i18n::gettext(app.locale, "Unblock");
-            if theme::pill_button(ui, &app.palette, label.as_ref(), false)
-                .tab_stop(Stop::InfoControl(BLOCK_STOP))
-                .clicked()
-            {
-                app.actions.push(Action::SetBlocked(id.to_owned(), false));
-            }
-        } else {
-            let label = crate::i18n::gettext(app.locale, "Block");
-            if super::dialogs::danger_button(ui, app, label.as_ref())
-                .tab_stop(Stop::InfoControl(BLOCK_STOP))
-                .clicked()
-            {
-                app.actions
-                    .push(Action::ShowDialog(Dialog::ConfirmBlock(id.to_owned())));
-            }
-        }
-    });
-    if blocked {
-        theme::text(
-            ui,
-            crate::i18n::gettext(app.locale, "You blocked this contact."),
-            theme::regular(12.5),
-            app.palette.secondary,
-        );
-    }
-}
-
 pub fn group_name_button_id() -> egui::Id {
     egui::Id::unique("group-name-edit")
 }
@@ -1932,7 +1969,18 @@ pub fn group_photo_id() -> egui::Id {
     egui::Id::unique("group-photo")
 }
 
-/// The group's big photo, which opens a menu to change or remove it.
+/// Opens a profile picture in the image viewer. It belongs to no message, so
+/// the viewer has no album of a chat to browse from it.
+fn view_photo(picture: &std::path::Path) -> Action {
+    Action::PreviewImage {
+        path: picture.to_path_buf(),
+        chat: String::new(),
+        message: String::new(),
+        card: None,
+    }
+}
+
+/// The group's big photo, which opens a menu to view, change or remove it.
 fn group_photo(
     app: &App,
     ui: &mut egui::Ui,
@@ -1949,19 +1997,26 @@ fn group_photo(
         .on_hover_text(label.as_ref());
     ui.ctx()
         .data_mut(|data| data.insert_temp(group_photo_id(), response.rect));
+    let view = crate::i18n::gettext(app.locale, "View photo");
     let change = crate::i18n::gettext(app.locale, "Change photo");
     let remove = crate::i18n::gettext(app.locale, "Remove photo");
-    let width = widgets::menu_width(ui, &[change.as_ref(), remove.as_ref()], true);
+    let width = widgets::menu_width(ui, &[view.as_ref(), change.as_ref(), remove.as_ref()], true);
     let mut chosen = None;
     egui::Popup::menu(&response)
         .width(width)
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
+            // Only a photo that is there can be viewed or removed.
+            if let Some(picture) = picture
+                && widgets::menu_item(ui, &palette, Some(Icon::Eye), &view)
+            {
+                chosen = Some(view_photo(picture));
+                ui.close();
+            }
             if widgets::menu_item(ui, &palette, Some(Icon::Image), &change) {
                 chosen = Some(Action::PickGroupPicture(id.to_owned()));
                 ui.close();
             }
-            // Only a photo that is there can be removed.
             if picture.is_some() && widgets::menu_item(ui, &palette, Some(Icon::Trash), &remove) {
                 chosen = Some(Action::RemoveGroupPicture(id.to_owned()));
                 ui.close();
@@ -2160,6 +2215,60 @@ mod tests {
             domain("https://user:pass@www.attacker.example:8080/"),
             "attacker.example"
         );
+    }
+
+    #[test]
+    fn a_search_does_not_carry_a_previous_groups_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let mut first = super::MemberList::new(
+            "1@g.us",
+            vec![
+                ("11@s.whatsapp.net".into(), "Ana".into()),
+                ("22@s.whatsapp.net".into(), "Ben".into()),
+            ],
+        );
+        first.filter("22");
+        assert_eq!(first.row(0).0, "22@s.whatsapp.net");
+        app.info_members = Some(first);
+        let mut other = crate::model::Chat::new("2@g.us".into(), "Other".into());
+        other.participants.push("221@s.whatsapp.net".into());
+        app.chats.push(other);
+        let mut list = super::take_members(&mut app, "2@g.us");
+        list.filter("22");
+        assert_eq!(list.shown(), 1);
+        assert_eq!(list.row(0).0, "221@s.whatsapp.net");
+    }
+
+    #[test]
+    fn member_search_keeps_display_order_and_clears_back_to_every_row() {
+        let mut list = super::MemberList::new(
+            "1@g.us",
+            vec![
+                ("11@s.whatsapp.net".into(), "Ana".into()),
+                ("22@s.whatsapp.net".into(), "Ben".into()),
+                ("33@s.whatsapp.net".into(), "Dána".into()),
+            ],
+        );
+        assert_eq!(list.shown(), 3);
+        for query in ["ana", " ana "] {
+            list.filter(query);
+            assert_eq!(list.shown(), 2);
+            assert_eq!(list.row(0).1, "Ana");
+            assert_eq!(list.row(1).1, "Dána");
+        }
+        list.filter("Zoe");
+        assert_eq!(list.shown(), 0);
+        list.filter("+2 2");
+        assert_eq!(list.shown(), 1);
+        assert_eq!(list.row(0).1, "Ben");
+        list.filter(" ");
+        assert_eq!(list.shown(), 3);
+        assert_eq!(list.row(2).1, "Dána");
+        assert!(list.matches.is_none());
     }
 
     #[test]

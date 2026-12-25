@@ -114,6 +114,33 @@ impl fastframe_i18n::Locale for Locale {
     }
 }
 
+/// Puts the values in place of the `{key}`s of a translated text, all at
+/// once: a name that itself holds `{group}` is not filled in again.
+pub(crate) fn fill(text: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let known = values.iter().find_map(|(key, value)| {
+            let after = rest[1..].strip_prefix(*key)?.strip_prefix('}')?;
+            Some((*value, after))
+        });
+        match known {
+            Some((value, after)) => {
+                out.push_str(value);
+                rest = after;
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The first supported language the operating system prefers, falling back
 /// to English.
 ///
@@ -167,6 +194,17 @@ pub const fn n_(source: &'static str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filled_in_value_is_not_filled_in_again() {
+        assert_eq!(
+            fill(
+                "{name} left {group}, {other} {",
+                &[("name", "{group}"), ("group", "{name}")]
+            ),
+            "{group} left {name}, {other} {"
+        );
+    }
 
     #[test]
     fn dutch_is_detected_and_preserved_as_a_language_choice() {

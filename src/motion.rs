@@ -26,6 +26,83 @@ pub fn screen_reader_attached(ctx: &egui::Context) -> bool {
         .is_some()
 }
 
+/// Leave an idle text cursor visible instead of repainting it indefinitely.
+const CURSOR_BLINK_IDLE: f64 = 5.0;
+
+#[derive(Clone, Default)]
+struct CursorActivity {
+    focus: Option<egui::Id>,
+    last_input: Option<f64>,
+}
+
+impl CursorActivity {
+    fn blinking(&mut self, now: f64, focus: Option<egui::Id>, input: bool) -> bool {
+        if focus.is_none() {
+            self.focus = None;
+            self.last_input = None;
+            return false;
+        }
+        if input || self.focus != focus || self.last_input.is_none() {
+            self.focus = focus;
+            self.last_input = Some(now);
+        }
+        now - self.last_input.unwrap_or(now) < CURSOR_BLINK_IDLE
+    }
+
+    /// How long the idle pause has left, if it is still running.
+    fn idle_in(&self, now: f64) -> Option<f64> {
+        let left = self.last_input? + CURSOR_BLINK_IDLE - now;
+        (left > 0.0).then_some(left)
+    }
+}
+
+/// Restores the context style after the frame, including on early returns.
+pub struct CursorStyleGuard(egui::Context);
+
+impl Drop for CursorStyleGuard {
+    fn drop(&mut self) {
+        crate::caret::restore_after_idle(&self.0);
+    }
+}
+
+/// Stop blinking after inactivity, and restart on input or a focus change.
+/// The state belongs to the egui context so a replacement window starts fresh.
+/// Keep the returned guard alive while drawing, including top-level modals.
+pub fn idle_text_cursor(ui: &mut egui::Ui, user_input: bool) -> Option<CursorStyleGuard> {
+    // Consume the system's answer here, on the window thread, before the
+    // idle pause decides anything.
+    crate::caret::apply_cached(ui);
+    if !ui.visuals().text_cursor.blink {
+        return None;
+    }
+    let ctx = ui.ctx().clone();
+    let (now, window_focused) = ctx.input(|input| (input.time, input.focused));
+    let focus = if window_focused {
+        ctx.memory(|memory| memory.focused())
+    } else {
+        None
+    };
+    let id = egui::Id::unique("idle-text-cursor");
+    let mut activity = ctx.data_mut(|data| data.get_temp::<CursorActivity>(id).unwrap_or_default());
+    let blink = activity.blinking(now, focus, user_input);
+    let idle_in = activity.idle_in(now);
+    ctx.data_mut(|data| data.insert_temp(id, activity));
+    ui.style_mut().visuals.text_cursor.blink = blink;
+    if blink {
+        // A system cursor can stay hidden longer than the pause. Ask for the
+        // frame that lands the steady cursor when the pause ends.
+        if let Some(left) = idle_in {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+    if !blink && ctx.global_style().visuals.text_cursor.blink {
+        ctx.global_style_mut(|style| style.visuals.text_cursor.blink = false);
+        Some(CursorStyleGuard(ctx))
+    } else {
+        None
+    }
+}
+
 /// Asks for the next frame of a decorative animation: at the next refresh,
 /// or a [`STEP`] later while a screen reader is attached.
 #[track_caller]
@@ -275,5 +352,64 @@ pub(crate) mod tests {
             format!("{:?}", draw(true, 1.0).1),
             format!("{:?}", draw(true, 1.1).1)
         );
+    }
+
+    #[test]
+    fn idle_cursor_stays_visible_and_resumes_on_input_or_focus_change() {
+        let first = egui::Id::unique("first");
+        let second = egui::Id::unique("second");
+        let mut activity = CursorActivity::default();
+        assert!(!activity.blinking(0.0, None, false));
+        assert!(activity.blinking(1.0, Some(first), false));
+        assert!(activity.blinking(5.9, Some(first), false));
+        assert!(!activity.blinking(6.0, Some(first), false));
+        assert!(activity.blinking(7.0, Some(first), true));
+        assert!(!activity.blinking(12.0, Some(first), false));
+        assert!(activity.blinking(12.0, Some(second), false));
+        assert!(!activity.blinking(13.0, None, false));
+        assert!(activity.blinking(30.0, Some(second), false));
+    }
+
+    #[test]
+    fn idle_text_field_does_not_keep_requesting_cursor_repaints() {
+        let ctx = reading(false);
+        let field = egui::Id::unique("idle-field");
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        let mut text = String::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            let _cursor_style = idle_text_cursor(ui, false);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+        };
+        // egui styles a widget it has not seen before by its default state
+        // and asks for another pass to style it right.
+        let _ = delay_after(&ctx, 1.0, &mut draw);
+        let _ = delay_after(&ctx, 1.1, &mut draw);
+        let (idle, _) = delay_after(&ctx, 7.0, &mut draw);
+        assert!(idle > Duration::from_secs(1), "idle redraw in {idle:?}");
+
+        let (active, _) = delay_after(&ctx, 8.0, |ui| {
+            let _cursor_style = idle_text_cursor(ui, true);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+        });
+        assert!(active < Duration::from_secs(1), "cursor did not resume");
+    }
+
+    #[test]
+    fn idle_modal_field_stops_blinking_and_restores_the_context_style() {
+        let ctx = reading(false);
+        let field = egui::Id::unique("modal-field");
+        let mut text = String::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            let _cursor_style = idle_text_cursor(ui, false);
+            egui::Modal::new(egui::Id::unique("modal")).show(ui.ctx(), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            });
+        };
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        let _ = delay_after(&ctx, 1.0, &mut draw);
+        let _ = delay_after(&ctx, 2.0, &mut draw);
+        let (idle, _) = delay_after(&ctx, 7.0, &mut draw);
+        assert!(idle > Duration::from_secs(1), "modal redraw in {idle:?}");
+        assert!(ctx.global_style().visuals.text_cursor.blink);
     }
 }

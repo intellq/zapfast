@@ -24,6 +24,8 @@ ZapFast follows each platform's conventions. On Linux:
 Back up the archive if you need its history. WhatsApp sends only recent
 history to a new device, although ZapFast can request some older messages from
 the phone. Clearing the media cache makes ZapFast download attachments again.
+Each cached file's name starts with a digest of its chat and message, so one
+message's download never replaces another's; a document's own name follows it.
 A message deleted for everyone, or deleted for you, takes its downloaded file
 out of the media cache, unless another message uses the same file; a deleted
 for everyone message also keeps no copy of its original in the archive. Files
@@ -40,6 +42,13 @@ file already in the folder is never replaced, and the download becomes
 `name (1).pdf`, `name (2).pdf`, and so on. Characters a file system refuses
 become `_`.
 
+Files you save from a chat, and downloads into a folder you chose, are marked
+as downloaded from the internet, as a browser's are: with the quarantine
+attribute on macOS and the Mark of the Web on Windows. The system can then warn
+before it opens a risky one, and Office opens a document in Protected View.
+The mark never names the chat, a number, or an address. Files in the cache are
+not marked, and Linux has no such mark.
+
 On macOS, settings, state, and the logs are in
 `~/Library/Application Support/me.paolino.zapfast` and the caches in
 `~/Library/Caches/me.paolino.zapfast`. On Windows, settings are in
@@ -49,7 +58,8 @@ On macOS, settings, state, and the logs are in
 
 On first start, ZapFast moves the corresponding `fastsapp` directories (or
 `fastwhatsapp` from earlier versions), including the session, archive, saved
-stickers, and window state. Existing ZapFast directories are never overwritten.
+stickers, and the remembered window size and position. Existing ZapFast
+directories are never overwritten.
 Quit FastsApp first; launching ZapFast while it is running brings the existing
 window forward.
 
@@ -64,7 +74,8 @@ name or description, in the interface language or in English.
 - **Theme**: dark, light, follow the system, or a local JSON palette from the
   themes folder. See [Making a theme]({{ '/themes/' | relative_url }}).
 - **Wallpaper**: WhatsApp's light and dark chat wallpaper colours, with or
-  without doodles.
+  without doodles. With a picture of your own, a reopened window shows the
+  colour until the picture loads, and keeps it if the file cannot be read.
 - **Zoom**: interface scale, also `Ctrl+Plus`, `Ctrl+Minus` and `Ctrl+0`.
 - **Language**: the interface language, or **Auto** to follow the system.
 
@@ -86,9 +97,10 @@ name or description, in the interface language or in English.
   quiet.
 - **Show message content in notifications**: on by default. When off, every
   notification says only "New message" from ZapFast, without the chat, the
-  sender, the text, or a picture, as behind the app lock, and plays only the
-  message sound. Clicking one still opens the message. Applies to every
-  account.
+  sender, the text, or a picture, as behind the app lock. A chat with a sound
+  of its own still plays it, so people nearby who know the sound can tell who
+  wrote; every other notification plays the message sound. Clicking one still
+  opens the message. Applies to every account.
 - **Message sound** and **Mention sound**: Pidgin's sounds, the system sound,
   none, or an audio file.
 - **Play sounds for group messages**: when off, only mentions and replies to
@@ -97,7 +109,33 @@ name or description, in the interface language or in English.
   **Groups**, or **Direct messages and groups**. A limited chat sends one
   notification (and its sound), then stays quiet for 10 minutes. Reading the
   chat, here or on another device, starts over. In groups, a mention of you or a reply to you always
-  notifies. Settings for this account.
+  notifies. Settings for this account. Even when it is off, messages that
+  arrive within 5 seconds of a notification in the same chat make no new
+  notification or sound.
+
+**Audio and video**
+
+- **Microphone**: what voice messages record from and calls send. **System
+  default** follows the system's own default microphone as it changes.
+- **Speaker**: what voice messages, videos, calls, their ringing, and the
+  notification sounds ZapFast plays itself play through (the system sound,
+  and on macOS every sound that plays with a notification, follow the
+  system). The change waits until nothing plays: a sound already playing,
+  or a video left paused, keeps the previous speaker until it ends or is
+  closed, and the sounds after it use the new one. The next call starts on it.
+- **Camera**: what video calls send. **First camera** is the first camera the
+  machine reports, since cameras have no system default.
+
+Each is kept in `settings.json` by the system's own id for the device, which
+is what finds it again, so a renamed device keeps its place, together with the
+name it was listed under. One that is unplugged stays picked and is shown by
+that name as not connected (a choice saved by an older version shows its id
+until the device is seen again, and a device seen under a new name takes it);
+until it comes back the default stands in for it, and a call says so, by name.
+The menus on the arrows of the call screen's mute, camera and speaker buttons
+change only the call that is running, and the speaker button silences that
+call here without changing anything saved. The lists are read again each time
+Settings opens.
 
 **Privacy**
 

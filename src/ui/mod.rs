@@ -71,7 +71,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && app.camera.is_none()
         && app.sticker_view.is_none()
         && app.picture_edit.is_none()
-        && app.emoji_start.is_none()
+        && !app.emoji_suggestions_open()
         && app.mention_start.is_none()
         // Selection keeps egui's order so Tab can reach message checkboxes.
         && app.selection.is_none()
@@ -375,6 +375,9 @@ fn central_frame(app: &App) -> Frame {
 /// a menu.
 fn history_buttons(app: &mut App, ctx: &egui::Context) {
     if app.image_preview.is_some()
+        || app.picture_edit.is_some()
+        || app.camera.is_some()
+        || app.sticker_view.is_some()
         || app.dialog.is_some()
         || app.show_update
         || app.picker.is_some()
@@ -484,17 +487,13 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
     let ring = rect;
     let radius = custom.map_or(f32::from(theme::RADIUS_SMALL), |outline| outline.radius);
     let clip = custom.map_or(response.interact_rect, |outline| outline.clip);
-    // An inset accent border would disappear on a filled primary button.
     let quiet = custom
         .and_then(|outline| outline.quiet)
         .filter(|_| !keyboard);
-    let color = if let Some(quiet) = quiet {
-        quiet
-    } else if custom.is_some_and(|outline| outline.fill == app.palette.accent) {
-        app.palette.on_accent
-    } else {
-        app.palette.accent
-    };
+    let color = quiet.unwrap_or_else(|| {
+        app.palette
+            .focus_ring(custom.map_or(egui::Color32::TRANSPARENT, |outline| outline.fill))
+    });
     // Standard egui editors already paint the theme's one-point focus stroke.
     // Frameless editors register their enclosing field above. Never double up.
     if custom.is_some() || !ctx.text_edit_focused() {
@@ -616,7 +615,7 @@ fn banner(app: &mut App, ui: &mut egui::Ui) {
             true,
             None,
         ),
-        LinkStatus::Failed(message) => (
+        LinkStatus::Failed(message) | LinkStatus::KeyLost(message) => (
             Icon::CircleAlert,
             message.clone(),
             palette.danger,
@@ -1442,10 +1441,14 @@ mod idle_tests {
             "the chat starts at the edge: {header:?}"
         );
 
-        let back = ctx
+        let back_rect = ctx
             .data(|data| data.get_temp::<egui::Rect>(conversation::back_button_id()))
-            .expect("Back is drawn")
-            .center();
+            .expect("Back is drawn");
+        assert!(
+            back_rect.center().x < header.center().x,
+            "Back sits on the left of the header: back={back_rect:?}, header={header:?}"
+        );
+        let back = back_rect.center();
         let press = |pressed| egui::Event::PointerButton {
             pos: back,
             button: egui::PointerButton::Primary,

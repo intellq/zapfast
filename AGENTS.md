@@ -59,7 +59,9 @@ protocol. These notes are for coding agents and new contributors.
   settings (download folder, proxy) go to every backend. `paths.rs` moves a
   single-account layout into `accounts/1/` at startup, after logging starts:
   it refuses when anything is in the way (a linked `accounts/1/` wins, and
-  files beside it stay untouched: only an older build makes them), copies and reads back the archive's
+  files beside it stay untouched: only an older build makes them, unless
+  they are an archive alone and the account has none, the rest of an
+  interrupted move), copies and reads back the archive's
   keyring key before moving it, and moves SQLite side files before their
   database. Removing an account deletes its folders after its backend has
   stopped, then its keyring entry.
@@ -123,6 +125,8 @@ protocol. These notes are for coding agents and new contributors.
   complete baseline request phone history automatically, anchored after the
   creation message so the response includes its vote snapshot. `poll_history.rs` serializes these
   requests and retries from 30 seconds to 15 minutes without an interface timer.
+  With Fetch older history off, a request that reached the phone is not
+  repeated: each poll is asked for once per run (#842).
   History request timestamps are Unix seconds: the library argument and wire
   field misleadingly end in `Ms`. Do not multiply archive timestamps by 1,000.
   A repeated poll question with no usable vote snapshot cannot finish recovery.
@@ -245,8 +249,10 @@ protocol. These notes are for coding agents and new contributors.
   `placements`.
 - History sync can bring a chat with a name and no messages at all; a
   history request for such a chat is anchored at the present with an
-  empty message id (`worker::fetch_older`), and the app asks the phone
-  as soon as such a chat loads or opens, instead of never.
+  empty message id (`worker::fetch_older`). With Fetch older history on,
+  the app asks the phone as soon as such a chat loads or opens; with it
+  off, the chat offers a link that asks explicitly, since every request
+  makes an iPhone show a "Finished syncing" notification (#842).
 - A Wayland compositor may stop sending frame callbacks to a window it isn't
   showing without saying so (Hyprland does for a window covered by a
   fullscreen or maximized one, #190), and a vsync swap there blocks the event

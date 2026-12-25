@@ -117,6 +117,17 @@ fn search_keyboard(app: &mut App, ui: &egui::Ui) {
     if !down && !up && !enter {
         return;
     }
+    // A pasted link heads the results, so Enter opens it unless the arrows
+    // have picked a chat below it.
+    if enter
+        && app.search_selected.is_none()
+        && let Some(request) = pasted_link(app)
+    {
+        ui.memory_mut(|memory| memory.surrender_focus(field));
+        app.actions.push(Action::Search(String::new()));
+        app.open_wa_link(request);
+        return;
+    }
     let chats: Vec<_> = app
         .visible_chats()
         .into_iter()
@@ -409,6 +420,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
 enum HeaderButton {
     NewChat,
     NewCall,
+    ClearCallLog,
     NewStatus,
     RefreshCommunities,
     HideList,
@@ -476,7 +488,11 @@ fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
     if !calls && app.show_starred {
         return Vec::new();
     }
-    header_buttons(ctx, calls)
+    let mut buttons = header_buttons(ctx, calls);
+    if calls && super::calls::has_visible_calls(app) {
+        buttons.push(HeaderButton::ClearCallLog);
+    }
+    buttons
 }
 
 /// The buttons of the header without the rail, rightmost first: the menu,
@@ -635,6 +651,24 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                     app.actions.push(Action::ShowNewCall(true));
                 }
             }
+            HeaderButton::ClearCallLog => {
+                if theme::icon_button(
+                    ui,
+                    Icon::Trash,
+                    HEADER_ICON,
+                    palette.secondary,
+                    palette.text,
+                    crate::i18n::gettext(app.locale, "Clear call history").as_ref(),
+                )
+                .tab_stop(Stop::ClearCallLog)
+                .clicked()
+                {
+                    app.actions
+                        .push(Action::ShowDialog(Dialog::ConfirmClearCallLog(
+                            app.account().id.clone(),
+                        )));
+                }
+            }
             HeaderButton::NewStatus => {
                 if theme::icon_button(
                     ui,
@@ -763,8 +797,23 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, macos: bool) {
     if can_hide {
         labels.push(hide.as_ref());
     }
+    // Clears the list on screen, as the rail's own menu does.
+    let mark_read = !calls
+        && !on_updates
+        && !on_communities
+        && !app.locked_folder
+        && app.chats_to_mark_read().next().is_some();
+    let all_read = crate::i18n::gettext(locale, "Mark all as read");
+    if mark_read {
+        labels.push(all_read.as_ref());
+    }
+    let clear_calls = calls && super::calls::has_visible_calls(app);
+    let clear = crate::i18n::gettext(locale, "Clear call history");
     if calls {
         labels.push(new_call.as_ref());
+    }
+    if clear_calls {
+        labels.push(clear.as_ref());
     }
     let width = widgets::menu_width(ui, &labels, true);
     egui::Popup::menu(&menu)
@@ -773,6 +822,12 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, macos: bool) {
         .show(|ui| {
             if calls && widgets::menu_item(ui, &palette, Some(Icon::PhonePlus), new_call.as_ref()) {
                 app.actions.push(Action::ShowNewCall(true));
+            }
+            if clear_calls && widgets::menu_item(ui, &palette, Some(Icon::Trash), clear.as_ref()) {
+                app.actions
+                    .push(Action::ShowDialog(Dialog::ConfirmClearCallLog(
+                        app.account().id.clone(),
+                    )));
             }
             if widgets::menu_item(ui, &palette, Some(Icon::Star), starred.as_ref()) {
                 let actions = super::rail::Destination::Starred.actions(app);
@@ -783,6 +838,11 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, macos: bool) {
             }
             if widgets::menu_item(ui, &palette, Some(Icon::SquarePen), new_chat.as_ref()) {
                 app.actions.push(Action::ShowDialog(Dialog::NewChat));
+            }
+            if mark_read
+                && widgets::menu_item(ui, &palette, Some(Icon::CheckCheck), all_read.as_ref())
+            {
+                app.actions.push(Action::MarkAllRead);
             }
             if widgets::menu_item(ui, &palette, Some(Icon::Users), communities.as_ref()) {
                 let destination = if on_communities {
@@ -1582,16 +1642,22 @@ fn row_scroll_offset(
 /// Search results grouped into chats, messages, and contacts.
 fn results(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let chats: Vec<Chat> = app.visible_chats().into_iter().cloned().collect();
+    let chat_order = app.visible_chat_indices();
     let hits: Vec<Message> = app.search_hits.clone();
     let contacts: Vec<Contact> = app.matching_contacts().into_iter().cloned().collect();
     let needle = crate::util::search_key(app.search.trim());
     let offer_self = !needle.is_empty()
         && app.offers_self(&needle)
-        && !chats
+        && !chat_order
             .iter()
-            .any(|chat| app.me.as_deref() == Some(chat.id.as_str()));
-    if chats.is_empty() && hits.is_empty() && contacts.is_empty() && !offer_self {
+            .any(|&index| app.me.as_deref() == Some(app.chats[index].id.as_str()));
+    let link = pasted_link(app);
+    if link.is_none()
+        && chat_order.is_empty()
+        && hits.is_empty()
+        && contacts.is_empty()
+        && !offer_self
+    {
         widgets::empty_state(
             ui,
             &palette,
@@ -1606,11 +1672,18 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
         .id_salt("search-results")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if !chats.is_empty() {
+            if let Some(request) = link
+                && link_row(app, ui, &request).clicked()
+            {
+                app.actions.push(Action::Search(String::new()));
+                app.open_wa_link(request);
+            }
+            if !chat_order.is_empty() {
                 section(ui, &palette, tr("Chats"));
-                for chat in &chats {
+                for &index in &chat_order {
+                    let id = app.chats[index].id.clone();
                     let reveal = ui.is_enabled()
-                        && app.scroll_chat_into_view.as_deref() == Some(chat.id.as_str());
+                        && app.scroll_chat_into_view.as_deref() == Some(id.as_str());
                     // A letter matches most chats. Laying every one of them
                     // out makes the whole window slow while the search is
                     // open, so a row nothing would show keeps its height and
@@ -1620,8 +1693,13 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                         // Out of the layout, like the virtualized chat list,
                         // but still announced: a screen reader keeps reading
                         // the results as it does everywhere else.
-                        let title = app.chat_title(chat);
-                        ui.push_id(("chat", &chat.id), |ui| {
+                        let title = app
+                            .chat_title_without_phone(&app.chats[index])
+                            .unwrap_or_else(|| {
+                                format!("+{}", app.chats[index].phone().unwrap_or_default())
+                            });
+                        let announcement = unread_announcement(&title, &app.chats[index]);
+                        ui.push_id(("chat", &id), |ui| {
                             let (_, placed) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), theme::ROW_HEIGHT),
                                 Sense::click(),
@@ -1630,19 +1708,20 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,
                                     ui.is_enabled(),
-                                    unread_announcement(&title, chat),
+                                    announcement.as_str(),
                                 )
                             });
                             // A screen reader can activate the node: open the
                             // chat as a click on a drawn row does.
                             if placed.clicked() {
-                                app.actions.push(Action::OpenChat(chat.id.clone()));
+                                app.actions.push(Action::OpenChat(id.clone()));
                             }
                         });
                         continue;
                     }
+                    let chat = app.chats[index].clone();
                     let response = ui
-                        .push_id(("chat", &chat.id), |ui| row(app, ui, chat))
+                        .push_id(("chat", &chat.id), |ui| row(app, ui, &chat))
                         .inner;
                     if reveal {
                         response.scroll_to_me(None);
@@ -1663,12 +1742,76 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                 }
                 for contact in &contacts {
                     ui.push_id(("contact", &contact.id), |ui| {
-                        contact_row(app, ui, contact, false)
+                        contact_row(app, ui, &contact.id, false)
                     });
                 }
             }
             ui.add_space(8.0);
         });
+}
+
+/// The chat or invite link pasted into the search field, for its row and for
+/// Enter alike. The locked folder's field, open or still closed, takes its
+/// secret code and its own chats, never a link.
+pub(super) fn pasted_link(app: &App) -> Option<crate::wa_link::WaLink> {
+    if app.locked_folder || app.secret_code_matched() {
+        return None;
+    }
+    crate::wa_link::parse(&app.search)
+}
+
+/// The row offering the chat or the group a pasted link names.
+pub(super) fn link_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    link: &crate::wa_link::WaLink,
+) -> egui::Response {
+    let (icon, label) = match link {
+        crate::wa_link::WaLink::Chat { phone, .. } => (
+            Icon::MessageCircle,
+            tr("Open chat with {number}").replace("{number}", &crate::util::phone(phone)),
+        ),
+        crate::wa_link::WaLink::Invite(_) => (Icon::Users, tr("Join group").to_owned()),
+    };
+    action_row(app, ui, icon, &label)
+}
+
+/// A row that starts something, drawn like a person's: an icon on the
+/// accent colour where the photo would be. New chat's New group and Add
+/// contact.
+fn action_row(app: &App, ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let palette = app.palette;
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        Sense::click(),
+    );
+    theme::reveal_focus(&response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if ui.is_rect_visible(rect) {
+        if response.hovered() || response.has_focus() {
+            widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
+        }
+        let circle =
+            Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
+        ui.painter()
+            .circle_filled(circle.center(), circle.width() / 2.0, palette.accent);
+        theme::paint_icon(ui, icon, circle, 22.0, palette.on_accent);
+        let left = rect.left() + 76.0;
+        let line = widgets::line(
+            ui,
+            label,
+            theme::medium(14.5),
+            palette.text,
+            rect.right() - 14.0 - left,
+            1,
+        );
+        line.paint(
+            ui,
+            pos2(left, rect.center().y - line.size().y / 2.0),
+            palette.text,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Whether a row of `height` about to be laid out at the cursor lies
@@ -1755,7 +1898,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
             let first = app.short_name(&hit.sender, &sender);
             let who = widgets::line(
                 ui,
-                &format!("{first}: "),
+                &sender_prefix(first),
                 theme::regular(13.0),
                 palette.dim,
                 (right - x) * 0.5,
@@ -1784,12 +1927,12 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
 }
 
 /// A contact without a chat. Clicking starts one.
-pub(super) fn contact_row(app: &mut App, ui: &mut egui::Ui, contact: &Contact, selected: bool) {
-    let name = app.display_name(&contact.id);
-    let detail = crate::model::phone_of(&contact.id).map(crate::util::phone);
-    if person_row(app, ui, &contact.id, &name, detail.as_deref(), selected).clicked() {
+pub(super) fn contact_row(app: &mut App, ui: &mut egui::Ui, id: &str, selected: bool) {
+    let name = app.display_name(id);
+    let detail = crate::model::phone_of(id).map(crate::util::phone);
+    if person_row(app, ui, id, &name, detail.as_deref(), selected).clicked() {
         app.actions.push(Action::StartChat {
-            id: contact.id.clone(),
+            id: id.to_owned(),
             name,
             dismiss_dialog: true,
         });
@@ -1808,11 +1951,12 @@ pub(super) fn self_row(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-pub(super) fn revealed_row_id() -> egui::Id {
+/// The contact whose row New chat last scrolled into view as its first match.
+pub(crate) fn revealed_row_id() -> egui::Id {
     egui::Id::unique("person-row-revealed")
 }
 
-fn person_row(
+pub(super) fn person_row(
     app: &mut App,
     ui: &mut egui::Ui,
     id: &str,
@@ -1825,6 +1969,15 @@ fn person_row(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
         Sense::click(),
     );
+    // Read as the name and number painted on it: the row draws its text
+    // itself, which a screen reader would not otherwise hear.
+    response.widget_info(|| {
+        let label = match detail {
+            Some(detail) => format!("{name}, {detail}"),
+            None => name.to_owned(),
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+    });
     theme::reveal_focus(&response);
     let revealed = revealed_row_id();
     if selected {
@@ -2027,7 +2180,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         }
         let mut x = left;
         let typing = app.typing_in(&chat.id);
-        let preview_color = if unread && !muted {
+        let mut preview_color = if unread && !muted {
             palette.secondary
         } else {
             palette.dim
@@ -2104,15 +2257,20 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             )
         } else if let Some(last) = &chat.last {
             let mut prefix = String::new();
-            if last.from_me {
+            let preview_kind = last.preview_kind();
+            let is_call = matches!(
+                preview_kind,
+                Some(crate::model::PreviewKind::MissedCall | crate::model::PreviewKind::Call)
+            );
+            if last.from_me && !is_call {
                 let tick_rect =
                     Rect::from_center_size(pos2(x + 8.0, line_y + 8.0), Vec2::splat(16.0));
                 widgets::ticks(ui, &palette, tick_rect, last.status);
                 x += 20.0;
-            } else if chat.is_group() {
+            } else if !last.from_me && chat.is_group() {
                 let sender = app.display_name_or(&last.sender, last.sender_name.as_deref());
                 let first = app.short_name(&last.sender, &sender);
-                prefix = format!("{first}: ");
+                prefix = sender_prefix(first);
                 let sender = widgets::line(
                     ui,
                     &prefix,
@@ -2125,10 +2283,41 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 sender.paint(ui, pos2(x, line_y), preview_color);
                 x += width;
             }
+            let preview_icon = preview_kind.map(|kind| {
+                use crate::model::PreviewKind;
+                match kind {
+                    PreviewKind::MissedCall => {
+                        preview_color = palette.danger;
+                        (Icon::PhoneMissed, palette.danger)
+                    }
+                    PreviewKind::Call => (Icon::Phone, preview_color),
+                    PreviewKind::Photo => (Icon::Image, preview_color),
+                    PreviewKind::Video => (Icon::Video, preview_color),
+                    PreviewKind::Gif => (Icon::Gif, preview_color),
+                    PreviewKind::Voice => (Icon::Mic, preview_color),
+                    PreviewKind::Audio => (Icon::Music, preview_color),
+                    PreviewKind::Document => (Icon::FileText, preview_color),
+                    PreviewKind::Sticker => (Icon::Sticker, preview_color),
+                    PreviewKind::Location => (Icon::MapPin, preview_color),
+                    PreviewKind::Contact => (Icon::Contact, preview_color),
+                    PreviewKind::Poll => (Icon::ListChecks, preview_color),
+                    PreviewKind::ViewOnce => (Icon::ViewOnce, preview_color),
+                    PreviewKind::Deleted => (Icon::Ban, preview_color),
+                    PreviewKind::PhoneOnly => (Icon::Smartphone, preview_color),
+                }
+            });
+            let icon_x = x;
+            if preview_icon.is_some() {
+                x += 17.0;
+            }
             // The row runs the message's lines together, as WhatsApp and
             // Telegram do, so a short first line reads on to an ellipsis
             // instead of looking like the whole message.
-            let text = crate::markup::plain(&app.resolve_mention_tokens(&last.full), &[]);
+            let text = crate::markup::plain(&app.resolve_mention_tokens(last.preview_text()), &[]);
+            let accessible = crate::markup::plain(&app.resolve_mention_tokens(&last.full), &[])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let words = widgets::line(
                 ui,
                 &text.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -2136,7 +2325,15 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 preview_color,
                 (badge_right - x).max(0.0),
                 1,
-            );
+            )
+            .with_accessible_text(accessible);
+            if let Some((icon, tint)) = preview_icon {
+                let icon_rect = Rect::from_center_size(
+                    pos2(icon_x + 6.5, line_y + words.size().y / 2.0 + 0.5),
+                    Vec2::splat(13.0),
+                );
+                icon.image(tint, 13.0).paint_at(ui, icon_rect);
+            }
             // Offer the whole message when the row cut it short or ran its
             // lines together.
             if words.galley.elided || last.full.trim_end() != last.summary {
@@ -2249,6 +2446,13 @@ const FULL_PREVIEW_ROWS: usize = 12;
 /// Characters of a message the tooltip lays out: far more than its rows
 /// hold, so a very long message costs no more than a long one.
 const FULL_PREVIEW_CHARS: usize = 2_000;
+
+/// What a group row shows before its last message: the sender's name and a
+/// colon. The name is isolated so a right-to-left one keeps the colon after
+/// it, on its right, rather than taking the colon to its other side.
+pub fn sender_prefix(name: &str) -> String {
+    format!("{}: ", crate::bidi::isolate(name))
+}
 
 /// Where a chat row's latest-message preview sits, for hover tests.
 pub fn preview_id(chat: &str) -> egui::Id {
@@ -3514,5 +3718,191 @@ mod tests {
         let center = compact_badge_center(avatar);
         assert!(center.x + width / 2.0 <= rail.right(), "{width} too wide");
         assert!(center.y - 10.0 >= rail.top(), "the badge fits its cell");
+    }
+
+    /// Frame cost of the chat list search over a busy account with more
+    /// unsaved numbers than `util::phone` caches.
+    #[test]
+    #[ignore = "benchmark"]
+    fn search_results_frame_cost_with_unsaved_numbers() {
+        let (_directory, mut app, _ids, ctx) = rail_app(1500);
+        for index in 0..5000 {
+            app.chats.push(Chat::new(
+                format!("55119{index:08}@s.whatsapp.net"),
+                String::new(),
+            ));
+        }
+        app.search = "a".into();
+        let mut times = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| list(&mut app, ui),
+            );
+            output.textures_delta.clear();
+            times.push(start.elapsed());
+        }
+        eprintln!("search list frames: {times:?}");
+    }
+
+    #[test]
+    fn preview_kind_and_text_cover_calls_and_media() {
+        use crate::model::{Delivery, LastMessage, PreviewKind};
+
+        let preview = |summary: &str, kind: Option<PreviewKind>, missed_call: bool| LastMessage {
+            from_me: false,
+            sender: "alice".to_owned(),
+            sender_name: None,
+            summary: summary.to_owned(),
+            full: summary.to_owned(),
+            kind,
+            missed_call,
+            status: Delivery::Read,
+        };
+        assert_eq!(
+            preview("Video call", Some(PreviewKind::Call), true).preview_kind(),
+            Some(PreviewKind::MissedCall)
+        );
+        for (summary, kind, text) in [
+            (
+                "Document: Notes.pdf",
+                Some(PreviewKind::Document),
+                "Notes.pdf",
+            ),
+            ("Photo: Sunset", Some(PreviewKind::Photo), "Sunset"),
+            ("Photo", Some(PreviewKind::Photo), "Photo"),
+            (
+                "Voice message (0:42)",
+                Some(PreviewKind::Voice),
+                "Voice message (0:42)",
+            ),
+            ("Document: Notes.pdf", None, "Document: Notes.pdf"),
+        ] {
+            let preview = preview(summary, kind, false);
+            assert_eq!(preview.preview_kind(), kind);
+            assert_eq!(preview.preview_text(), text);
+        }
+    }
+
+    #[test]
+    fn chat_list_paints_preview_icons_and_danger_for_missed_calls() {
+        use crate::model::{Delivery, LastMessage, PreviewKind};
+
+        let (_directory, mut app, _ids, ctx) = rail_app(0);
+        ctx.enable_accesskit();
+        let palette = app.palette;
+        for (summary, expected_text, missed_call, expect_danger, expect_dim_icon) in [
+            ("Missed video call", "Missed video call", true, true, false),
+            ("Missed voice call", "Missed voice call", true, true, false),
+            ("Video call", "Video call", true, true, false),
+            (
+                "Video call (3 min 5 s)",
+                "Video call (3 min 5 s)",
+                false,
+                false,
+                true,
+            ),
+            ("Document: Notes.pdf", "Notes.pdf", false, false, true),
+            (
+                "Voice message (0:42)",
+                "Voice message (0:42)",
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let kind = Some(match summary {
+                "Document: Notes.pdf" => PreviewKind::Document,
+                "Voice message (0:42)" => PreviewKind::Voice,
+                _ => PreviewKind::Call,
+            });
+            let mut chat = Chat::new("alice@s.whatsapp.net".to_owned(), "Alice".to_owned());
+            chat.last_activity = 1_700_000_000;
+            chat.last = Some(LastMessage {
+                from_me: missed_call && summary == "Video call",
+                sender: "alice@s.whatsapp.net".to_owned(),
+                sender_name: None,
+                summary: summary.to_owned(),
+                full: summary.to_owned(),
+                kind,
+                missed_call,
+                status: Delivery::Read,
+            });
+            app.chats = vec![chat];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 240.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        show(&mut app, ui);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let danger_icon = output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill == palette.danger,
+                _ => false,
+            });
+            let dim_icon = output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill == palette.dim
+                        && (rect.rect.width() - 13.0).abs() < 1.0
+                        && (rect.rect.height() - 13.0).abs() < 1.0
+                }
+                _ => false,
+            });
+            let text_present = output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => text.galley.text() == expected_text,
+                _ => false,
+            });
+            let danger_text = output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    text.galley.text() == expected_text
+                        && (text.override_text_color == Some(palette.danger)
+                            || text
+                                .galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|section| section.format.color == palette.danger))
+                }
+                _ => false,
+            });
+            assert!(
+                text_present,
+                "{summary}: expected preview text {expected_text:?}"
+            );
+            let accessible_present = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|update| {
+                    update.nodes.iter().any(|(_, node)| {
+                        node.label() == Some(summary) || node.value() == Some(summary)
+                    })
+                });
+            assert!(
+                accessible_present,
+                "{summary}: expected accessible label {summary:?} in AccessKit tree"
+            );
+            assert_eq!(
+                danger_icon, expect_danger,
+                "{summary}: missed-call icon in danger colour"
+            );
+            assert_eq!(
+                dim_icon, expect_dim_icon,
+                "{summary}: preview icon in dim colour"
+            );
+            assert_eq!(
+                danger_text, expect_danger,
+                "{summary}: preview text in danger colour"
+            );
+        }
     }
 }

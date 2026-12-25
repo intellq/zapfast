@@ -21,6 +21,8 @@ use super::widgets;
 
 const WIDTH: f32 = 420.0;
 const HEIGHT: f32 = 400.0;
+/// Room between the picker and the composer beneath it.
+const GAP: f32 = 16.0;
 /// Frame inner margin on each side. Placement uses the outer size.
 const FRAME_MARGIN: i8 = 10;
 /// Minimum emoji cell width. Columns expand to fill the grid.
@@ -63,6 +65,20 @@ pub fn release_gif_animations(app: &App, ctx: &egui::Context) {
     }
 }
 
+/// The picker's content height in `room` points above the composer: its
+/// full height where it fits, never so short that the tabs lose their grid.
+fn picker_height(room: f32) -> f32 {
+    room.clamp(MIN_HEIGHT, HEIGHT)
+}
+
+/// The shortest the picker gets in a short window.
+const MIN_HEIGHT: f32 = 160.0;
+
+/// The picker's `Area`, the layer it is drawn on.
+pub(crate) fn area_id() -> egui::Id {
+    egui::Id::unique("picker")
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if app.reaction_target.is_some() {
         reaction_picker(app, ctx);
@@ -79,11 +95,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let x = anchor
         .left()
         .clamp(screen.left() + 8.0, (screen.right() - WIDTH - 8.0).max(8.0));
-    // The frame adds its margin and outline to HEIGHT; leave a small gap
-    // above the button that opened the picker instead of covering it.
-    let outer = HEIGHT + 2.0 * (f32::from(FRAME_MARGIN) + 1.0);
-    let y = (anchor.top() - outer - 6.0).max(screen.top() + 8.0);
-    let area = egui::Area::new(egui::Id::unique("picker"))
+    // Clear of the whole composer panel (its reply or edit bar included),
+    // with some room between, so the picker never sits on it.
+    let composer_top = ctx
+        .data(|data| data.get_temp::<egui::Rect>(super::composer_rect_id()))
+        .map_or(anchor.top(), |composer| composer.top().min(anchor.top()));
+    // The frame adds its margin above and below the content's height. A
+    // short window gets a shorter picker, its contents scrolling, rather
+    // than one reaching over the composer.
+    let margins = 2.0 * f32::from(FRAME_MARGIN);
+    let height = picker_height(composer_top - GAP - margins - (screen.top() + 8.0));
+    let y = (composer_top - height - margins - GAP).max(screen.top() + 8.0);
+    let area = egui::Area::new(area_id())
         .fixed_pos(pos2(x, y))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -95,9 +118,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .shadow(palette.float_shadow())
                 .show(ui, |ui| {
                     ui.set_width(WIDTH);
-                    ui.set_height(HEIGHT);
+                    ui.set_height(height);
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    let body_height = HEIGHT - 44.0;
+                    let body_height = height - 44.0;
                     ui.allocate_ui_with_layout(
                         vec2(WIDTH, body_height),
                         egui::Layout::top_down(egui::Align::Min),
@@ -1293,10 +1316,14 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 if response.changed() {
                     app.actions.push(Action::SettingsChanged);
                 }
-                if response.lost_focus()
-                    && !app.settings.giphy_key.trim().is_empty()
-                    && app.gif_results.is_empty()
-                {
+                // A key changed since GIPHY rejected the old one, here or in
+                // Settings, is tried at once instead of showing that error.
+                let replaced = bad_key
+                    && !response.has_focus()
+                    && !app.gif_pending
+                    && app.settings.effective_giphy_key() != app.gif_key;
+                let entered = response.lost_focus() && !app.settings.giphy_key.trim().is_empty();
+                if (replaced || entered) && app.gif_results.is_empty() {
                     app.actions.push(Action::SearchGifs(app.gif_query.clone()));
                 }
                 response
@@ -2458,5 +2485,19 @@ mod pack_tests {
             .expect("a result is drawn");
         frame(&mut app, &ctx, click(tile.center()));
         assert!(app.actions.contains(&Action::SendSticker(sticker)));
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    /// The picker keeps its full height where it fits above the composer and
+    /// shrinks in a short window, down to a grid's worth.
+    #[test]
+    fn a_short_window_gets_a_shorter_picker() {
+        assert_eq!(picker_height(1000.0), HEIGHT);
+        assert_eq!(picker_height(250.0), 250.0);
+        assert_eq!(picker_height(40.0), MIN_HEIGHT);
     }
 }

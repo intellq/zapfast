@@ -113,8 +113,10 @@ impl Archive {
             }
             for (rowid, at, order, sender, name, own, json, edited) in rows {
                 check_cancelled(cancelled)?;
-                let content: Content = serde_json::from_str(&json)
-                    .map_err(|_| anyhow::anyhow!(tr("An archived message could not be read")))?;
+                let Ok(content) = serde_json::from_str::<Content>(&json) else {
+                    let error = tr("An archived message could not be read");
+                    anyhow::bail!(error);
+                };
                 let sender = if own {
                     tr("You").to_owned()
                 } else {
@@ -319,9 +321,9 @@ fn attachments(content: &Content) -> Vec<(Option<PathBuf>, String)> {
     }
     let mut files = Vec::new();
     if let Some(media) = content.media() {
-        let name = match content {
-            Content::Document { file_name, .. } => file_name.clone(),
-            _ => media
+        let name = match content.document_name() {
+            Some(name) => name.to_owned(),
+            None => media
                 .path
                 .as_ref()
                 .and_then(|path| path.file_name())
@@ -383,6 +385,35 @@ mod tests {
             pages: None,
         };
         row
+    }
+
+    #[test]
+    fn interactive_document_export_uses_the_sender_filename() {
+        for path in [None, Some(PathBuf::from("/synthetic/invoice.pdf"))] {
+            let standalone = document("doc", path, "Invoice.pdf").content;
+            let Content::Document {
+                media,
+                file_name,
+                pages,
+                ..
+            } = &standalone
+            else {
+                panic!("document");
+            };
+            let interactive = Content::Interactive {
+                text: "Body".into(),
+                card: Some(Box::new(crate::model::InteractiveCard {
+                    document: Some(crate::model::InteractiveDocument {
+                        media: media.clone(),
+                        file_name: file_name.clone(),
+                        pages: *pages,
+                    }),
+                    ..Default::default()
+                })),
+            };
+            assert_eq!(attachments(&interactive), attachments(&standalone));
+            assert_eq!(attachments(&interactive)[0].1, "Invoice.pdf");
+        }
     }
 
     /// Text export retains Unicode, multiline bodies and stable ordering across archive pages.

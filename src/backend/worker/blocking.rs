@@ -297,9 +297,31 @@ impl Worker {
             if blocked { "blocking" } else { "unblocking" },
             jid_kind(&jid)
         );
+        // Unblocking names the privacy ids we know for the number: the
+        // library resolves a phone number through its own mapping and
+        // refuses without one, while a privacy-id unblock needs no
+        // mapping, and ours may be known when the library's is not
+        // (#1420). A block names the canonical jid alone, as before.
+        let targets = if blocked {
+            vec![jid]
+        } else {
+            self.unblock_targets(&jid)
+        };
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let result = change_block(&client, &jid, blocked).await;
+            // Every name the unblock tries gets its request; the change
+            // counts as made when at least one was accepted.
+            let mut result = Ok(());
+            let mut accepted = false;
+            for target in &targets {
+                match change_block(&client, target, blocked).await {
+                    Ok(_) => accepted = true,
+                    Err(error) => result = Err(error),
+                }
+            }
+            if accepted {
+                result = Ok(());
+            }
             if let Err(error) = &result {
                 log::warn!("blocklist change refused: {}", failure_kind(error));
             }
@@ -309,6 +331,29 @@ impl Worker {
                 ok: result.is_ok(),
             });
         });
+    }
+
+    /// The jids an unblock should name: every privacy id the archive
+    /// mapping knows for a phone number, so the request does not depend
+    /// on the library having learned the same mapping, and never picks
+    /// just one of several privacy ids a number may have had (#1420).
+    /// Without a known mapping the phone number itself is the only name.
+    fn unblock_targets(&self, jid: &Jid) -> Vec<Jid> {
+        if jid.is_lid() {
+            return vec![jid.clone()];
+        }
+        let number = jid.user_base();
+        let mut targets: Vec<Jid> = self
+            .lid_to_pn
+            .iter()
+            .filter(|(_, known)| *known == number)
+            .filter_map(|(lid, _)| format!("{lid}@lid").parse().ok())
+            .collect();
+        if targets.is_empty() {
+            return vec![jid.clone()];
+        }
+        targets.sort_by_key(|target| target.to_non_ad_string());
+        targets
     }
 
     pub(super) fn block_answered(&mut self, chat: ChatId, blocked: bool, ok: bool) {
@@ -338,6 +383,26 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unblock_names_the_privacy_id_we_know() {
+        let (mut worker, _, _, _) = super::super::receipt_tests::worker();
+        let pn: Jid = "15550002222@s.whatsapp.net".parse().unwrap();
+        assert_eq!(
+            worker.unblock_targets(&pn),
+            vec![pn.clone()],
+            "an unknown mapping keeps the phone number"
+        );
+        worker.learn_lid("200000000000001", "15550002222");
+        let lid: Jid = "200000000000001@lid".parse().unwrap();
+        assert_eq!(worker.unblock_targets(&pn), vec![lid.clone()]);
+        assert_eq!(worker.unblock_targets(&lid), vec![lid.clone()]);
+        // A number with two known privacy ids unblocks both, in a stable
+        // order, instead of whichever the map happens to yield first.
+        worker.learn_lid("200000000000099", "15550002222");
+        let other: Jid = "200000000000099@lid".parse().unwrap();
+        assert_eq!(worker.unblock_targets(&pn), vec![lid, other]);
+    }
     use whatsapp_rust::wacore_binary::builder::NodeBuilder;
 
     #[test]

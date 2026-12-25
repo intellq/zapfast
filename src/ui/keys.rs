@@ -3,7 +3,7 @@
 use egui::{Key, Modifiers};
 
 use crate::app::App;
-use crate::model::{Action, Chat, Dialog, InfoView, Page, Scroll};
+use crate::model::{Action, Chat, Dialog, InfoView, Page, PickerTab, Scroll};
 
 /// Takes the quit shortcut, Ctrl+Q (Command+Q on macOS), and reports whether
 /// it was pressed. `consume_key` ignores extra Alt, but Ctrl+Alt+Q / AltGr+Q
@@ -67,6 +67,21 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     let find = find_action(app);
     let archive = archive_action(app);
     let next_account = next_account_action(app);
+    // The emoji keys open the picker only where the smiley would: beside the
+    // focused message field, which hides the smiley while editing. A
+    // selection, a block or a read-only chat replaces the field, which can
+    // keep its focus for a frame after.
+    let emoji_keys_allowed = composer_focused
+        && app.chat_view()
+        && app.current_chat().is_some_and(|chat| {
+            chat.can_send() && !app.is_blocked(&chat.id) && !app.selecting_in(&chat.id)
+        })
+        && app.editing.is_none()
+        && app.dialog.is_none()
+        && !app.show_update
+        && app.picker != Some(PickerTab::Emoji)
+        && app.reaction_target.is_none()
+        && app.recording.is_none();
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         if take_quit(input) {
@@ -149,6 +164,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
                 Some(4) => actions.extend(super::rail::Destination::Communities.actions(app)),
                 _ => {}
             }
+        }
+        // Ctrl+. and Ctrl+; open the emoji picker with its search focused,
+        // the keys GTK's text fields open their emoji chooser with (#822).
+        if emoji_keys_allowed && take_emoji_key(input) {
+            actions.push(Action::TogglePicker(PickerTab::Emoji));
         }
     });
     // Escape cancels the topmost state. Menus handle Escape themselves.
@@ -247,14 +267,24 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     {
         app.settings_more = !app.settings_more;
     }
+    // The strip's keys work where the strip is: a paused take left behind in
+    // the chat is not sent or discarded from Settings or a search field.
+    let recording = app.recording.is_some()
+        && app.chat_view()
+        && app.open_chat.is_some()
+        && (!editing_text || composer_focused);
     let escape = (!menu_open || app.reaction_target.is_some())
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     if escape {
         if app.show_update {
             actions.push(Action::CloseUpdate);
+        } else if matches!(app.dialog, Some(Dialog::SendContact(_)))
+            && app.send_contact_picked.is_some()
+        {
+            actions.push(Action::BackToContacts);
         } else if app.dialog.is_some() {
             actions.push(Action::CloseDialog);
-        } else if app.recording.is_some() {
+        } else if recording {
             actions.push(Action::CancelRecording);
         } else if app.picker.is_some() || app.reaction_target.is_some() {
             actions.push(Action::ClosePicker);
@@ -269,7 +299,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             app.chat_search_calendar = false;
         } else if app.chat_search_visible() && !composer_focused {
             actions.push(Action::CloseChatSearch);
-        } else if app.emoji_start.is_some() {
+        } else if app.emoji_suggestions_open() {
             actions.push(Action::CloseEmojiSuggestions);
         } else if app.mention_start.is_some() {
             actions.push(Action::CloseMentions);
@@ -346,8 +376,12 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::ShowArchived(false));
         }
     }
-    // Enter sends a recording because the text field is hidden.
-    if app.recording.is_some()
+    // Enter sends a recording because the text field is hidden, unless a
+    // button has the focus, which Enter presses instead.
+    if recording
+        && app.dialog.is_none()
+        && !app.show_update
+        && !on_button(ctx)
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
     {
         actions.push(Action::SendRecording);
@@ -493,6 +527,43 @@ fn take_chat_number(input: &mut egui::InputState) -> Option<usize> {
     number
 }
 
+/// Takes this frame's first Ctrl+. or Ctrl+;, the emoji picker's keys. On
+/// macOS they are Control's too, held alone: Command+. and Command+Control
+/// are the system's.
+fn take_emoji_key(input: &mut egui::InputState) -> bool {
+    let mut taken = false;
+    input.events.retain(|event| {
+        let matches = !taken
+            && matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Period | Key::Semicolon,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if emoji_modifiers(*modifiers)
+            );
+        taken |= matches;
+        !matches
+    });
+    taken
+}
+
+/// Control held with no other modifier: on macOS, Command+Control is
+/// Command's, which `consume_key` would also match as Control.
+fn control_alone(modifiers: Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd && !modifiers.alt && !modifiers.shift
+}
+
+/// Control held with no other modifier, as the emoji keys want it.
+fn emoji_modifiers(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        control_alone(modifiers)
+    } else {
+        modifiers.matches_exact(Modifiers::CTRL)
+    }
+}
+
 /// Takes Ctrl+Shift+1 to Ctrl+Shift+4 (Cmd on macOS), the rail's Chats,
 /// Calls, Updates and Communities, and says which. It goes by the key's place
 /// on the keyboard: with Shift held, each layout reports the digit as a
@@ -563,17 +634,20 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
         if input.consume_key(Modifiers::NONE, Key::Escape) {
             actions.push(Action::CloseImagePreview);
         }
-        let copy_shortcut = input.consume_key(Modifiers::COMMAND, Key::C)
-            || input.consume_key(Modifiers::CTRL, Key::C);
-        // The header leaves the copy action out while a clip is on screen, so
-        // the shortcut does the same: copying a clip would decode a video as an
-        // image and fail.
-        if copy_shortcut
+        if input.events.iter().any(is_copy_event)
             && let Some(preview) = &app.image_preview
-            && let Some(path) = preview.path()
-            && !preview.shows_video(&app.viewer_media)
+            && let Some(action) = if preview.shows_video(&app.viewer_media) {
+                preview
+                    .clip_path()
+                    .map(|path| Action::CopyFile(path.to_owned()))
+            } else {
+                preview
+                    .path()
+                    .map(|path| Action::CopyImage(path.to_owned()))
+            }
         {
-            actions.push(Action::CopyImage(path.to_owned()));
+            input.events.retain(|event| !is_copy_event(event));
+            actions.push(action);
         }
         let mut event_actions = Vec::new();
         for event in &input.events {
@@ -612,7 +686,15 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Handles keys while the cropper covers the window: Escape leaves the
-/// staged picture alone, Enter keeps the crop.
+/// staged picture alone, Enter keeps the edit, Ctrl+Z (Command+Z on macOS)
+/// takes the latest mark back, and Ctrl+Shift+Z or Ctrl+Y puts it back.
+///
+/// Enter on a focused button the reader can reach, the cropper's own or the
+/// window's above it, presses that button instead, as anywhere else, so Enter
+/// on Cancel cancels and Enter on Turn left turns the picture. A control under
+/// the cropper, such as the message field it was opened over, leaves Enter to
+/// the edit, also in the cropper's first frame, before egui knows it covers
+/// that control.
 fn editor_keys(app: &mut App, ctx: &egui::Context) {
     let button_focused = ctx
         .memory(|memory| memory.focused())
@@ -630,7 +712,46 @@ fn editor_keys(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::ApplyPictureEdit);
         }
     });
+    let mut history = None;
+    ctx.input_mut(|input| {
+        // A pattern without Shift matches with Shift held too, so the redo
+        // spelling is asked for first.
+        if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            || input.consume_key(Modifiers::COMMAND, Key::Y)
+        {
+            history = Some(Step::Redo);
+        } else if input.consume_key(Modifiers::COMMAND, Key::Z) {
+            history = Some(Step::Undo);
+        }
+    });
+    if let Some(edit) = app
+        .picture_edit
+        .as_mut()
+        .filter(|edit| edit.drawing.is_none())
+    {
+        match history {
+            Some(Step::Undo) => edit.undo(),
+            Some(Step::Redo) => edit.redo(),
+            None => {}
+        }
+    }
     app.actions.extend(actions);
+}
+
+/// Whether the focus is on something Enter presses. The hidden message field
+/// may still hold it.
+fn on_button(ctx: &egui::Context) -> bool {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+        return false;
+    };
+    focused != egui::Id::unique("composer-text")
+        && ctx.viewport(|viewport| {
+            viewport
+                .prev_pass
+                .widgets
+                .get(focused)
+                .is_some_and(|widget| widget.sense.senses_click())
+        })
 }
 
 /// Whether the focus is on a button of the full-window overlay `area`, which
@@ -658,6 +779,12 @@ fn on_overlay_button(ctx: &egui::Context, area: egui::Id) -> bool {
                         || layer.order > egui::Order::Foreground)
             })
     })
+}
+
+/// A step through the picture editor's marks.
+enum Step {
+    Undo,
+    Redo,
 }
 
 /// Handles a playing clip's keys while the viewer shows it: Space plays or
@@ -776,6 +903,14 @@ fn next_account_action(app: &App) -> Option<Action> {
     Some(Action::SwitchAccount(app.accounts[next].id.clone()))
 }
 
+/// Opens the emoji picker from the message input. Control on every platform:
+/// `label` would show "Ctrl" as ⌘ on macOS.
+const EMOJI_KEYS: &str = if cfg!(target_os = "macos") {
+    "Control+. / Control+;"
+} else {
+    "Ctrl+. / Ctrl+;"
+};
+
 /// Shortcuts shown in the help dialog.
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+K / Ctrl+Shift+F", crate::i18n::n_("Search chats")),
@@ -788,6 +923,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         crate::i18n::n_("Walk the open chat's search results and jump to one"),
     ),
     ("Ctrl+L", crate::i18n::n_("Focus the message input")),
+    (
+        EMOJI_KEYS,
+        crate::i18n::n_("Emoji picker (in the message input)"),
+    ),
     ("Alt+↑ / Alt+↓", crate::i18n::n_("Previous / next chat")),
     (
         "Ctrl+Shift+[ / ]",
@@ -1004,6 +1143,99 @@ mod tests {
         ));
     }
 
+    /// A paused take waits in its chat: Enter and Escape pressed in Settings
+    /// or a search field neither send nor discard it.
+    #[test]
+    fn a_waiting_recording_takes_enter_and_escape_only_in_its_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        let ctx = egui::Context::default();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        app.recording = Some(crate::audio::Recorder::paused_rehearsal());
+        let reaches = |app: &mut App| {
+            [Key::Enter, Key::Escape].map(|key| {
+                app.actions.clear();
+                press(app, &ctx, key, Modifiers::NONE);
+                app.actions
+                    .iter()
+                    .any(|action| matches!(action, Action::SendRecording | Action::CancelRecording))
+            })
+        };
+        assert_eq!(reaches(&mut app), [true, true]);
+        app.page = Page::Settings;
+        assert_eq!(reaches(&mut app), [false, false]);
+        app.page = Page::Chats;
+        app.dialog = Some(Dialog::Shortcuts);
+        assert_eq!(reaches(&mut app), [false, false]);
+        app.dialog = None;
+        let search = egui::Id::unique("fixture-search");
+        ctx.memory_mut(|memory| memory.request_focus(search));
+        egui::text_edit::TextEditState::default().store(&ctx, search);
+        assert!(ctx.text_edit_focused());
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::SendRecording))
+        );
+    }
+
+    /// Ctrl+Z takes the latest mark back, and Ctrl+Shift+Z and Ctrl+Y put
+    /// it back: the Shift spelling must not undo again.
+    #[test]
+    fn the_editors_undo_and_redo_keys_step_through_its_marks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        let mut edit = crate::model::PictureEdit::new(
+            0,
+            crate::model::PictureSource::File("photo.png".into()),
+            100,
+            100,
+        );
+        for at in [10.0, 30.0] {
+            edit.begin_mark(crate::model::Brush::default(), [at, at]);
+            edit.finish_mark();
+        }
+        app.picture_edit = Some(edit);
+        let ctx = egui::Context::default();
+        let press = |app: &mut App, key: Key, modifiers: Modifiers| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| handle(app, ui.ctx()),
+            );
+            output.textures_delta.clear();
+            app.picture_edit.as_ref().map_or(0, |edit| edit.marks.len())
+        };
+        assert_eq!(press(&mut app, Key::Z, Modifiers::COMMAND), 1);
+        assert_eq!(press(&mut app, Key::Z, Modifiers::COMMAND), 0);
+        let redo = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(press(&mut app, Key::Z, redo), 1);
+        assert_eq!(press(&mut app, Key::Y, Modifiers::COMMAND), 2);
+        assert_eq!(
+            press(&mut app, Key::Z, Modifiers::NONE),
+            2,
+            "Z alone does nothing"
+        );
+        assert!(app.actions.is_empty());
+    }
+
     /// Escape never touches a call: it lives in a window of its own, and only its hang-up button
     /// or closing that window ends it.
     #[test]
@@ -1022,6 +1254,7 @@ mod tests {
             phase: crate::calls::CallPhase::Active,
             started: Some(std::time::Instant::now()),
             muted: false,
+            speaker_muted: false,
             camera_on: false,
             remote_video: false,
             video_requested: false,
@@ -1048,11 +1281,10 @@ mod tests {
         );
     }
 
-    /// Copy is for a picture. The header leaves the action out while a clip is
-    /// on screen, and the shortcut follows the same rule rather than decoding a
-    /// video as an image and failing.
+    /// A picture is copied as pixels and a clip as the file it is, rather than
+    /// decoding a video as an image and failing.
     #[test]
-    fn ctrl_c_does_not_copy_a_clip_from_the_viewer() {
+    fn ctrl_c_copies_a_clip_from_the_viewer_as_a_file() {
         let root = tempfile::tempdir().unwrap();
         let mut app = App::headless(
             crate::paths::AppDirs::under(root.path()),
@@ -1089,7 +1321,10 @@ mod tests {
         app.actions.clear();
         app.image_preview = showing("/cache/clip.mp4", "m2");
         copy(&mut app, &ctx);
-        assert!(app.actions.is_empty(), "a clip is played, not copied");
+        assert!(
+            matches!(app.actions.as_slice(), [Action::CopyFile(_)]),
+            "a clip is copied as the file it is"
+        );
     }
 
     fn escape(app: &mut App, ctx: &egui::Context) {
@@ -1264,6 +1499,7 @@ mod tests {
         app.actions.clear();
         app.reply_to = None;
         app.emoji_start = Some(0);
+        app.emoji_list_shown = true;
         escape(&mut app, &ctx);
         assert!(matches!(
             app.actions.as_slice(),

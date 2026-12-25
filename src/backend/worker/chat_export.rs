@@ -176,10 +176,9 @@ impl Worker {
                 for root in &roots {
                     let root = root.parent().and_then(Path::parent).unwrap_or(root);
                     if let Ok(root) = root.canonicalize() {
-                        anyhow::ensure!(
-                            !parent.starts_with(root),
-                            crate::i18n::tr("Choose a folder outside ZapFast's application data")
-                        );
+                        let outside =
+                            crate::i18n::tr("Choose a folder outside ZapFast's application data");
+                        anyhow::ensure!(!parent.starts_with(root), outside);
                     }
                 }
                 crate::archive::chat_export::check_cancelled(&cancelled)?;
