@@ -19770,6 +19770,10 @@ mod rail_tests {
         let chat = app.open_chat.clone().unwrap();
         frame(&mut app, &ctx, 1180.0, vec![escape()]);
         frame(&mut app, &ctx, 1180.0, Vec::new());
+        assert_eq!(app.page, Page::Calls, "Escape while typing leaves nothing");
+        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::unique("composer-text")));
+        frame(&mut app, &ctx, 1180.0, vec![escape()]);
+        frame(&mut app, &ctx, 1180.0, Vec::new());
         assert_eq!(app.page, Page::Chats);
         assert_eq!(
             app.open_chat.as_deref(),

@@ -779,7 +779,7 @@ msgid "Loading link preview…"
 msgstr "Cargando tus stickers…"
 
 #: src/ui/conversation.rs:1875
-msgid "Remove link preview"
+msgid "Remove link preview (Esc)"
 msgstr ""
 
 #: src/ui/conversation.rs:2281 src/notify/badge_windows.rs:255

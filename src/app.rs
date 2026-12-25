@@ -3862,6 +3862,20 @@ impl App {
         }
     }
 
+    /// Whether the open chat's composer shows a link preview, loading or
+    /// loaded, that its close button and Escape can dismiss.
+    pub fn link_strip_visible(&self) -> bool {
+        self.settings.link_previews
+            && self.editing.is_none()
+            && self.pending.is_empty()
+            && self.recording.is_none()
+            && self.composer_link.as_ref().is_some_and(|link| {
+                self.open_chat.as_ref() == Some(&link.chat)
+                    && !link.dismissed
+                    && !matches!(link.card, Some(None))
+            })
+    }
+
     /// A chat's unsent text on one line, or its first staged attachment, for
     /// its row in the chat list. The open chat's draft is in the composer,
     /// where the reader sees it.

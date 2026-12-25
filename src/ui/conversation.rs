@@ -1449,12 +1449,8 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             // not in an edit or a caption.
             let link_previews =
                 app.settings.link_previews && app.editing.is_none() && app.pending.is_empty();
-            if link_previews
-                && app.recording.is_none()
-                && let Some(link) = app
-                    .composer_link
-                    .as_ref()
-                    .filter(|link| link.chat == chat.id && !link.dismissed)
+            if app.link_strip_visible()
+                && let Some(link) = app.composer_link.as_ref()
             {
                 link_strip(ui, &palette, link, &mut app.actions);
             }
@@ -1695,6 +1691,14 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                         Some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter))
                                     })
                                     .layouter(&mut layouter)
+                                    // Escape stays with the field: egui would take the
+                                    // focus away before `keys` reads what to close.
+                                    .event_filter(egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        vertical_arrows: true,
+                                        tab: false,
+                                        escape: true,
+                                    })
                                     .show(ui);
                                 for (start, length, cluster) in &clusters {
                                     let Some(bounds) = crate::bidi::char_bounds(
@@ -2541,7 +2545,7 @@ fn link_strip(
                         16.0,
                         palette.secondary,
                         palette.text,
-                        tr("Remove link preview"),
+                        tr("Remove link preview (Esc)"),
                     )
                     .clicked()
                     {

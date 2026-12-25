@@ -810,8 +810,8 @@ msgid "Loading link preview…"
 msgstr "Carregando a prévia do link…"
 
 #: src/ui/conversation.rs:1875
-msgid "Remove link preview"
-msgstr "Remover a prévia do link"
+msgid "Remove link preview (Esc)"
+msgstr "Remover a prévia do link (Esc)"
 
 #: src/ui/conversation.rs:2281 src/notify/badge_windows.rs:255
 msgid "{} unread message"

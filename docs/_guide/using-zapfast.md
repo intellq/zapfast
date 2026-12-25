@@ -41,6 +41,11 @@ someone reacts to one of your messages, the chat moves to the top of the list.
 Editing uses the composer. Press Escape to cancel. If WhatsApp refuses an
 edit, the message keeps its earlier text.
 
+While you type, Escape closes what is open above the message field, one at a
+time: suggestions, staged files, an edit, a link preview or a reply. With
+nothing left there, it does nothing, and the chat stays open. Click outside the
+field first to close the chat with Escape.
+
 **Development builds** also show when your message was delivered and read when
 you click its time or ticks, as on WhatsApp.
 

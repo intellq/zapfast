@@ -262,9 +262,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // Taken here, the key never reaches the selection bar, and
             // would otherwise fall through to closing the chat.
             actions.push(Action::CancelSelection);
-        } else if app.show_starred {
+        } else if app.show_starred && !composer_focused {
             actions.push(Action::ToggleStarred);
-        } else if app.chat_search_visible() && app.chat_search_calendar {
+        } else if app.chat_search_visible() && app.chat_search_calendar && !composer_focused {
             // The day filter first, then the pane it hangs from.
             app.chat_search_calendar = false;
         } else if app.chat_search_visible() && !composer_focused {
@@ -277,8 +277,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::ClearPending);
         } else if app.editing.is_some() {
             actions.push(Action::CancelEdit);
+        } else if app.link_strip_visible() {
+            // The strip nearest the field goes first, as its close button does.
+            actions.push(Action::DismissLinkPreview);
         } else if app.reply_to.is_some() {
             actions.push(Action::CancelReply);
+        } else if composer_focused {
+            // Typing: Escape only closes what sits above the field, never the
+            // chat or a panel beside it.
         } else if app.info_visible() && app.group_name_edit.is_some() {
             // Cancels the group rename and keeps the panel open.
             actions.push(Action::CloseGroupName);
@@ -1103,6 +1109,43 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// Escape with the composer drawn and focused, keeping the key as the
+    /// real field does.
+    fn escape_typing(app: &mut App, ctx: &egui::Context) {
+        let id = egui::Id::unique("composer-text");
+        let mut text = String::new();
+        let mut field = |ui: &mut egui::Ui| {
+            egui::TextEdit::multiline(&mut text)
+                .id(id)
+                .event_filter(egui::EventFilter {
+                    escape: true,
+                    ..Default::default()
+                })
+                .show(ui);
+        };
+        for _ in 0..3 {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            let mut output = ctx.run_ui(egui::RawInput::default(), &mut field);
+            output.textures_delta.clear();
+        }
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            handle(app, ui.ctx());
+            field(ui);
+        });
+        output.textures_delta.clear();
+        assert!(ctx.memory(|memory| memory.has_focus(id)), "typing goes on");
+    }
+
     #[test]
     fn escape_folds_the_day_filter_then_the_search_pane_then_the_chat() {
         let root = tempfile::tempdir().unwrap();
@@ -1196,8 +1239,8 @@ mod tests {
 
     /// What the composer is in the middle of goes first: a reply, an edit,
     /// staged files and suggestions are cancelled before the panel closes,
-    /// and a focused composer with nothing to cancel still closes the panel
-    /// rather than the chat.
+    /// and a focused composer with nothing to cancel keeps the panel and the
+    /// chat.
     #[test]
     fn escape_cancels_composer_state_before_closing_the_info_panel() {
         use crate::model::{InfoPanel, InfoView};
@@ -1233,13 +1276,55 @@ mod tests {
         assert!(matches!(app.actions.as_slice(), [Action::ClearPending]));
         app.actions.clear();
         app.pending.clear();
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
-        escape(&mut app, &ctx);
+        escape_typing(&mut app, &ctx);
         assert!(
-            matches!(app.actions.as_slice(), [Action::CloseInfo]),
-            "the panel, not the chat: {:?}",
+            app.actions.is_empty(),
+            "typing keeps the panel and the chat: {:?}",
             app.actions
         );
+    }
+
+    /// While the composer has the focus, Escape closes the strips above it one
+    /// at a time, as their close buttons do, and then leaves the chat open.
+    #[test]
+    fn escape_in_the_composer_closes_only_what_is_above_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.page = Page::Chats;
+        app.open_chat = Some("fixture".into());
+        app.reply_to = Some("reply".into());
+        app.composer_link = Some(crate::model::ComposerLink {
+            chat: "fixture".into(),
+            link: "https://example.com/".into(),
+            card: None,
+            dismissed: false,
+        });
+        let ctx = egui::Context::default();
+        escape_typing(&mut app, &ctx);
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::DismissLinkPreview]
+        ));
+        app.actions.clear();
+        app.composer_link.as_mut().unwrap().dismissed = true;
+        escape_typing(&mut app, &ctx);
+        assert!(matches!(app.actions.as_slice(), [Action::CancelReply]));
+        app.actions.clear();
+        app.reply_to = None;
+        app.chat_search_open = true;
+        escape_typing(&mut app, &ctx);
+        assert!(app.actions.is_empty(), "{:?}", app.actions);
+        app.chat_search_open = false;
+        escape_typing(&mut app, &ctx);
+        assert!(app.actions.is_empty(), "the chat stays: {:?}", app.actions);
+        // Out of the field, Escape closes the chat as before.
+        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::unique("composer-text")));
+        escape(&mut app, &ctx);
+        assert!(matches!(app.actions.as_slice(), [Action::CloseChat]));
     }
 
     #[test]

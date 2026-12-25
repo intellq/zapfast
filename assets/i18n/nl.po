@@ -716,8 +716,8 @@ msgid "Loading preview…"
 msgstr "Voorbeeld laden…"
 
 #: src/ui/conversation.rs:2545
-msgid "Remove link preview"
-msgstr "Linkvoorbeeld verwijderen"
+msgid "Remove link preview (Esc)"
+msgstr "Linkvoorbeeld verwijderen (Esc)"
 
 #: src/ui/conversation.rs:2862
 msgid "You pinned a message"
