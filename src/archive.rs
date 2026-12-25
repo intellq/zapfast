@@ -469,7 +469,12 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         last_message_at: row.get::<_, Option<i64>>(26)?.unwrap_or(0),
         last_reaction: row
             .get::<_, Option<String>>(27)?
-            .and_then(|json| serde_json::from_str(&json).ok()),
+            .and_then(|json| serde_json::from_str::<crate::model::LastReaction>(&json).ok())
+            .filter(|reaction| {
+                row.get_ref(0)
+                    .and_then(|id| Ok(id.as_str()?))
+                    .is_ok_and(|id| reaction.is_shown_in(id))
+            }),
         parent_group_jid: row.get(28)?,
         is_parent_group: row.get(29)?,
         is_default_sub_group: row.get(30)?,

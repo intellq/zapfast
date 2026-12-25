@@ -374,6 +374,18 @@ pub struct LastReaction {
     pub sender: String,
     pub sender_name: Option<String>,
     pub target_summary: String,
+    /// Whether the message reacted to is ours. Absent from rows written
+    /// before groups needed it.
+    #[serde(default)]
+    pub on_ours: bool,
+}
+
+impl LastReaction {
+    /// Whether the chat list shows this reaction as `chat`'s last event. A
+    /// group shows only ours, and other people's to a message of ours.
+    pub fn is_shown_in(&self, chat: &str) -> bool {
+        self.from_me || self.on_ours || !chat.ends_with("@g.us")
+    }
 }
 
 /// Test chats that have had a message, so the chat list shows them

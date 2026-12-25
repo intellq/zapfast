@@ -6469,19 +6469,20 @@ impl Worker {
                 .reactions
                 .iter()
                 .any(|reaction| reaction.sender == sender && !reaction.emoji.is_empty());
-            let target_summary = updated.content.summary();
+            let last_reaction = crate::model::LastReaction {
+                emoji: emoji.to_owned(),
+                timestamp: sent_at.unwrap_or_default().min(crate::util::now()),
+                from_me,
+                sender: sender.to_owned(),
+                sender_name: None,
+                target_summary: updated.content.summary(),
+                on_ours: updated.from_me,
+            };
             self.emit(Event::MessageUpdated(Box::new(updated)));
-            if let Some(sent_at) = sent_at {
+            // Between other people in a group, a reaction and its removal
+            // leave the chat's preview and place in the list as they were.
+            if sent_at.is_some() && last_reaction.is_shown_in(chat) {
                 if active && !emoji.is_empty() {
-                    let at = sent_at.min(crate::util::now());
-                    let last_reaction = crate::model::LastReaction {
-                        emoji: emoji.to_owned(),
-                        timestamp: at,
-                        from_me,
-                        sender: sender.to_owned(),
-                        sender_name: None,
-                        target_summary,
-                    };
                     if let Err(error) = self
                         .archive
                         .set_chat_last_reaction(chat, Some(&last_reaction))
@@ -14126,6 +14127,7 @@ impl Worker {
         let me = self.me();
         if let Ok(Some(updated)) = self.archive.set_reaction(chat, id, &me, true, emoji) {
             let target_summary = updated.content.summary();
+            let on_ours = updated.from_me;
             self.emit(Event::MessageUpdated(Box::new(updated)));
             let last_reaction = (!emoji.is_empty()).then(|| crate::model::LastReaction {
                 emoji: emoji.to_owned(),
@@ -14134,6 +14136,7 @@ impl Worker {
                 sender: me,
                 sender_name: None,
                 target_summary,
+                on_ours,
             });
             let _ = self
                 .archive
@@ -26413,6 +26416,52 @@ mod receipt_tests {
         assert_eq!(stored.reactions[0].emoji, "🏆");
         assert!(!stored.reactions[0].from_me);
         assert_eq!(stored.reactions[0].sender, PEER);
+    }
+
+    #[test]
+    fn a_group_previews_only_reactions_by_us_or_to_us() {
+        const GROUP: &str = "120363000000000001@g.us";
+        let (mut worker, _events, _inbox, _wa) = worker();
+        worker.archive.ensure_chat(GROUP, "Walkers").unwrap();
+        for (id, at, ours) in [("ours", 10, true), ("theirs", 11, false)] {
+            let mut message = if ours {
+                own_message(id, at)
+            } else {
+                incoming(id, at)
+            };
+            message.chat = GROUP.into();
+            worker.archive.insert_message(&message, None).unwrap();
+        }
+        let shown = |worker: &Worker| {
+            let chat = worker.archive.chat(GROUP).unwrap().unwrap();
+            (
+                chat.last_activity,
+                chat.last_reaction.map(|reaction| reaction.emoji),
+            )
+        };
+        let before = shown(&worker).0;
+        worker.store_reaction(GROUP, "theirs", PEER, false, "👍", Some(500));
+        assert_eq!(shown(&worker), (before, None), "theirs to theirs is quiet");
+        let theirs = worker.archive.message(GROUP, "theirs").unwrap().unwrap();
+        assert_eq!(theirs.reactions.len(), 1, "the message still wears it");
+
+        worker.store_reaction(GROUP, "ours", PEER, false, "❤️", Some(600));
+        assert_eq!(shown(&worker), (600, Some("❤️".into())));
+        worker.store_reaction(GROUP, "theirs", PEER, false, "😮", Some(700));
+        worker.store_reaction(GROUP, "theirs", PEER, false, "", Some(710));
+        assert_eq!(shown(&worker), (600, Some("❤️".into())), "it stays");
+
+        worker.store_reaction(GROUP, "theirs", "me@s.whatsapp.net", true, "😂", Some(800));
+        assert_eq!(shown(&worker), (800, Some("😂".into())));
+
+        // One filed before the rule does not say whose message it was on.
+        let old = r#"{"emoji":"👍","timestamp":900,"from_me":false,"sender":"1@lid","sender_name":null,"target_summary":"x"}"#;
+        let old: crate::model::LastReaction = serde_json::from_str(old).unwrap();
+        worker
+            .archive
+            .set_chat_last_reaction(GROUP, Some(&old))
+            .unwrap();
+        assert_eq!(shown(&worker).1, None);
     }
 
     #[test]
