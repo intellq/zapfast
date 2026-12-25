@@ -23,8 +23,8 @@ See **[zapfast.rocks](https://zapfast.rocks)** for downloads and guides.
 ## Alterações deste fork (`intellq`)
 
 Este fork acompanha o [projeto original](https://github.com/crmne/zapfast)
-até o commit [`88786e7`](https://github.com/crmne/zapfast/commit/88786e7)
-(13/12/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
+até o commit [`5898fb8`](https://github.com/crmne/zapfast/commit/5898fb8)
+(25/12/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
 já fazia de outro jeito ou ainda não foi trazido fica de fora.
 Além das novidades do upstream, esta branch inclui as seguintes mudanças:
 
@@ -649,6 +649,16 @@ Da sincronização com o upstream 0.18.2:
 - **Responder (citar)** uma mensagem de qualquer ponto do histórico rola até o
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
+
+Na 0.19.13, além do que veio desde a 0.19.12 (lista seguinte):
+
+- **Mídia:** editor de imagem com caneta, marca-texto, seta, retângulo e pixelar; gravação de voz com pausa e escuta antes do envio; "Copiar vídeo"; MP4 enviado com o índice no início.
+- **Conversas:** "Enviar contato" no menu "+", cartões de convite de grupo, mensagem fixada por 24 horas, 7 ou 30 dias, administradores apagam mensagens de membros para todos, microfone azul no áudio ouvido e formatação exibida ao digitar.
+- **ESC no campo de mensagem:** fecha só o que está acima do campo, um por vez, sem fechar a conversa.
+- **Lista de conversas:** em grupos, uma reação só aparece como último evento se for sua ou em mensagem sua; ícones de mídia e ligação na prévia, busca por palavras em qualquer ordem, "Marcar tudo como lido", "Limpar histórico de ligações" e links `wa.me` na busca.
+- **Configurações:** microfone, alto-falante e câmera, tema por conta e cor do ícone da bandeja.
+- **Rede:** pergunta antes de ligar fora do proxy e aceita certificados da empresa por `ZAPFAST_CA_BUNDLE`.
+- **Base:** fastframe 0.20, com os ajustes do fork mantidos.
 
 Na 0.19.12, além do que veio desde a 0.19.11 (lista seguinte):
 
