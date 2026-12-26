@@ -1029,7 +1029,7 @@ impl Worker {
     /// phone's call log names the group for the same call id (#1471). The
     /// group's entry takes the notice back, whichever comes first. Whether
     /// `entry` is such a notice for a call its group already has, or had
-    /// before the call or the group was deleted.
+    /// before the group was deleted.
     fn settle_group_call_entry(&mut self, entry: &CallEntry, id: &str) -> bool {
         let elsewhere = match self.archive.call_entry_elsewhere(id, &entry.chat) {
             Ok(elsewhere) => elsewhere,

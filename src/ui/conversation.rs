@@ -14370,18 +14370,7 @@ END:VCARD"
                 },
                 |ui| {
                     for msg in messages {
-                        bubble(
-                            ui,
-                            view,
-                            msg,
-                            None,
-                            RunPlace {
-                                show_sender: false,
-                                show_avatar: false,
-                                tailed: false,
-                            },
-                            &mut actions,
-                        );
+                        bubble(ui, view, msg, None, false, false, &mut actions);
                     }
                 },
             );

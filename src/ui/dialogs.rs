@@ -349,7 +349,7 @@ fn unlock_locked_chats(app: &mut App, ui: &mut egui::Ui) {
         .memory(|memory| memory.has_focus(entry_id) || (setup && memory.has_focus(confirm_id)))
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let entry = ui.add(
-        egui::TextEdit::singleline(&mut app.chat_lock_entry)
+        super::widgets::one_line(&mut app.chat_lock_entry)
             .id(entry_id)
             .password(true)
             .hint_text(tr("Local code"))
@@ -360,7 +360,7 @@ fn unlock_locked_chats(app: &mut App, ui: &mut egui::Ui) {
     }
     if setup {
         ui.add(
-            egui::TextEdit::singleline(&mut app.chat_lock_confirm)
+            super::widgets::one_line(&mut app.chat_lock_confirm)
                 .id(confirm_id)
                 .password(true)
                 .hint_text(tr("Confirm code"))
@@ -1619,7 +1619,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut draft.emojis)
+                super::widgets::one_line(&mut draft.emojis)
                     .id(egui::Id::unique("sticker-maker-emojis"))
                     .hint_text(
                         egui::RichText::new(crate::i18n::gettext(
@@ -2208,7 +2208,7 @@ fn pair_with_phone(app: &mut App, ui: &mut egui::Ui) {
                 );
                 theme::text(ui, "+", theme::semibold(16.0), palette.secondary);
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut app.pair_phone)
+                    super::widgets::one_line(&mut app.pair_phone)
                         .id(id)
                         .hint_text(
                             egui::RichText::new("15551234567")
@@ -2287,7 +2287,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
     };
     macro_rules! edit {
         ($buffer:expr, $salt:literal, $hint:expr, $width:expr) => {
-            egui::TextEdit::singleline($buffer)
+            super::widgets::one_line($buffer)
                 .id(egui::Id::unique($salt))
                 .hint_text(
                     egui::RichText::new($hint)
@@ -2339,7 +2339,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
                         tr("First name"),
                         half
                     )
-                    .align(egui::Align2([first_align, egui::Align::TOP]))
+                    .align(egui::Align2([first_align, egui::Align::Center]))
                     .layouter(&mut layouter),
                 )
             });
@@ -2351,7 +2351,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
                         tr("Surname"),
                         half
                     )
-                    .align(egui::Align2([last_align, egui::Align::TOP]))
+                    .align(egui::Align2([last_align, egui::Align::Center]))
                     .layouter(&mut layouter),
                 )
             });

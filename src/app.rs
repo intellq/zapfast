@@ -933,6 +933,7 @@ pub struct App {
     events_hidden: bool,
     /// A newer release than this build, once GitHub has said so.
     pub update: Option<crate::updates::Release>,
+    pub update_check: crate::updates::CheckState,
     last_update_check: Option<Instant>,
     pub show_update: bool,
     pub update_download: crate::updates::DownloadState,
@@ -2110,6 +2111,7 @@ impl App {
             pending_private_reply: None,
             events_hidden: false,
             update: None,
+            update_check: crate::updates::CheckState::default(),
             last_update_check: None,
             show_update: false,
             update_download: Default::default(),
@@ -6172,18 +6174,20 @@ impl App {
                     }
                 }
             }
-            Event::UpdateAvailable { version, url } => {
-                let notice = crate::updates::Release {
-                    version,
-                    url,
-                    published_at: None,
-                };
-                if self.update.as_ref() != Some(&notice) {
-                    self.toast(
-                        tr("ZapFast {version} is available").replace("{version}", &notice.version),
-                    );
+            Event::UpdateChecked(Ok(found)) => {
+                self.update_check = crate::updates::CheckState::Checked;
+                if let Some(release) = found {
+                    if self.update.as_ref() != Some(&release) {
+                        self.toast(
+                            tr("ZapFast {version} is available")
+                                .replace("{version}", &release.version),
+                        );
+                    }
+                    self.update = Some(release);
                 }
-                self.update = Some(notice);
+            }
+            Event::UpdateChecked(Err(error)) => {
+                self.update_check = crate::updates::CheckState::Failed(error);
             }
             Event::UpdateSupport(result) => {
                 self.update_support = Some(result);
@@ -6370,6 +6374,12 @@ impl App {
                 }
             }
             LinkStatus::LoggedOut => {
+                // Settings can stay open without an account, so the linking
+                // screen would wait unseen behind them. Someone who opened
+                // them there stays.
+                if self.is_linked() && !self.events_hidden {
+                    self.page = Page::Chats;
+                }
                 if live {
                     // An invite previewed by this account must not be joined
                     // by whichever number is linked here next.
@@ -8508,8 +8518,7 @@ impl App {
                 .last_update_check
                 .is_none_or(|at| at.elapsed() >= crate::updates::CHECK_INTERVAL)
         {
-            self.last_update_check = Some(now);
-            self.backend.send(Command::CheckForUpdates);
+            self.check_for_updates(now);
         }
         self.maybe_download_update();
         if self.settings_dirty && self.last_settings_save.elapsed() > SETTINGS_SAVE_DELAY {
@@ -8548,6 +8557,27 @@ impl App {
                 rows.iter()
                     .any(|row| row.id == *id && row.expires_at > stamp)
             });
+        }
+    }
+
+    /// Asks GitHub for a newer release, and starts the wait for the next
+    /// automatic check over. Finding one downloads nothing by itself: a copy
+    /// a package manager owns is still told to update through it.
+    fn check_for_updates(&mut self, now: Instant) {
+        if self.backend.is_offline() {
+            return;
+        }
+        self.last_update_check = Some(now);
+        self.update_check = crate::updates::CheckState::Checking;
+        self.backend.send(Command::CheckForUpdates);
+    }
+
+    /// Whether the last contact was saved on the phone too starts the next
+    /// one, new or renamed.
+    fn remember_to_phone(&mut self, to_phone: bool) {
+        if to_phone != self.account().settings.save_contacts_to_phone {
+            self.account_mut().settings.save_contacts_to_phone = to_phone;
+            self.account_mut().mark_settings_dirty();
         }
     }
 
@@ -8810,10 +8840,40 @@ impl App {
                     == egui::Theme::Dark
             }
         };
-        let palette = self
-            .settings
-            .cached_palette()
-            .unwrap_or_else(|| self.settings.theme.palette(dark));
+        let palette = self.settings.cached_palette().unwrap_or_else(|| {
+            let palette = self.settings.theme.palette(dark);
+            #[cfg(target_os = "linux")]
+            if self.settings.theme == ThemeChoice::System
+                && self.settings.custom_theme.is_none()
+                && !self.custom_themes.follows_omarchy()
+                && let Some(accent) = self.system_appearance.as_ref().and_then(|a| a.accent())
+            {
+                use egui::Color32;
+                // The same colour also draws section headings on the panel.
+                let accent = crate::theme::readable_on(palette.panel, accent, palette.text, 4.5);
+                let on_accent = if crate::theme::contrast(accent, Color32::WHITE)
+                    > crate::theme::contrast(accent, Color32::BLACK)
+                {
+                    Color32::WHITE
+                } else {
+                    Color32::BLACK
+                };
+                return Palette {
+                    accent,
+                    on_accent,
+                    accent_hover: accent.lerp_to_gamma(
+                        if on_accent == Color32::WHITE {
+                            Color32::BLACK
+                        } else {
+                            Color32::WHITE
+                        },
+                        0.12,
+                    ),
+                    ..palette
+                };
+            }
+            palette
+        });
         if crate::theme::apply_text_rendering_change(ctx) {
             self.applied_dark = None;
         }
@@ -10992,20 +11052,27 @@ impl App {
                 self.refocus_composer(ctx);
             }
             Action::EditContact { id, name } => {
+                self.new_contact_to_phone = self.account().settings.save_contacts_to_phone;
                 let first = self.contacts.get(&id).and_then(Contact::first_name);
                 self.contact_edit = Some(crate::util::editor_names(&name, first));
             }
-            Action::SaveContact { id, first, last } => {
+            Action::SaveContact {
+                id,
+                first,
+                last,
+                to_phone,
+            } => {
                 self.contact_edit = None;
                 let (full_name, first_name) = compose_name(&first, &last);
                 let Some(full_name) = full_name else {
                     return;
                 };
+                self.remember_to_phone(to_phone);
                 self.backend.send(Command::SaveContact {
                     id,
                     full_name,
                     first_name,
-                    to_phone: self.account().settings.save_contacts_to_phone,
+                    to_phone,
                 });
             }
             Action::NewContact {
@@ -11033,13 +11100,10 @@ impl App {
                 self.new_contact_dialog_request =
                     matches!(self.dialog, Some(Dialog::NewContact)).then_some(request);
                 let (full_name, first_name) = compose_name(&first, &last);
-                // The dialog's choice starts the next one.
                 if let Some(to_phone) = to_phone
                     && full_name.is_some()
-                    && to_phone != self.account().settings.save_contacts_to_phone
                 {
-                    self.account_mut().settings.save_contacts_to_phone = to_phone;
-                    self.account_mut().mark_settings_dirty();
+                    self.remember_to_phone(to_phone);
                 }
                 self.backend.send(Command::NewContact {
                     request,
@@ -11431,6 +11495,11 @@ impl App {
                     self.chat_search_month = day;
                 }
                 self.request_chat_search();
+            }
+            Action::CheckForUpdates => {
+                if self.update_check != crate::updates::CheckState::Checking {
+                    self.check_for_updates(Instant::now());
+                }
             }
             Action::ShowUpdate => {
                 self.show_update = self.update.is_some();
@@ -18069,6 +18138,46 @@ mod tests {
         assert!(!to_phone(&mut commands));
     }
 
+    /// Renaming shows where the name goes, starting from the last choice, and
+    /// follows the box (#1716).
+    #[test]
+    fn a_rename_goes_to_the_phone_when_its_box_says_so() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.account_mut().settings.save_contacts_to_phone = false;
+        let ctx = egui::Context::default();
+        let id = "15550002222@s.whatsapp.net";
+        let edit = || Action::EditContact {
+            id: id.into(),
+            name: "Ada".into(),
+        };
+        let mut save = |app: &mut App, to_phone| {
+            app.apply(
+                Action::SaveContact {
+                    id: id.into(),
+                    first: "Ada".into(),
+                    last: "King".into(),
+                    to_phone,
+                },
+                &ctx,
+            );
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+                Command::SaveContact { to_phone, .. } => Some(to_phone),
+                _ => None,
+            })
+        };
+        app.new_contact_to_phone = true;
+        app.apply(edit(), &ctx);
+        assert!(!app.new_contact_to_phone, "the box shows the last choice");
+        assert_eq!(save(&mut app, true), Some(true), "the box decides");
+        assert!(app.account().settings.save_contacts_to_phone);
+        app.apply(edit(), &ctx);
+        assert!(app.new_contact_to_phone, "and starts the next rename");
+        assert_eq!(save(&mut app, false), Some(false));
+        assert!(!app.account().settings.save_contacts_to_phone);
+    }
+
     #[test]
     fn hiding_the_chat_list_always_collapses_it_to_avatars() {
         let mut app = app();
@@ -21734,10 +21843,49 @@ mod tests {
         assert_eq!(ctx.theme(), egui::Theme::Dark);
         assert_eq!(app.palette, Palette::whatsapp_dark());
 
+        app.system_appearance =
+            Some(crate::appearance::SystemAppearance::fixed(true).with_accent((0., 1., 0.)));
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette.accent, egui::Color32::GREEN);
+        assert_eq!(app.palette.on_accent, egui::Color32::BLACK);
+
+        app.settings.theme = ThemeChoice::System;
+        app.custom_themes = crate::theme::Catalog::preview(Vec::new(), true);
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette, Palette::whatsapp_dark());
+        app.custom_themes = crate::theme::Catalog::default();
+
         app.settings.theme = ThemeChoice::Light;
         app.apply_theme(&ctx);
         assert_eq!(ctx.theme(), egui::Theme::Light, "a chosen theme wins");
         assert_eq!(app.palette, Palette::light());
+
+        app.settings.theme = ThemeChoice::System;
+        app.system_appearance =
+            Some(crate::appearance::SystemAppearance::fixed(false).with_accent((0., 0., 1.)));
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette.accent, egui::Color32::BLUE);
+        app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(false));
+        app.apply_theme(&ctx);
+        assert_eq!(app.palette, Palette::light());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_accent_keeps_labels_and_buttons_readable() {
+        for dark in [false, true] {
+            for rgb in [(1., 1., 1.), (0., 0., 0.), (1., 0.95, 0.8)] {
+                let mut app = app();
+                app.settings.theme = ThemeChoice::System;
+                app.system_appearance =
+                    Some(crate::appearance::SystemAppearance::fixed(dark).with_accent(rgb));
+                app.apply_theme(&egui::Context::default());
+                let p = app.palette;
+                assert!(crate::theme::contrast(p.accent, p.panel) >= 4.5);
+                assert!(crate::theme::contrast(p.on_accent, p.accent) >= 4.5);
+                assert!(crate::theme::contrast(p.on_accent, p.accent_hover) >= 4.5);
+            }
+        }
     }
 
     /// A change of colours keeps the old palette while the window's picture
@@ -21782,6 +21930,53 @@ mod tests {
             Palette::light(),
             "no picture came: applied anyway"
         );
+    }
+
+    fn update_checks(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> usize {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| matches!(command, Command::CheckForUpdates))
+            .count()
+    }
+
+    /// Check now asks once per answer, even with automatic checks off, and
+    /// each answer says how it went.
+    #[test]
+    fn check_now_asks_once_and_keeps_the_answer() {
+        use crate::updates::{CheckState, Release};
+        let mut app = app();
+        let (backend, mut commands, events) = Backend::recording_with_events();
+        app.backend = backend;
+        app.settings.check_for_updates = false;
+        let ctx = egui::Context::default();
+        app.apply(Action::CheckForUpdates, &ctx);
+        app.apply(Action::CheckForUpdates, &ctx);
+        assert_eq!(update_checks(&mut commands), 1, "one check at a time");
+        assert_eq!(app.update_check, CheckState::Checking);
+        assert!(app.last_update_check.is_some(), "the timer starts over");
+
+        events
+            .send(Event::UpdateChecked(Err("no network".into())))
+            .unwrap();
+        app.handle_events();
+        assert_eq!(app.update_check, CheckState::Failed("no network".into()));
+        assert!(app.toasts.is_empty(), "a failed check does not interrupt");
+
+        let newer = Release {
+            version: "99.0.0".into(),
+            url: "https://example.org/99".into(),
+            published_at: None,
+        };
+        for _ in 0..2 {
+            app.apply(Action::CheckForUpdates, &ctx);
+            assert_eq!(update_checks(&mut commands), 1, "asked again");
+            events
+                .send(Event::UpdateChecked(Ok(Some(newer.clone()))))
+                .unwrap();
+            app.handle_events();
+            assert_eq!(app.update_check, CheckState::Checked);
+            assert_eq!(app.update.as_ref(), Some(&newer));
+            assert_eq!(app.toasts.len(), 1, "a release is announced once");
+        }
     }
 
     #[test]
@@ -31929,7 +32124,6 @@ mod app_lock_tests {
                 sender: ME.into(),
                 sender_name: None,
                 summary: "Is it ready?".into(),
-                labelled: Some(false),
                 mentions: Vec::new(),
             });
         };

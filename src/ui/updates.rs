@@ -1019,7 +1019,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui) {
                             });
                         }
                         ui.add(
-                            egui::TextEdit::singleline(&mut app.status_caption)
+                            super::widgets::one_line(&mut app.status_caption)
                                 .hint_text(gettext(locale, "Caption").as_ref())
                                 .desired_width(ui.available_width()),
                         );

@@ -111,21 +111,17 @@ impl Archive {
     /// group does have stays.
     pub fn remember_unfiled_group_call(&self, group: &str, id: &str) -> Result<()> {
         self.connection.execute(
-            "INSERT INTO message_removals (account, chat, id)
-             SELECT COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''), ?1, ?2
-             WHERE NOT EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2)
-             ON CONFLICT(chat, id) DO UPDATE SET account = excluded.account",
+            "INSERT OR IGNORE INTO unfiled_group_calls (chat, id) VALUES (?1, ?2)",
             params![group, id],
         )?;
         Ok(())
     }
 
-    /// Whether the call entry `id` was deleted from a group, or never filed
-    /// there because the group was deleted.
+    /// Whether the call entry `id` was never filed in its group because the
+    /// group was deleted.
     pub fn group_call_removed(&self, id: &str) -> Result<bool> {
         self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_removals WHERE id = ?1 AND chat LIKE '%@g.us'
-                AND account = COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''))",
+            "SELECT EXISTS(SELECT 1 FROM unfiled_group_calls WHERE id = ?1)",
             params![id],
             |row| row.get(0),
         )

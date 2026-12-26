@@ -66,6 +66,7 @@ fn the_info_panel_lists_what_reading_every_row_did() {
                     width: Some(640),
                     height: Some(480),
                     album: None,
+                    hd: false,
                     path: None,
                     state: Default::default(),
                 },

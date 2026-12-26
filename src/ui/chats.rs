@@ -2144,39 +2144,37 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         let name = widgets::name_line(ui, &title, name_font, palette.text, name_width);
         name.paint(ui, pos2(left, name_top), palette.text);
 
-        // Leave room for badges beside the latest-message preview.
+        // Leave room for badges beside the latest-message preview. The last one
+        // ends where the time above it does.
+        const BADGE_GAP: f32 = 6.0;
         let mut badge_right = right;
         let line_y = rect.top() + row_layout::LINE_TOP;
+        let badge_y = line_y + 8.0;
         if unread {
-            let width = widgets::unread_indicator(
+            let width = widgets::unread_indicator_right(
                 ui,
                 &palette,
-                pos2(badge_right - 10.0, line_y + 8.0),
+                pos2(badge_right, badge_y),
                 chat.unread,
                 chat.marked_unread,
                 muted,
             );
-            badge_right -= width + 6.0;
+            badge_right -= width + BADGE_GAP;
         }
         if chat.unread > 0 && chat.unread_mention.is_some() {
             // A mention calls even in a muted chat, as on WhatsApp.
-            let width =
-                widgets::mention_badge(ui, &palette, pos2(badge_right - 10.0, line_y + 8.0));
-            badge_right -= width + 6.0;
+            let width = widgets::mention_badge(ui, &palette, pos2(badge_right - 10.0, badge_y));
+            badge_right -= width + BADGE_GAP;
         }
-        if muted {
-            let icon_rect =
-                Rect::from_center_size(pos2(badge_right - 8.0, line_y + 8.0), Vec2::splat(15.0));
-            Icon::VolumeX
-                .image(palette.dim, 15.0)
-                .paint_at(ui, icon_rect);
-            badge_right -= 20.0;
-        }
-        if chat.pinned {
-            let icon_rect =
-                Rect::from_center_size(pos2(badge_right - 8.0, line_y + 8.0), Vec2::splat(14.0));
-            Icon::Pin.image(palette.dim, 14.0).paint_at(ui, icon_rect);
-            badge_right -= 20.0;
+        for (shown, icon, size) in [(muted, Icon::VolumeX, 15.0), (chat.pinned, Icon::Pin, 14.0)] {
+            if shown {
+                let icon_rect = Rect::from_center_size(
+                    pos2(badge_right - size / 2.0, badge_y),
+                    Vec2::splat(size),
+                );
+                icon.image(palette.dim, size).paint_at(ui, icon_rect);
+                badge_right -= size + BADGE_GAP;
+            }
         }
         let mut x = left;
         let typing = app.typing_in(&chat.id);

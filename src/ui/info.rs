@@ -419,8 +419,12 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
             });
         } else if let Some((first, last)) = editing.as_mut() {
             let mut submit = false;
+            // Both fields and the check fill the panel, whatever its width.
+            let row = ui.available_width().min(400.0);
+            let check = 18.0 + theme::ICON_BUTTON_PAD;
+            let field_width = (row - check) / 2.0 - ui.spacing().item_spacing.x;
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 288.0).max(0.0) / 2.0);
+                ui.add_space((ui.available_width() - row) / 2.0);
                 let name_field = |ui: &mut egui::Ui, buffer: &mut String, salt: &str, hint| {
                     let format = egui::TextFormat::simple(theme::semibold(15.0), palette.text);
                     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
@@ -437,7 +441,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                         .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.add(
-                                egui::TextEdit::singleline(buffer)
+                                widgets::one_line(buffer)
                                     .id(egui::Id::unique(salt))
                                     .hint_text(
                                         egui::RichText::new(hint)
@@ -447,8 +451,8 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                                     .font(theme::semibold(15.0))
                                     .text_color(palette.text)
                                     .frame(Frame::NONE)
-                                    .desired_width(108.0)
-                                    .align(egui::Align2([align, egui::Align::TOP]))
+                                    .desired_width(field_width - 20.0)
+                                    .align(egui::Align2([align, Align::Center]))
                                     .layouter(&mut layouter),
                             )
                         });
@@ -480,6 +484,14 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                 {
                     submit = true;
                 }
+            });
+            // The same choice as for a new contact, starting from the last
+            // one: without it, nothing said where a new name goes (#1716).
+            let to_phone = crate::i18n::gettext(app.locale, "Also save to your phone's contacts");
+            let below = egui::Layout::top_down(Align::Min);
+            ui.allocate_ui_with_layout(vec2(row, 0.0), below, |ui| {
+                ui.set_width(row);
+                ui.add(egui::Checkbox::new(&mut app.new_contact_to_phone, to_phone));
             });
             if submit && !(first.trim().is_empty() && last.trim().is_empty()) {
                 saved = Some((first.trim().to_owned(), last.trim().to_owned()));
@@ -684,6 +696,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
             id: id.to_owned(),
             first,
             last,
+            to_phone: app.new_contact_to_phone,
         });
     }
     app.contact_edit = editing;
@@ -2128,7 +2141,7 @@ fn group_name_field(app: &App, ui: &mut egui::Ui, draft: &mut String) -> Option<
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(draft)
+                    widgets::one_line(draft)
                         .id(group_name_field_id())
                         .hint_text(
                             egui::RichText::new(hint.as_ref())
@@ -2141,7 +2154,7 @@ fn group_name_field(app: &App, ui: &mut egui::Ui, draft: &mut String) -> Option<
                         // WhatsApp refuses longer names.
                         .char_limit(crate::model::GROUP_NAME_LIMIT)
                         .desired_width(width - 20.0)
-                        .align(egui::Align2([align, egui::Align::TOP]))
+                        .align(egui::Align2([align, egui::Align::Center]))
                         .layouter(&mut layouter),
                 )
             });

@@ -21,6 +21,15 @@ ZapFast follows each platform's conventions. On Linux:
 | Current run’s log | `~/.local/state/zapfast/zapfast.log` | Always |
 | Crash log | `~/.local/state/zapfast/panic.log` | Always |
 
+Three environment variables put these folders somewhere else, each an absolute
+path to the folder itself: `ZAPFAST_CONFIG_DIR` for the settings and the
+account list, `ZAPFAST_STATE_DIR` for the numbers' folders and the logs, and
+`ZAPFAST_CACHE_DIR` for the cache. An empty or relative path is ignored. Set
+them before you link: ZapFast does not move existing files, and an archive moved
+by hand cannot be opened, because its key in the keyring belongs to the folder
+it was made in. For a second set of numbers, change all three. Only one ZapFast
+runs at a time, whatever its folders.
+
 Back up the archive if you need its history. WhatsApp sends only recent
 history to a new device, although ZapFast can request some older messages from
 the phone. Clearing the media cache makes ZapFast download attachments again.
@@ -158,6 +167,8 @@ Settings opens.
   General > Login Items, which macOS may ask you to allow there; inside a
   Flatpak the desktop's background portal asks first.
 - **Check for updates**: ask GitHub once a day whether a newer release exists.
+- **Check for updates now**: **Check now** asks at once, even with automatic
+  checks off, and the line beside it shows the result.
 - **Download updates automatically**: download and verify a new release in the
   background; restarting stays your choice. Package managers and Flatpak update
   ZapFast themselves.
@@ -174,7 +185,7 @@ change; earlier downloads stay where they are), and this run's log.
 Some choices are made where they are used and remembered in `settings.json`:
 the shortcut hints bar under the composer (its × hides it, and **Show shortcut
 hints under the message box** in the Keyboard shortcuts dialog brings it back),
-**Also save to your phone's contacts** in the new-contact dialog, voice
+**Also save to your phone's contacts** where you add or rename a contact, voice
 playback speed, and the chat list and search pane widths.
 
 Labels always get a chip each, in a row under the filter chips, once a label

@@ -1302,7 +1302,7 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut app.settings.giphy_key)
+                    widgets::one_line(&mut app.settings.giphy_key)
                         .hint_text(
                             egui::RichText::new(gettext(app.locale, "GIPHY API key"))
                                 .color(palette.dim)
@@ -1873,7 +1873,7 @@ fn new_pack_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut app.sticker_pack_name)
+                    widgets::one_line(&mut app.sticker_pack_name)
                         .id(egui::Id::unique("sticker-pack-name"))
                         .hint_text(
                             egui::RichText::new(gettext(locale, "New pack…"))
@@ -1922,7 +1922,7 @@ fn import_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut app.sticker_link)
+                    widgets::one_line(&mut app.sticker_link)
                         .id(egui::Id::unique("sticker-link"))
                         .hint_text(
                             egui::RichText::new(gettext(locale, "Paste a signal.art link"))

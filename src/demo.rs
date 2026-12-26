@@ -2778,6 +2778,17 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.scroll_to_bottom = true;
             }
             "settings" => app.page = Page::Settings,
+            // Settings' updates rows, after a check that went each way.
+            "settings-update-checking" | "settings-update-current" | "settings-update-failed" => {
+                use crate::updates::CheckState;
+                app.page = Page::Settings;
+                app.settings_search = "Check for updates".to_owned();
+                app.update_check = match part {
+                    "settings-update-checking" => CheckState::Checking,
+                    "settings-update-current" => CheckState::Checked,
+                    _ => CheckState::Failed("the connection timed out".to_owned()),
+                };
+            }
             // Settings' Audio and video section, with a microphone picked
             // and a camera that is not plugged in now.
             "settings-devices" => {
@@ -3157,7 +3168,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.typing.clear();
                 info_sample(app, "491701111111@s.whatsapp.net", InfoView::Overview);
             }
-            "info" | "info-media" | "info-docs" | "info-links" => {
+            "info" | "info-rename" | "info-media" | "info-docs" | "info-links" => {
                 let view = match part {
                     "info-media" => InfoView::Media(MediaTab::Media),
                     "info-docs" => InfoView::Media(MediaTab::Docs),
@@ -3166,6 +3177,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 };
                 if let Some(chat) = app.open_chat.clone() {
                     info_sample(app, &chat, view);
+                }
+                if part == "info-rename" {
+                    app.contact_edit = Some(("Ada".into(), "Lovelace".into()));
                 }
             }
             "group-info-large" | "group-members" => {

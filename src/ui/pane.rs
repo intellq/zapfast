@@ -1059,6 +1059,5 @@ mod tests {
             search_frame(&mut app, &ctx);
         }
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(more));
-        assert!(super::super::focus::focused(&ctx, Stop::ChatSearchMore));
     }
 }

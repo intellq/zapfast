@@ -28,6 +28,7 @@ pub(super) fn content(n: usize) -> Content {
         width: Some(1200),
         height: Some(900),
         album: None,
+        hd: false,
         path: None,
         state: Default::default(),
     };

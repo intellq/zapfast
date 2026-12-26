@@ -7479,3 +7479,27 @@ msgstr "Negrito ou itálico (com texto selecionado no campo de mensagem)"
 #: src/ui/dialogs.rs
 msgid "Starred messages are kept."
 msgstr "As mensagens com estrela são mantidas."
+
+#: src/ui/settings.rs
+msgid "Check for updates now"
+msgstr "Verificar atualizações agora"
+
+#: src/ui/settings.rs
+msgid "Check now"
+msgstr "Verificar agora"
+
+#: src/ui/settings.rs
+msgid "Checking…"
+msgstr "Verificando…"
+
+#: src/ui/settings.rs
+msgid "Could not check: {error}"
+msgstr "Não foi possível verificar: {error}"
+
+#: src/ui/settings.rs
+msgid "ZapFast {version} is the newest version"
+msgstr "O ZapFast {version} é a versão mais recente"
+
+#: src/ui/settings.rs
+msgid "You have ZapFast {version}"
+msgstr "Você tem o ZapFast {version}"
