@@ -650,6 +650,10 @@ Da sincronização com o upstream 0.18.2:
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
 
+Depois da 0.19.13:
+
+- **Nomes inteiros:** o nome no cabeçalho da conversa usa todo o espaço até os botões. Quando não cabe, ali e nas listas, diminui 2 px antes de ser cortado com "...".
+
 Na 0.19.13, além do que veio desde a 0.19.12 (lista seguinte):
 
 - **Mídia:** editor de imagem com caneta, marca-texto, seta, retângulo e pixelar; gravação de voz com pausa e escuta antes do envio; "Copiar vídeo"; MP4 enviado com o índice no início.
