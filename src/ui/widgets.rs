@@ -18,6 +18,9 @@ pub struct Line {
     placements: Vec<String>,
     accessible_text: String,
     elided: bool,
+    /// How far below the given place the text is painted, which keeps a name
+    /// drawn smaller to fit level with the line it stands on.
+    lower: f32,
 }
 
 impl Line {
@@ -35,6 +38,7 @@ impl Line {
     }
 
     pub fn paint(&self, ui: &Ui, pos: egui::Pos2, fallback: Color32) {
+        let pos = pos + Vec2::new(0.0, self.lower);
         let response = ui.interact(
             Rect::from_min_size(pos, self.size()),
             ui.scope_id()
@@ -90,7 +94,25 @@ pub fn paragraph(
         placements,
         accessible_text: text.to_owned(),
         elided,
+        lower: 0.0,
     }
+}
+
+/// How much smaller a name is drawn before it is cut short.
+const NAME_SHRINK: f32 = 2.0;
+
+/// A person's, group's or chat's name on one line: whole at `font`'s size,
+/// else whole a little smaller, and only cut with an ellipsis when even that
+/// does not fit in `width`.
+pub fn name_line(ui: &Ui, name: &str, font: egui::FontId, color: Color32, width: f32) -> Line {
+    let full = line(ui, name, font.clone(), color, width, 1);
+    if !full.elided {
+        return full;
+    }
+    let small = egui::FontId::new(font.size - NAME_SHRINK, font.family);
+    let mut small = line(ui, name, small, color, width, 1);
+    small.lower = ((full.size().y - small.size().y) / 2.0).max(0.0);
+    small
 }
 
 /// Lays out text within `width` and `max_rows`, with an ellipsis and color emoji.
@@ -128,6 +150,7 @@ pub fn line(
         placements,
         accessible_text: text.to_owned(),
         elided,
+        lower: 0.0,
     }
 }
 
@@ -184,6 +207,7 @@ fn rtl_line(
         placements,
         accessible_text: text.to_owned(),
         elided,
+        lower: 0.0,
     }
 }
 
@@ -306,6 +330,16 @@ pub fn rich_text(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) ->
     let (rect, response) = ui.allocate_exact_size(line.size(), Sense::hover());
     if ui.is_rect_visible(rect) {
         line.paint(ui, rect.min, color);
+    }
+    response
+}
+
+/// [`name_line`] as a widget, in the width there is.
+pub fn name(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) -> egui::Response {
+    let line = name_line(ui, text, font, color, ui.available_width().max(1.0));
+    let (rect, response) = ui.allocate_exact_size(line.size(), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        line.paint(ui, rect.min - Vec2::new(0.0, line.lower), color);
     }
     response
 }
@@ -1673,6 +1707,32 @@ pub fn paint_file_badge(ui: &Ui, palette: &Palette, rect: Rect, file_name: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is drawn whole at its size, whole a little smaller when that
+    /// does not fit, and only then cut short.
+    #[test]
+    fn a_name_shrinks_before_it_is_cut() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = theme::semibold(15.0);
+            let lay = |width| name_line(ui, "Carmem Miranda", font.clone(), Color32::WHITE, width);
+            let size = |line: &Line| line.galley.job.sections[0].format.font_id.size;
+            let whole = lay(f32::INFINITY);
+            let width = whole.size().x;
+            let fits = lay(width + 0.5);
+            assert!(!fits.is_elided());
+            assert_eq!(size(&fits), 15.0);
+            let smaller = lay(width - 1.0);
+            assert!(!smaller.is_elided(), "it fits a little smaller");
+            assert_eq!(size(&smaller), 13.0);
+            assert!(smaller.lower > 0.0, "it stays level with its line");
+            let cut = lay(width * 0.6);
+            assert!(cut.is_elided());
+            assert_eq!(size(&cut), 13.0);
+        });
+        output.textures_delta.clear();
+    }
 
     /// A profile picture is decoded at the size the avatar is drawn, not at
     /// the 640 pixels a side WhatsApp sends, and still knows its own size.

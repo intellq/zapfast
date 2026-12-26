@@ -306,7 +306,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Action
         theme::medium(layout::NAME_SIZE)
     };
     let name_width = (right - stamp.size().x - 8.0 - left).max(0.0);
-    widgets::line(ui, &name, name_font, palette.text, name_width, 1).paint(
+    widgets::name_line(ui, &name, name_font, palette.text, name_width).paint(
         ui,
         pos2(left, name_top),
         palette.text,

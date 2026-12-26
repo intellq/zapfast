@@ -21968,6 +21968,51 @@ mod rail_tests {
         }
     }
 
+    /// The chat header gives the name all the room before its buttons, and the
+    /// name never runs under them.
+    #[test]
+    fn the_chat_header_draws_a_name_whole_when_it_fits() {
+        for (width, whole) in [(547.0, true), (420.0, true), (330.0, false)] {
+            let (mut app, ctx) = open("chat", false);
+            let open_chat = app.open_chat.clone().expect("a chat is open");
+            app.chats
+                .iter_mut()
+                .find(|chat| chat.id == open_chat)
+                .unwrap()
+                .name = "Carmem Miranda".into();
+            app.contacts.remove(&open_chat);
+            frame(&mut app, &ctx, width, Vec::new());
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 780.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            let header = conversation_header(&ctx).expect("the header is drawn");
+            let (right, elided) = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == "Carmem Miranda"
+                            && header.contains(text.pos + egui::vec2(1.0, 1.0)) =>
+                    {
+                        Some((text.pos.x + text.galley.size().x, text.galley.elided))
+                    }
+                    _ => None,
+                })
+                .expect("the name is drawn");
+            let search = stop_rect(&ctx, Stop::ChatSearch).expect("Search is drawn");
+            // The two call buttons stand between the name and Search or after it.
+            assert!(right <= search.left(), "{width}: {right} under {search:?}");
+            assert_eq!(!elided, whole, "{width}: ends at {right} of {search:?}");
+        }
+    }
+
     /// The rail stands at the window's left edge beside the list, with Chats,
     /// Calls and Starred at its top and Settings and our avatar at its foot;
     /// with the list hidden, the chats' avatars fill it between the two. On

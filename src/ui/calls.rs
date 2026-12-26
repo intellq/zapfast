@@ -444,13 +444,12 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
     } else {
         palette.text
     };
-    let name_line = widgets::line(
+    let name_line = widgets::name_line(
         ui,
         &label,
         theme::medium(14.5),
         name_color,
         (right - stamp_galley.size().x - 8.0 - left).max(0.0),
-        1,
     );
     name_line.paint(ui, pos2(left, name_top), name_color);
     let glyph_rect = Rect::from_min_size(pos2(left, rect.top() + 39.0), Vec2::splat(15.0));
@@ -660,7 +659,7 @@ fn person(app: &mut App, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>)
         widgets::paint_avatar(ui, &palette, avatar_rect, &name, id, picture.as_deref());
         let left = rect.left() + 76.0;
         let width = (buttons.left() - 8.0 - left).max(0.0);
-        let name_line = widgets::line(ui, &name, theme::medium(14.5), palette.text, width, 1);
+        let name_line = widgets::name_line(ui, &name, theme::medium(14.5), palette.text, width);
         name_line.paint(ui, pos2(left, rect.top() + 14.0), palette.text);
         if let Some(phone) = crate::model::phone_of(id).map(crate::util::phone) {
             let phone_line = widgets::line(ui, &phone, theme::regular(13.0), palette.dim, width, 1);

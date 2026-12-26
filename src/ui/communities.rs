@@ -333,7 +333,7 @@ fn entry_row(app: &mut App, ui: &mut egui::Ui, entry: Entry<'_>) -> egui::Respon
         theme::medium(row_layout::NAME_SIZE)
     };
     let name_width = (right - stamp.size().x - 8.0 - left).max(0.0);
-    widgets::line(ui, entry.title, name_font, palette.text, name_width, 1).paint(
+    widgets::name_line(ui, entry.title, name_font, palette.text, name_width).paint(
         ui,
         pos2(left, name_top),
         palette.text,
@@ -885,13 +885,12 @@ fn unjoined_subgroup_row(
     }
     let left = rect.left() + row_layout::TEXT_LEFT;
     let right = button.rect.left() - 8.0;
-    widgets::line(
+    widgets::name_line(
         ui,
         &sg.name,
         theme::medium(row_layout::NAME_SIZE),
         palette.text,
         (right - left).max(0.0),
-        1,
     )
     .paint(
         ui,

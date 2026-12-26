@@ -1877,7 +1877,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
             palette.dim,
         );
         let name_width = (right - stamp_galley.size().x - 8.0 - left).max(0.0);
-        let name = widgets::line(ui, &title, theme::medium(14.5), palette.text, name_width, 1);
+        let name = widgets::name_line(ui, &title, theme::medium(14.5), palette.text, name_width);
         name.paint(ui, pos2(left, name_top), palette.text);
         // Show the sender for group messages.
         let line_y = rect.top() + 38.0;
@@ -2141,7 +2141,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else {
             theme::medium(row_layout::NAME_SIZE)
         };
-        let name = widgets::line(ui, &title, name_font, palette.text, name_width, 1);
+        let name = widgets::name_line(ui, &title, name_font, palette.text, name_width);
         name.paint(ui, pos2(left, name_top), palette.text);
 
         // Leave room for badges beside the latest-message preview.

@@ -344,14 +344,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 let call_controls = if chat.kind == crate::model::ChatKind::Direct
                     && app.me.as_deref() != Some(chat.id.as_str())
                 {
-                    if call_here { 36.0 } else { 72.0 }
+                    if call_here { 1.0 } else { 2.0 }
                 } else {
                     0.0
                 };
                 let community = app.community_of_chat(chat).cloned();
                 // The community button sits beside Search.
-                let community_width = if community.is_some() { 36.0 } else { 0.0 };
-                let right_controls = 72.0 + call_controls + community_width + room.right;
+                let community_button = if community.is_some() { 1.0 } else { 0.0 };
+                let right_controls = (2.0 + call_controls + community_button)
+                    * (18.0 + theme::ICON_BUTTON_PAD + ui.spacing().item_spacing.x)
+                    + room.right;
                 // Treat the avatar, name, and subtitle as one info button.
                 let block = ui
                     .scope(|ui| {
@@ -380,7 +382,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 }
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
-                                    let width = (ui.available_width() - right_controls).max(80.0);
+                                    // The buttons' room is already out of this block.
+                                    let width = ui.available_width();
                                     ui.set_max_width(width);
                                     if subtitle.is_empty() {
                                         // Center the name on the avatar.
@@ -388,7 +391,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                             vec2(width, 40.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
-                                                widgets::rich_text(
+                                                widgets::name(
                                                     ui,
                                                     &title,
                                                     theme::semibold(17.0),
@@ -402,7 +405,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                             vec2(width, 40.0),
                                             Layout::top_down(Align::Min),
                                             |ui| {
-                                                widgets::rich_text(
+                                                widgets::name(
                                                     ui,
                                                     &title,
                                                     theme::semibold(15.0),
