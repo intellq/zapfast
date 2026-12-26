@@ -23,8 +23,8 @@ See **[zapfast.rocks](https://zapfast.rocks)** for downloads and guides.
 ## Alterações deste fork (`intellq`)
 
 Este fork acompanha o [projeto original](https://github.com/crmne/zapfast)
-até o commit [`5898fb8`](https://github.com/crmne/zapfast/commit/5898fb8)
-(25/12/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
+até o commit [`3e8b862`](https://github.com/crmne/zapfast/commit/3e8b862)
+(26/12/2026), revisado em lotes, trazendo o que se aplica ao fork; o que ele
 já fazia de outro jeito ou ainda não foi trazido fica de fora.
 Além das novidades do upstream, esta branch inclui as seguintes mudanças:
 
@@ -48,9 +48,6 @@ sozinho a partir das Releases do fork (não das do upstream).
   `.zip` portátil saíram. Uma cópia instalada pelo `-setup.exe` chega ao MSI
   pela atualização automática, passando pela 0.19.7; uma cópia portátil não
   se atualiza mais e deve ser trocada pelo MSI à mão.
-- **Máquina virtual Windows sem aceleração 3D:** extraia
-  `zapfast-vX.Y.Z-windows-opengl-vm.zip` dentro da pasta do ZapFast (OpenGL
-  por software do Mesa).
 
 ### Mudanças
 
@@ -650,9 +647,16 @@ Da sincronização com o upstream 0.18.2:
   fim ao enviar, para mostrá-la. `Shift+Insert` cola, como `Ctrl+V`, no
   compositor.
 
-Depois da 0.19.13:
+Na 0.19.14, além do que veio desde a 0.19.13 (lista seguinte):
 
 - **Nomes inteiros:** o nome no cabeçalho da conversa usa todo o espaço até os botões. Quando não cabe, ali e nas listas, diminui 2 px antes de ser cortado com "...".
+- **Conversas:** `Ctrl+B` e `Ctrl+I` formatam o texto selecionado, "Mostrar resultados mais antigos" na busca da conversa, e limpar uma conversa mantém as mensagens com estrela.
+- **Notificações:** menções e respostas a você avisam também em conversas silenciadas ou arquivadas.
+- **Configurações:** "Verificar agora" procura atualizações na hora, a engrenagem abre as configurações antes de vincular, e o tema "Seguir o sistema" usa a cor de destaque do sistema.
+- **Contatos:** ao renomear, a caixa "Salvar também nos contatos do telefone" decide se o celular recebe o nome.
+- **Exclusões:** conversa apagada não volta com configurações ou ligações antigas.
+- **Pastas:** `ZAPFAST_CONFIG_DIR`, `ZAPFAST_STATE_DIR` e `ZAPFAST_CACHE_DIR` escolhem onde ficam os dados de uma instalação nova.
+- **Pacotes:** as releases não trazem mais o complemento de OpenGL para máquinas virtuais Windows.
 
 Na 0.19.13, além do que veio desde a 0.19.12 (lista seguinte):
 

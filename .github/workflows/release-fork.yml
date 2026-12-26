@@ -1,6 +1,5 @@
 # Releases of the intellq fork: Linux x86_64 (.tar.gz with install.sh) and
-# Windows x86_64 (the Windows Installer package and the OpenGL add-on for
-# virtual machines). The upstream release.yml also builds macOS, arm64,
+# Windows x86_64 (the Windows Installer package). The upstream release.yml also builds macOS, arm64,
 # Flatpak and the package-manager recipes; it is disabled in the fork's
 # Actions settings.
 #
@@ -21,9 +20,6 @@ env:
   # Baked into the binary by settings.rs; without the secret the build ships
   # keyless and the GIF picker asks for one.
   ZAPFAST_GIPHY_KEY: ${{ secrets.ZAPFAST_GIPHY_KEY }}
-  # Software OpenGL for virtual machines without 3D, from mesa-dist-win (MIT).
-  MESA_VERSION: 26.2.1
-  MESA_SHA256: 78a0305844074535e73dfb6dcb5eb2a65f1d9dc445102e1f4c3c3e97dace19bf
 
 jobs:
   release-source:
@@ -149,26 +145,10 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP\windows-packages\packages\windows-amd64\msi\*.msi" dist\
           Remove-Item -Recurse $payload
 
-      # Unpacked inside the ZapFast folder, beside zapfast.exe. Its name does
-      # not match any package the updater looks for.
-      - name: OpenGL add-on for virtual machines
-        shell: bash
-        run: |
-          curl -fsSLo mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/${MESA_VERSION}/mesa3d-${MESA_VERSION}-release-msvc.7z"
-          echo "${MESA_SHA256}  mesa.7z" | sha256sum -c -
-          mkdir -p vm/mesa
-          7z e -ovm mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll x64/dxil.dll
-          7z e -ovm/mesa mesa.7z readme.txt
-          cp packaging/windows/LEIA-ME-VM.txt vm/
-          cd vm
-          7z a "../dist/zapfast-${GITHUB_REF_NAME}-windows-opengl-vm.zip" .
-
       - uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: |
-            dist/*.zip
-            dist/*.msi
+          path: dist/*.msi
           if-no-files-found: error
 
   publish:
