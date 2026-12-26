@@ -7,6 +7,7 @@
 //! linked site sees the request, as it does when the phone builds a preview.
 
 use std::io::Read;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -131,7 +132,7 @@ fn read_head(mut reader: impl Read) -> Vec<u8> {
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) => {
-                if let Some(start) = scan_tags(&body).open_tag {
+                if let Some(start) = scan_tags(&body, |_, _| {}).open_tag {
                     body.truncate(start);
                 }
                 break;
@@ -177,7 +178,7 @@ fn head_end_after(body: &[u8], scanned: usize) -> Option<usize> {
 /// style, a title or a comment is not markup, so its `<` and quotes open
 /// nothing either.
 fn whole_tags_end(head: &[u8]) -> usize {
-    scan_tags(head).whole
+    scan_tags(head, |_, _| {}).whole
 }
 
 /// Where a head's markup stands at its last byte.
@@ -188,7 +189,9 @@ struct TagScan {
     open_tag: Option<usize>,
 }
 
-fn scan_tags(head: &[u8]) -> TagScan {
+/// Visit each complete tag and the text it encloses for script, style and
+/// title. An unclosed text element runs to the end of the head.
+fn scan_tags(head: &[u8], mut visit: impl FnMut(Range<usize>, Range<usize>)) -> TagScan {
     let mut whole = 0;
     let mut tag_start = None;
     // As `attributes` reads them: a quote opens a value only right after `=`.
@@ -205,14 +208,14 @@ fn scan_tags(head: &[u8]) -> TagScan {
                 tag_start = None;
                 after_equals = false;
                 whole = at + 1;
-                if let Some(name) = text_element(&head[start..]) {
-                    match end_tag_in(&head[at + 1..], name) {
-                        // Resume at the closing tag's `<`.
-                        Some(length) => at += length,
-                        // The rest is that element's text, not a tag.
-                        None => break,
-                    }
+                let mut text_end = whole;
+                if let Some(name) = text_element(&head[start..whole]) {
+                    let text = &head[whole..];
+                    text_end += end_tag_in(text, name).unwrap_or(text.len());
                 }
+                visit(start..whole, whole..text_end);
+                at = text_end;
+                continue;
             } else if after_equals && matches!(byte, b'"' | b'\'') {
                 quote = Some(byte);
                 after_equals = false;
@@ -248,11 +251,14 @@ fn scan_tags(head: &[u8]) -> TagScan {
 fn text_element(tag: &[u8]) -> Option<&'static [u8]> {
     [&b"script"[..], b"style", b"title"]
         .into_iter()
-        .find(|name| {
-            tag.get(1..1 + name.len())
-                .is_some_and(|found| found.eq_ignore_ascii_case(name))
-                && tag.get(1 + name.len()).copied().is_some_and(ends_name)
-        })
+        .find(|name| tag_is(tag, name))
+}
+
+/// Whether `tag`, from its `<`, has this name, up to a name boundary.
+fn tag_is(tag: &[u8], name: &[u8]) -> bool {
+    tag.get(1..1 + name.len())
+        .is_some_and(|found| found.eq_ignore_ascii_case(name))
+        && tag.get(1 + name.len()).copied().is_some_and(ends_name)
 }
 
 /// Where the end tag `</name`, followed by the end of its name, first starts
@@ -405,31 +411,33 @@ struct Tags {
 
 impl Tags {
     fn parse(html: &str) -> Self {
-        // ASCII lowercasing keeps every byte offset, so positions found in
-        // `lower` cut `html` too.
-        let lower = html.to_ascii_lowercase();
-        let end = lower.find("</head").unwrap_or(lower.len());
-        let (html, lower) = (&html[..end], &lower[..end]);
+        let end = html
+            .to_ascii_lowercase()
+            .find("</head")
+            .unwrap_or(html.len());
+        let html = &html[..end];
         let mut properties: Vec<(String, String)> = Vec::new();
-        let mut at = 0;
-        while let Some(start) = lower[at..].find("<meta").map(|found| at + found) {
-            let close = lower[start..]
-                .find('>')
-                .map_or(lower.len(), |found| start + found);
-            let attributes = attributes(&html[start + "<meta".len()..close]);
-            let value = |name: &str| {
-                attributes
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.as_str())
-            };
-            if let Some(key) = value("property").or_else(|| value("name"))
-                && let Some(content) = value("content")
-            {
-                properties.push((key.to_ascii_lowercase(), content.to_owned()));
+        let mut title_tag = None;
+        // Tags written inside a script, a style or a comment are not markup.
+        scan_tags(html.as_bytes(), |tag, text| {
+            let tag = &html[tag];
+            if tag_is(tag.as_bytes(), b"meta") {
+                let attributes = attributes(&tag["<meta".len()..tag.len() - 1]);
+                let value = |name: &str| {
+                    attributes
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.as_str())
+                };
+                if let Some(key) = value("property").or_else(|| value("name"))
+                    && let Some(content) = value("content")
+                {
+                    properties.push((key.to_ascii_lowercase(), content.to_owned()));
+                }
+            } else if title_tag.is_none() && tag_is(tag.as_bytes(), b"title") {
+                title_tag = Some(&html[text]);
             }
-            at = close;
-        }
+        });
         let property = |names: &[&str], limit: usize| {
             names.iter().find_map(|name| {
                 properties
@@ -438,12 +446,8 @@ impl Tags {
                     .find_map(|(_, content)| clean(content, limit))
             })
         };
-        let title = property(&["og:title", "twitter:title"], TITLE_LIMIT).or_else(|| {
-            let open = lower.find("<title")?;
-            let start = open + lower[open..].find('>')? + 1;
-            let end = start + lower[start..].find("</title")?;
-            clean(&html[start..end], TITLE_LIMIT)
-        });
+        let title = property(&["og:title", "twitter:title"], TITLE_LIMIT)
+            .or_else(|| clean(title_tag?, TITLE_LIMIT));
         Self {
             title,
             description: property(
@@ -628,6 +632,32 @@ fn accented(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tags quoted in a script, a style, a comment or an attribute do not
+    /// name the page (#1718).
+    #[test]
+    fn markup_in_page_text_is_not_the_pages() {
+        for before in [
+            "<script>// Set the <title> below before the page loads.\n</script>",
+            "<STYLE>/* <title> */</style>",
+            "<!-- <title> -->",
+            r#"<link data-example="<title>">"#,
+        ] {
+            let tags = Tags::parse(&format!("{before}<title>News &amp; events</title>"));
+            assert_eq!(tags.title.as_deref(), Some("News & events"), "{before}");
+        }
+        let tags = Tags::parse(
+            r#"<script type="text/javascript">
+            const example = '<meta property="og:title" content="Sample">';
+            </script>
+            <!-- <meta property="og:image" content="/hidden.png"> -->
+            <style>/* <meta name="description" content="Sample"> */</style>
+            <meta name="twitter:title" content="News">"#,
+        );
+        assert_eq!(tags.title.as_deref(), Some("News"));
+        assert_eq!(tags.description, None);
+        assert_eq!(tags.image, None);
+    }
 
     /// Gives its bytes a few at a time and then fails, as a stalled page does.
     struct Stalls<'a>(&'a [u8]);

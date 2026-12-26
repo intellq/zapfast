@@ -390,12 +390,16 @@ pub enum Command {
     SearchMessages {
         query: String,
     },
-    /// Searches one chat, optionally inside a Unix-second day range.
+    /// Searches one chat, optionally inside a Unix-second day range, for at
+    /// most `limit` of its newest matches.
     SearchChatMessages {
         chat: ChatId,
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        limit: usize,
+        /// Comes back with the answer, so a late one is told apart.
+        request: u64,
     },
     /// Stars or unstars one archived message.
     SetStar {
@@ -471,6 +475,8 @@ pub enum Command {
         /// Orders edits sent from here, so a late answer to an older one
         /// cannot replace a newer one.
         generation: u64,
+        /// The new text as it was typed, to hand back if it is refused.
+        text: String,
         accepted: Result<(crate::model::Content, Vec<crate::model::MentionRef>), String>,
     },
     Revoke {
@@ -1522,17 +1528,21 @@ pub enum Event {
     /// The starred messages, newest star first.
     StarredList(Vec<crate::archive::Starred>),
     /// Messages in one chat matching a search, newest first, echoing the
-    /// query and range asked for so a stale answer can be told apart.
+    /// query, range and request so a stale answer can be told apart.
     ChatHits {
         chat: ChatId,
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        request: u64,
         messages: Vec<Message>,
         /// Whether the archive held more matches than `messages` carries, so
         /// the pane can say so instead of dropping them silently.
         truncated: bool,
     },
+    /// The archive could not answer the in-chat search of this `request`. The
+    /// reason comes as an `Error`.
+    ChatSearchFailed(u64),
     /// One chat's media, documents and links, newest first, for the info
     /// panel, or why they could not be listed.
     ChatShared {
@@ -1650,6 +1660,8 @@ pub enum Event {
     ChatCleared {
         chat: ChatId,
         through: i64,
+        delete_starred: bool,
+        kept_starred: bool,
     },
     /// The preview of a link typed in the composer, or `None` when its page
     /// gave nothing to show or could not be read.
@@ -1871,6 +1883,13 @@ pub enum Event {
         quoting: Option<crate::model::ReplyTarget>,
         unsent: Unsent,
         reason: Refusal,
+    },
+    /// An edit was not sent. It returns the new text in wire form, so the
+    /// reader does not type it again; [`Event::Error`] says why.
+    EditRefused {
+        chat: ChatId,
+        id: String,
+        text: String,
     },
     /// The account folders were deleted after RemoveAccount.
     AccountRemoved,

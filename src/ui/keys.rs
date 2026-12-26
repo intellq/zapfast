@@ -3,7 +3,7 @@
 use egui::{Key, Modifiers};
 
 use crate::app::App;
-use crate::model::{Action, Chat, Dialog, InfoView, Page, PickerTab, Scroll};
+use crate::model::{Action, Chat, ComposerFormat, Dialog, InfoView, Page, PickerTab, Scroll};
 
 /// Takes the quit shortcut, Ctrl+Q (Command+Q on macOS), and reports whether
 /// it was pressed. `consume_key` ignores extra Alt, but Ctrl+Alt+Q / AltGr+Q
@@ -67,25 +67,47 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     let find = find_action(app);
     let archive = archive_action(app);
     let next_account = next_account_action(app);
-    // The emoji keys open the picker only where the smiley would: beside the
-    // focused message field, which hides the smiley while editing. A
-    // selection, a block or a read-only chat replaces the field, which can
-    // keep its focus for a frame after.
-    let emoji_keys_allowed = composer_focused
+    // A selection, a block or a read-only chat replaces the message field,
+    // which can keep its focus for a frame after.
+    let composer_typing = composer_focused
         && app.chat_view()
         && app.current_chat().is_some_and(|chat| {
             chat.can_send() && !app.is_blocked(&chat.id) && !app.selecting_in(&chat.id)
         })
-        && app.editing.is_none()
         && app.dialog.is_none()
         && !app.show_update
-        && app.picker != Some(PickerTab::Emoji)
         && app.reaction_target.is_none()
         && app.recording.is_none();
+    // The emoji keys open the picker only where the smiley would: beside the
+    // field, which hides the smiley while editing.
+    let emoji_keys_allowed =
+        composer_typing && app.editing.is_none() && app.picker != Some(PickerTab::Emoji);
+    // Bold and italic need selected text: without it Ctrl+B is the chat list's.
+    let selected = composer_typing
+        .then(|| egui::TextEdit::load_state(ctx, egui::Id::unique("composer-text")))
+        .flatten()
+        .and_then(|state| state.cursor.char_range())
+        .map(|range| range.as_sorted_char_range())
+        .filter(|range| !range.is_empty());
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         if take_quit(input) {
             actions.push(Action::Quit);
+        }
+        // With Alt held too it is AltGr, which types characters.
+        if let Some(range) = selected.filter(|_| !input.modifiers.alt) {
+            for (key, format) in [
+                (Key::B, ComposerFormat::Bold),
+                (Key::I, ComposerFormat::Italic),
+            ] {
+                if input.consume_key(Modifiers::COMMAND, key) {
+                    actions.push(Action::FormatComposer {
+                        format,
+                        start: range.start.0,
+                        end: range.end.0,
+                    });
+                }
+            }
         }
         let mut key = |modifiers: Modifiers, key: Key, action: Action| {
             if input.consume_key(modifiers, key) {
@@ -972,6 +994,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         crate::i18n::n_("Collapse or expand the chat list"),
     ),
     (
+        "Ctrl+B / Ctrl+I",
+        crate::i18n::n_("Bold or italic (with text selected in the message input)"),
+    ),
+    (
         "PgUp / PgDn",
         crate::i18n::n_("Scroll the open chat by a page"),
     ),
@@ -1472,6 +1498,57 @@ mod tests {
         assert!(matches!(app.actions.as_slice(), [Action::CloseInfo]));
     }
 
+    /// Ctrl+B and Ctrl+I format the text selected in the message field.
+    /// Without a selection, Ctrl+B is still the chat list's, and with Alt held
+    /// (AltGr) both type.
+    #[test]
+    fn bold_and_italic_keys_format_the_selected_text() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.page = Page::Chats;
+        app.chats
+            .push(Chat::new("1@s.whatsapp.net".into(), "Ada".into()));
+        app.open_chat = Some("1@s.whatsapp.net".into());
+        app.composer = "say hello".into();
+        let ctx = egui::Context::default();
+        let field = egui::Id::unique("composer-text");
+        // Focus lasts one frame here, as nothing draws the field.
+        let select = |start: usize, end: usize| {
+            ctx.memory_mut(|memory| memory.request_focus(field));
+            let mut state = egui::TextEdit::load_state(&ctx, field).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(start),
+                    egui::text::CCursor::new(end),
+                )));
+            egui::TextEdit::store_state(&ctx, field, state);
+        };
+        for (key, wanted) in [
+            (Key::B, ComposerFormat::Bold),
+            (Key::I, ComposerFormat::Italic),
+        ] {
+            // Swept from the end, a selection counts the same.
+            select(9, 4);
+            assert!(!press(&mut app, &ctx, key, Modifiers::COMMAND));
+            assert!(matches!(
+                app.actions.as_slice(),
+                [Action::FormatComposer { format, start: 4, end: 9 }] if *format == wanted
+            ));
+            app.actions.clear();
+        }
+        select(4, 9);
+        press(&mut app, &ctx, Key::I, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(app.actions.is_empty());
+        select(4, 4);
+        press(&mut app, &ctx, Key::B, Modifiers::COMMAND);
+        assert!(matches!(app.actions.as_slice(), [Action::ToggleSidebar]));
+    }
+
     /// What the composer is in the middle of goes first: a reply, an edit,
     /// staged files and suggestions are cancelled before the panel closes,
     /// and a focused composer with nothing to cancel keeps the panel and the
@@ -1707,13 +1784,16 @@ mod tests {
         let mut survived = false;
         let mut output = ctx.run_ui(
             egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
                 ..Default::default()
             },
             |ui| {

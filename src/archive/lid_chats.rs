@@ -103,7 +103,9 @@ impl Archive {
         let copies = self.duplicate_copies(&from, &to)?;
         transaction.execute(
             "UPDATE OR IGNORE messages SET chat = ?2 WHERE chat = ?1
-             AND timestamp > COALESCE((SELECT through FROM chat_removals WHERE chat = ?2), -1)",
+             AND (timestamp > COALESCE((SELECT through FROM chat_removals WHERE chat = ?2), -1)
+                OR EXISTS (SELECT 1 FROM stars s
+                    WHERE s.chat = messages.chat AND s.id = messages.id AND s.starred = 1))",
             params![from, to],
         )?;
         transaction.execute(

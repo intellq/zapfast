@@ -7467,3 +7467,15 @@ msgstr "pasta de configuração não encontrada"
 
 #~ msgid "Show in chat"
 #~ msgstr "Mostrar na conversa"
+
+#: src/ui/pane.rs
+msgid "Show older matches"
+msgstr "Mostrar resultados mais antigos"
+
+#: src/ui/keys.rs
+msgid "Bold or italic (with text selected in the message input)"
+msgstr "Negrito ou itálico (com texto selecionado no campo de mensagem)"
+
+#: src/ui/dialogs.rs
+msgid "Starred messages are kept."
+msgstr "As mensagens com estrela são mantidas."

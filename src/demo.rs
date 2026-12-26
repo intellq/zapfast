@@ -4057,6 +4057,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "chat-search" => chat_search_sample(app, "engine"),
             // Right-to-left previews with emoji.
             "chat-search-rtl" => chat_search_sample(app, "שלום"),
+            // A list cut at its limit, with the button that lists more.
+            "chat-search-more" => {
+                chat_search_sample(app, "engine");
+                app.chat_search_truncated = true;
+            }
             // The same pane with the day filter open.
             "chat-search-day" => {
                 chat_search_sample(app, "engine");

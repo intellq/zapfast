@@ -1355,6 +1355,13 @@ fn confirm_clear_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
         theme::regular(13.5),
         palette.text,
     );
+    ui.add_space(6.0);
+    theme::paragraph(
+        ui,
+        tr("Starred messages are kept."),
+        theme::regular(13.5),
+        palette.text,
+    );
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

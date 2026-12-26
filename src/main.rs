@@ -889,6 +889,8 @@ impl Shell {
             #[cfg(target_os = "linux")]
             fit_to_monitor(ctx, frame);
         }
+        #[cfg(target_os = "windows")]
+        restore_focus(frame);
         let app = &mut *self.app;
         #[cfg(feature = "demo")]
         if let Some(tour) = self.tour.as_mut() {
@@ -994,6 +996,36 @@ impl Shell {
             // A demo without a tour still answers the interface's commands
             // itself, since there is no backend to answer them.
             None => zapfast::demo::tour::respond(app),
+        }
+    }
+}
+
+/// Gives a visible window back the keyboard focus it lost while opening.
+///
+/// Opening maximized shows and hides the window before its first frame. The
+/// hide takes the focus but leaves the window active, so showing it again
+/// activates nothing and the focus stays empty. Windows then sends each key as
+/// a system key, which types its character and also plays the error sound.
+#[cfg(target_os = "windows")]
+fn restore_focus(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
+
+    let visible = frame
+        .winit_window()
+        .is_some_and(|window| window.is_visible() == Some(true));
+    if visible
+        && let Ok(handle) = frame.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        let window = handle.hwnd.get() as HWND;
+        // SAFETY: these read and set this thread's own focus. A window that is
+        // not its active one is left alone.
+        unsafe {
+            if !window.is_null() && GetActiveWindow() == window && GetFocus().is_null() {
+                SetFocus(window);
+            }
         }
     }
 }

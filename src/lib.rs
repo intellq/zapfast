@@ -31,6 +31,7 @@ pub mod image_cache;
 pub mod image_preview;
 pub mod ime;
 pub mod keep_above;
+pub mod keep_awake;
 pub mod kwin_rule;
 pub mod lottie;
 #[cfg(target_os = "macos")]

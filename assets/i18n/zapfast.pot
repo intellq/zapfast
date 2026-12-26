@@ -7043,3 +7043,15 @@ msgstr ""
 #: src/wa_link.rs:219
 msgid "no configuration directory"
 msgstr ""
+
+#: src/ui/pane.rs
+msgid "Show older matches"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Bold or italic (with text selected in the message input)"
+msgstr ""
+
+#: src/ui/dialogs.rs
+msgid "Starred messages are kept."
+msgstr ""
