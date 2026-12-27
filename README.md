@@ -73,12 +73,6 @@ sozinho a partir das Releases do fork (não das do upstream).
   seu instante de captura para ajudar o telefone a sincronizar imagem e áudio.
   O cartão de atendimento e a janela independente do fork são mantidos.
 
-- **Modo anônimo e mídia expirada:** downloads comuns continuam disponíveis,
-  mas um arquivo removido dos servidores não provoca pedido de recuperação de
-  mídia ao telefone enquanto o modo anônimo está ligado. Isso também vale ao ativar
-  o modo durante um download. Para pedir a recuperação, desligue o modo e
-  tente baixar novamente. Conexão e confirmações técnicas ao servidor continuam.
-
 - **Áudio e chamadas:** reprodução e gravação usam `fastframe-audio`, com
   saída compartilhada para mensagens, vídeos e sons, recuperação dos dispositivos
   e liberação quando ociosos. Chamadas têm cancelamento local de eco e vídeo
@@ -139,7 +133,7 @@ sozinho a partir das Releases do fork (não das do upstream).
   mais recentes e mantendo a operação atômica.
 - **Reconexão após perda do socket:** quando a conexão cai sem um aviso de
   desconexão, o ZapFast pede reconexão na próxima verificação (até cinco
-  segundos), preservando o modo anônimo e as contas separadas.
+  segundos), mantendo as contas separadas.
 - **Fotos e vídeos HD sem aviso extra de “não suportado”.** A cópia auxiliar
   enviada junto da mídia deixa de aparecer como outra mensagem. Ao abrir o
   aplicativo, esses avisos antigos também são removidos do histórico local,
@@ -335,7 +329,7 @@ sozinho a partir das Releases do fork (não das do upstream).
   conversa e na prévia de anexos, em vez de um ícone genérico.
 - **Mensagens temporárias nas informações.** Em **⋯ › Informações**, escolha
   desligadas, 24 horas, 7 dias ou 90 dias. A mudança só é aplicada após confirmação
-  do WhatsApp, respeita as permissões do grupo e fica indisponível no modo anônimo.
+  do WhatsApp e respeita as permissões do grupo.
   As mensagens continuam preservadas no arquivo local após expirarem no celular.
 - **Miniatura da foto citada.** Ao responder a uma foto ou vídeo, a citação
   mostra uma miniatura dele à direita, na mensagem e na barra de resposta,
@@ -697,7 +691,7 @@ Na 0.19.10, além do que veio desde a 0.19.9 (lista seguinte):
 Na 0.19.9, além do que veio desde a 0.19.8 (lista seguinte):
 
 - **Segurança e conexão:** ctutils, tokio e zip atualizados; reconexão quando a sessão perde o socket; fotos e vídeos em HD sem aviso duplicado.
-- **Chamadas:** áudio modernizado com AEC3, 25 fps e taxa pela codificação real, FEC de vídeo e instante de captura, correção de mídia expirada no modo anônimo e pasta de conta vinculada que vence arquivos antigos.
+- **Chamadas:** áudio modernizado com AEC3, 25 fps e taxa pela codificação real, FEC de vídeo e instante de captura, correção de mídia expirada e pasta de conta vinculada que vence arquivos antigos.
 - **Figurinhas Lottie recebidas** renderizadas no app e **exportação da conversa** em TXT ou ZIP com os anexos já locais.
 - **Voz entre conversas:** barra com pausar, continuar, parar e volta à origem. **Temporizadores** nas informações com confirmação própria. **Prévia de imagem colada** até 1024 px fora da UI. **Teclado** na lista e nas mensagens. **Pastas de download** por conta e conversa, desligadas por padrão.
 - **Sincronização:** arquivar só após confirmação do WhatsApp, replay único das estrelas antigas e dos nomes, metadados preservados na fusão LID/número, downloads confirmados após gravar, recibos sem reconhecer não enviados, edições criptografadas do histórico, vídeos não MP4 como documento, GIFs com mais páginas e animados, recuperação de figurinhas, ordem de envio por conversa, listas de transmissão na conversa do remetente e log anterior guardado.
@@ -1511,7 +1505,7 @@ de sincronizar a exclusão "para mim" com o celular é uma extensão deste fork.
   the archive here is the only local copy.
 - **Disappearing-message timers.** Chat information lets you choose Off, 24 hours,
   7 days or 90 days, after WhatsApp confirms and subject to group permissions.
-  Changes are disabled in anonymous mode. A system row records live changes.
+  A system row records live changes.
   Outgoing messages use the chat's known
   timer, including replies, attachments, edits, and forwards. Forwarded copies
   use the destination chat's timer. Received messages remain in the local archive
